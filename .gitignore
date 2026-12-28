@@ -1,0 +1,30 @@
+# Harness
+.harness/results/
+.superpowers/
+
+# Secrets: only .env.example is committed
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.jks
+
+# Build output
+target/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.coverage
+.pytest_cache/
+.ruff_cache/
+dist/
+node_modules/
+*.log
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store

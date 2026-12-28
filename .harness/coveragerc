@@ -1,0 +1,9 @@
+[run]
+branch = True
+
+[report]
+# "pragma: no cover" is deliberately not honoured: an agent could use it to dodge the floor.
+include_namespace_packages = True
+exclude_lines =
+    if TYPE_CHECKING:
+    if __name__ == .__main__.:

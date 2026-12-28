@@ -1,0 +1,16 @@
+# Project settings read by ./verify. Only edit this file on a harness/* branch.
+# Keep this simple layout: "key: value" lines plus the modules list.
+project: my-project
+
+# standard = everything below. light = same tests and guards, but no coverage
+#            floor, no lint, and skipped tests are allowed. For throwaway prototypes only.
+tier: standard
+
+# Minimum line coverage and branch coverage, in percent, for every module.
+coverage: 80
+
+# folder: profile      (profiles: python, java)
+# Code in a folder that is not listed here FAILS the gate. It is never skipped.
+modules:
+  # .: python
+  # services/api: java

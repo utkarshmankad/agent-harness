@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# The one command that decides whether work is done. Same checks locally and in CI.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")"
+exec python3 -I .harness/gate.py verify "$@"
