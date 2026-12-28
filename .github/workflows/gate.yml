@@ -34,11 +34,21 @@ jobs:
           persist-credentials: false
       - &choose
         name: Choose the gate
-        run: .harness/choose-gate.sh
+        # A pull request is judged by the gate already on main, tools included, so it cannot weaken its own judge.
+        # Nothing from the pull request's own .harness may run before "Pull request rules" has passed.
+        # harness/* branches exist to change the gate, so they run their own copy; review those by hand.
+        run: |
+          harness="$GITHUB_WORKSPACE/.harness"
+          if [[ -n "$BASE_SHA" && "$HEAD_REF" != harness/* ]]; then
+            mkdir -p "$RUNNER_TEMP/base"
+            git archive "$BASE_SHA" .harness | tar -x -C "$RUNNER_TEMP/base"
+            harness="$RUNNER_TEMP/base/.harness"
+          fi
+          echo "HARNESS=$harness" >>"$GITHUB_ENV"
       - name: Read the stack from harness.yaml
         id: modules
         run: |
-          modules="$(python3 -I "$GATE" modules)"
+          modules="$(python3 -I "$HARNESS/gate.py" modules)"
           echo "modules=$modules" | tee -a "$GITHUB_OUTPUT"
 
   guards:
@@ -49,7 +59,7 @@ jobs:
       - *checkout
       - *choose
       - name: Install pinned tools
-        run: .harness/install-tools.sh guards
+        run: bash "$HARNESS/install-tools.sh" guards
       - name: Pull request rules
         if: ${{ github.event_name == 'pull_request' }}
         env:
@@ -57,9 +67,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: python3 -I "$GATE" pr
+        run: python3 -I "$HARNESS/gate.py" pr
       - name: Shared checks
-        run: python3 -I "$GATE" verify --guards
+        run: python3 -I "$HARNESS/gate.py" verify --guards
       - name: Test the gate itself
         run: python3 -m unittest discover -s .harness/tests
 
@@ -98,10 +108,10 @@ jobs:
       # Rust needs no step: rustup is on the runner and installs what rust-toolchain.toml pins.
       - name: Install pinned tools
         if: ${{ matrix.profile != 'none' }}
-        run: .harness/install-tools.sh "$PROFILE"
+        run: bash "$HARNESS/install-tools.sh" "$PROFILE"
       - name: Verify this module
         if: ${{ matrix.profile != 'none' }}
-        run: python3 -I "$GATE" verify --only "$FOLDER"
+        run: python3 -I "$HARNESS/gate.py" verify --only "$FOLDER"
 
   gate:
     name: Harness gate
@@ -115,4 +125,4 @@ jobs:
       - name: Every job must have passed
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -I "$GATE" combine
+        run: python3 -I "$HARNESS/gate.py" combine

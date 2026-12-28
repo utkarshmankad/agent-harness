@@ -70,11 +70,12 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 ## Changing or updating the gate
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
+Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
 To update an existing project, replace its `.harness/` and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific.
 
 The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 
-A new vulnerability can turn a project red overnight. Upgrade the package. If that isn't possible yet, accept it for at most 90 days in `.trivyignore.yaml`, on a `harness/*` branch:
+A new vulnerability can turn a project red overnight. Upgrade the package. If that isn't possible yet, accept it (this is the only way; `.trivyignore`, `trivy.yaml`, `.gitleaksignore` and `gitleaks:allow` comments are refused) for at most 90 days in `.trivyignore.yaml`, on a `harness/*` branch:
 
 ```yaml
 vulnerabilities:

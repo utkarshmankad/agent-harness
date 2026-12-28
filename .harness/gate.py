@@ -124,9 +124,18 @@ PHONE = re.compile(r"(?<![\w.+])(?:\+\d{1,3}[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d
 CARD = re.compile(r"(?<![\w-])(?:\d[ -]?){12,18}\d(?![\w-])")
 
 
+# Files that make a scanner look away. The allowed way is a protected file that needs a harness/* branch.
+SCANNER_SETTINGS = {
+    ".trivyignore": ".trivyignore.yaml", "trivy.yaml": ".trivyignore.yaml", "trivy.yml": ".trivyignore.yaml",
+    ".gitleaksignore": ".gitleaks.toml",
+}
+
+
 def check_forbidden(files: list) -> list:
-    return [f"{p}: must not be committed" for p in files
-            if FORBIDDEN.search(p) and not p.endswith(".env.example")]
+    errors = [f"{p}: must not be committed" for p in files if FORBIDDEN.search(p) and not p.endswith(".env.example")]
+    return errors + [f"{p}: hides findings from a scanner; use {SCANNER_SETTINGS[name]} on a harness/* branch"
+                     for p in files for name in [p.rsplit("/", 1)[-1]]
+                     if name in SCANNER_SETTINGS and not p.startswith(".harness/")]
 
 
 def luhn(digits: str) -> bool:
@@ -215,7 +224,7 @@ def check_secrets(run: Run) -> tuple:
         return errors, note
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=run.root, capture_output=True).returncode:
         return [], "no commits to scan yet"
-    return run.command("secrets", [tool, "git", "--redact", "--no-banner", "."], run.root), "whole history"
+    return run.command("secrets", [tool, "git", "--redact", "--no-banner", "--ignore-gitleaks-allow", "."], run.root), "whole history"
 
 
 def check_exceptions(root: Path, today: date) -> list:

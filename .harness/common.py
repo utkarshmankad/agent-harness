@@ -113,11 +113,13 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> Non
         return
     out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
     out.unlink(missing_ok=True)
+    # Name every settings file ourselves. Otherwise trivy also reads trivy.yaml and .trivyignore from the project,
+    # which any pull request could add.
     ignore = run.root / ".trivyignore.yaml"
     errors = run.command(f"{label} trivy", [
-        tool, scan[0], "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--ignore-unfixed", "--list-all-pkgs",
-        "--format", "json", "--output", str(out), *(["--ignorefile", str(ignore)] if ignore.is_file() else []),
-        *scan[1:]], run.root)
+        tool, scan[0], "--config", str(HARNESS / "trivy.yaml"),
+        "--ignorefile", str(ignore) if ignore.is_file() else "", "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--ignore-unfixed", "--list-all-pkgs",
+        "--format", "json", "--output", str(out), *scan[1:]], run.root)
     if errors or not out.exists():
         run.record(name, errors or ["the scanner wrote no report"])
         return
