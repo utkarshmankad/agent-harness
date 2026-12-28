@@ -128,7 +128,9 @@ class Guards(Project):
         self.write("src/a.py", "x = 1\n")
         self.write("web/src/a.ts", "export const x = 1;\n")
         out = self.sh(sys.executable, "-I", ".harness/gate.py", "modules").stdout
-        self.assertEqual(json.loads(out), [{"folder": ".", "profile": "python"}, {"folder": "web", "profile": "javascript"}])
+        self.assertEqual(json.loads(out), [
+            {"name": "python (.)", "folder": ".", "profile": "python"},
+            {"name": "javascript (web)", "folder": "web", "profile": "javascript"}])
         ok, out = self.verify("--guards")
         self.assertTrue(ok, out)
         self.assertIn("VERIFIED (guards only)", out)
@@ -232,17 +234,17 @@ class Plan(unittest.TestCase):
 
 class FinalVerdict(unittest.TestCase):
     def test_jobs(self):
-        def judge(modules='[{"folder": "."}]', **results):
+        def judge(**results):
             jobs = {"plan": "success", "guards": "success", "stack": "success", **results}
-            return gate.judge_jobs({k: {"result": v} for k, v in jobs.items() if v}, modules)
+            return gate.judge_jobs({k: {"result": v} for k, v in jobs.items() if v})
         self.assertEqual(judge(), [])
-        self.assertEqual(judge(stack="skipped", modules="[]"), [])
-        self.assertEqual(judge(stack="skipped"), ["stack: skipped"])
-        self.assertEqual(judge(stack="skipped", modules=""), ["stack: skipped"])
-        for result in ("failure", "cancelled", None):
+        for result in ("failure", "cancelled", "skipped", None):
             for job in ("plan", "guards", "stack"):
-                self.assertTrue(judge(**{job: result}), (job, result))
-        self.assertTrue(judge(plan="failure", stack="skipped", modules=""))
+                self.assertEqual(judge(**{job: result}), [f"{job}: {result or 'missing'}"])
+
+    def test_a_project_without_code_gets_a_named_job(self):
+        self.assertEqual(gate.ci_jobs({"modules": {"later": "rust"}}, ["README.md"]),
+                         [{"name": "No code yet", "folder": "", "profile": "none"}])
 
 
 class PullRequests(unittest.TestCase):

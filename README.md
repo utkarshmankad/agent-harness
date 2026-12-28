@@ -32,7 +32,7 @@ modules:
   web: javascript
 ```
 
-CI then runs **Plan**, **Guards**, one job for each module with that stack's own tools, and finally **Harness gate**, the only check `main` requires. If any job fails, or is skipped while there is code to test, the gate fails.
+CI then runs **Plan**, **Guards**, one job for each module with that stack's own tools, and finally **Harness gate**, the only check `main` requires. If any job fails or is skipped, the gate fails. A project without code shows one job named "No code yet".
 
 | | python | java | javascript (and TypeScript) | rust |
 |---|---|---|---|---|

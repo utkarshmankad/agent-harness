@@ -4,8 +4,8 @@
   gate.py verify  [--root DIR] [--only FOLDER | --guards]
                                 everything, one module, or only the checks every project shares;
                                 writes .harness/results/verify.json
-  gate.py modules [--root DIR]  the modules that have code, as JSON (CI makes one job of each)
-  gate.py combine               the final verdict over all CI jobs (reads RESULTS and MODULES)
+  gate.py modules [--root DIR]  the stack jobs CI should run, as JSON
+  gate.py combine               the final verdict over all CI jobs (reads RESULTS)
   gate.py pr      [--root DIR]  pull-request rules (CI only, reads PR_* and *_SHA variables)
   gate.py plan    [--root DIR]  checks plan.md on its own
 
@@ -461,20 +461,23 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
     return finish(run, cfg, scope)
 
 
+def ci_jobs(cfg: dict, files: list) -> list:
+    """One CI job for each module with code. Without code, one job that says so: a skipped job proves nothing."""
+    return [{"name": f"{cfg['modules'][m]} ({m})", "folder": m, "profile": cfg["modules"][m]}
+            for m in modules_with_code(cfg, files)] or [{"name": "No code yet", "folder": "", "profile": "none"}]
+
+
 def cmd_modules(root: Path) -> int:
-    cfg = load_config(root)
-    print(json.dumps([{"folder": m, "profile": cfg["modules"][m]} for m in modules_with_code(cfg, repo_files(root))]))
+    print(json.dumps(ci_jobs(load_config(root), repo_files(root))))
     return 0
 
 
-def judge_jobs(results: dict, modules: str) -> list:
-    """Every CI job must have succeeded. The stack job may be skipped only when there is no code to test."""
-    errors = []
-    for job in ("plan", "guards", "stack"):
-        result = (results.get(job) or {}).get("result", "missing")
-        if result != "success" and not (job == "stack" and result == "skipped" and modules == "[]"):
-            errors.append(f"{job}: {result}")
-    return errors + [f"unexpected job {job}" for job in results if job not in ("plan", "guards", "stack")]
+def judge_jobs(results: dict) -> list:
+    """Every CI job must have succeeded. None may be skipped."""
+    jobs = ("plan", "guards", "stack")
+    errors = [f"{job}: {(results.get(job) or {}).get('result', 'missing')}" for job in jobs
+              if (results.get(job) or {}).get("result") != "success"]
+    return errors + [f"unexpected job {job}" for job in results if job not in jobs]
 
 
 def finish(run: Run, cfg: dict, scope: str = "") -> int:
@@ -546,7 +549,7 @@ def main(argv: list) -> int:
     if args.command == "pr":
         return cmd_pr(root)
     if args.command == "combine":
-        errors, note = judge_jobs(json.loads(os.environ["RESULTS"]), os.environ.get("MODULES", "")), "all CI jobs"
+        errors, note = judge_jobs(json.loads(os.environ["RESULTS"])), "all CI jobs"
     else:
         errors, note = check_plan(root)
     print(f"{'FAIL' if errors else 'PASS'}  {note}", *(f"      - {e}" for e in errors), sep="\n")
