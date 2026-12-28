@@ -3,7 +3,8 @@
 ## Read first
 1. `docs/constitution.md`: what must never break.
 2. Your milestone's section in `plan.md`, not the whole file.
-3. `docs/plans/mNN-*.md` for that milestone, if it exists.
+3. `docs/design.md`: how it is built. Update it in the same PR when your work changes it.
+4. `docs/plans/mNN-*.md` for that milestone, if it exists.
 
 Read any other document only when the milestone names it.
 
@@ -12,7 +13,7 @@ Read any other document only when the milestone names it.
 2. Start from the latest `origin/main` on a branch named `feat/mNN-slug`. Other work uses `fix/`, `docs/`, `test/`, `refactor/`, `ci/` or `chore/`.
 3. Write the failing test first, then the code.
 4. Run `./verify`. Work is done only when it prints `VERIFIED`. Never claim a result you did not see.
-5. Commit, push and open a PR titled `feat(mNN): summary`. Paste the `./verify` result under `## Verification`.
+5. Commit, push and open a PR titled `feat(mNN): summary`. Fill every section of the PR template so the owner can judge it without reading the code, with the `./verify` result under `## Verification`.
 6. Push one more commit that sets the milestone to `DONE` in `plan.md`, adds `PR #<n>` and ticks its boxes.
 7. Stop. The owner merges.
 

@@ -495,8 +495,13 @@ def check_constitution(root: Path, has_code: bool) -> list:
     path = root / "docs" / "constitution.md"
     if not path.is_file():
         return ["docs/constitution.md is missing"]
-    left = path.read_text(encoding="utf-8").count("NEEDS CLARIFICATION")
-    return [f"{left} 'NEEDS CLARIFICATION' left; settle them before writing code"] if has_code and left else []
+    errors = []
+    for name in ("constitution.md", "design.md"):  # design.md is optional in projects made before 1.2.0
+        doc = root / "docs" / name
+        left = doc.read_text(encoding="utf-8").count("NEEDS CLARIFICATION") if doc.is_file() else 0
+        if has_code and left:
+            errors.append(f"docs/{name}: {left} 'NEEDS CLARIFICATION' left; settle them before writing code")
+    return errors
 
 
 # --------------------------------------------------------------------------- pull requests
@@ -605,7 +610,7 @@ def cmd_verify(root: Path) -> int:
     run.record("workflows", check_workflows(root))
     run.record("plan.md", *check_plan(root))
     code = [p for p in files if is_source(p)]
-    run.record("constitution", check_constitution(root, bool(code)))
+    run.record("constitution and design", check_constitution(root, bool(code)))
     for name, profile in cfg["modules"].items():
         if any(name == "." or p.startswith(name + "/") for p in code):
             PROFILES[profile].check(run, name, root / name, cfg)

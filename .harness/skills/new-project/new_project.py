@@ -3,12 +3,15 @@
 
   new_project.py scaffold NAME [--into DIR]       new folder, first commit on main, branch harness/setup
   new_project.py check FOLDER                     is the setup ready for the owner to review?
+  new_project.py describe FOLDER                  print the pull request description
   new_project.py publish FOLDER --private|--public   GitHub repo, protection, setup pull request
+                                                  (run again after a change to update the pull request)
 """
 from __future__ import annotations
 
 import argparse
 import io
+import json
 import re
 import subprocess
 import sys
@@ -76,12 +79,66 @@ def scaffold(name: str, into: Path) -> Path:
     return folder
 
 
+def read(folder: Path, path: str) -> str:
+    return (folder / path).read_text(encoding="utf-8") if (folder / path).is_file() else ""
+
+
+def section(text: str, title: str) -> str:
+    """The text under '## title', up to the next heading of that level."""
+    found = re.search(rf"^## {re.escape(title)}\s*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return found.group(1).strip() if found else ""
+
+
+def describe(folder: Path, repo: str, result: str) -> str:
+    """The pull request description: everything the owner needs to decide, taken from the files themselves."""
+    constitution, design = read(folder, "docs/constitution.md"), read(folder, "docs/design.md")
+    found, _ = gate.parse_plan(read(folder, "plan.md"))
+
+    def link(path: str) -> str:
+        return f"[`{path}`](https://github.com/{repo}/blob/harness/setup/{path})" if repo else f"`{path}`"
+    rows, arrows = [], []
+    for name, item in found.items():
+        title = gate.MILESTONE.match(item["lines"][0]).group(2)
+        prose = [line for line in item["body"].partition("**Done when:**")[0].split("\n\n")[1:]
+                 if line.strip() and not line.lstrip().startswith(("-", "```", "|"))]
+        summary = re.split(r"(?<=[.!?])\s+(?=[A-Z`])", " ".join(prose[0].split()))[0] if prose else ""
+        checks = item["open"] + item["ticked"]
+        rows.append(f"| **{name}** | {title} | {summary.replace('|', '/')} | {checks} |")
+        arrows += [f"  {other} --> {name}" for other in item["depends"]] or [f"  {name}"]
+    total = sum(i["open"] + i["ticked"] for i in found.values())
+    parts = [
+        f"**Merging this approves the plan below.** {len(found)} milestones, {total} checks. No product code yet.",
+        "## Problem\n" + section(constitution, "Problem"),
+        "## Please confirm these guesses\nA wrong one is cheapest to fix now.\n\n"
+        + section(constitution, "Assumptions"),
+        "## What must never break\n" + section(constitution, "Must always be true"),
+        "## Milestones\n| | Delivers | In short | Checks |\n|---|---|---|---|\n" + "\n".join(rows)
+        + "\n\n```mermaid\nflowchart LR\n" + "\n".join(arrows) + "\n```\n\nExact checks: " + link("plan.md"),
+        "## Design\n" + section(design, "Shape") + "\n\n**Decisions**\n\n" + section(design, "Decisions")
+        + "\n\n**Risks**\n\n" + section(design, "Risks") + "\n\nFull design: " + link("docs/design.md"),
+    ]
+    for title in ("Out of scope", "Limits"):
+        if section(constitution, title):
+            parts.append(f"<details><summary><b>{title}</b></summary>\n\n{section(constitution, title)}\n\n</details>")
+    parts += ["## To change something\nTell the agent session that made this. It updates the files and this description. "
+              "It does not see comments made here.",
+              f"## Verification\n`./verify`: {result}"]
+    return "\n\n".join(parts) + "\n"
+
+
 def problems(folder: Path) -> list:
     """What still stops the owner from reviewing this setup."""
     errors = []
-    for path in ("docs/constitution.md", "README.md"):
-        if "NEEDS CLARIFICATION" in (folder / path).read_text(encoding="utf-8"):
+    for path in ("docs/constitution.md", "docs/design.md", "README.md"):
+        text = read(folder, path)
+        if not text:
+            errors.append(f"{path} is missing")
+        elif "NEEDS CLARIFICATION" in text:
             errors.append(f"{path} still says NEEDS CLARIFICATION")
+    for path, wanted in (("docs/constitution.md", ("Problem", "Must always be true", "Assumptions")),
+                         ("docs/design.md", ("Shape", "Parts", "Decisions", "Risks"))):
+        errors += [f"{path} needs a '## {title}' section with content" for title in wanted
+                   if not section(read(folder, path), title)]
     found, plan_errors = gate.parse_plan((folder / "plan.md").read_text(encoding="utf-8"))
     errors += plan_errors
     if len(found) < 2:
@@ -117,6 +174,10 @@ def check(folder: Path) -> str:
 def publish(folder: Path, visibility: str) -> None:
     name = gate.load_config(folder)["project"]
     check(folder)
+    if not run(["git", "remote", "get-url", "origin"], folder, check=False).returncode:
+        seen = run(["gh", "pr", "view", "harness/setup", "--json", "state", "--jq", ".state"], folder, check=False)
+        if seen.stdout.strip() in ("MERGED", "CLOSED"):
+            raise Stop(f"the setup pull request is already {seen.stdout.strip().lower()}; change the plan in a docs/ PR")
     run(["git", "add", "-A"], folder)
     if run(["git", "status", "--porcelain"], folder).stdout.strip():
         run(["git", "commit", "-q", "-m", f"harness: set up {name}"], folder)
@@ -128,13 +189,16 @@ def publish(folder: Path, visibility: str) -> None:
     print(f"REPOSITORY  https://github.com/{repo}  ({visibility})")
     print(f"MAIN        {protect(folder, repo)}")
     run(["git", "push", "-q", "-u", "origin", "harness/setup"], folder)
-    existing = run(["gh", "pr", "view", "harness/setup", "--json", "url", "--jq", ".url"], folder, check=False)
-    url = existing.stdout.strip()
-    if existing.returncode or not url:
-        body = (f"## What this is\nThe setup for {name}. **Merging approves `plan.md` and `docs/constitution.md`.**\n\n"
-                f"Read those two first.\n\n## Verification\n`./verify`: {result}\n")
-        url = run(["gh", "pr", "create", "--base", "main", "--head", "harness/setup",
-                   "--title", f"harness: set up {name}", "--body", body], folder).stdout.strip().splitlines()[-1]
+    body = describe(folder, repo, result)
+    seen = run(["gh", "pr", "view", "harness/setup", "--json", "number,url,state"], folder, check=False)
+    if seen.returncode == 0:
+        pull = json.loads(seen.stdout)
+        run(["gh", "api", "-X", "PATCH", f"repos/{repo}/pulls/{pull['number']}", "--input", "-"], folder,
+            input=json.dumps({"body": body}))
+        print(f"REVIEW      {pull['url']}  (updated)")
+        return
+    url = run(["gh", "pr", "create", "--base", "main", "--head", "harness/setup",
+               "--title", f"harness: set up {name}", "--body", body], folder).stdout.strip().splitlines()[-1]
     print(f"REVIEW      {url}")
 
 
@@ -157,6 +221,7 @@ def main(argv: list) -> int:
     one.add_argument("name")
     one.add_argument("--into", type=Path, default=HARNESS_REPO.parent)
     commands.add_parser("check").add_argument("folder", type=Path)
+    commands.add_parser("describe").add_argument("folder", type=Path)
     three = commands.add_parser("publish")
     three.add_argument("folder", type=Path)
     choice = three.add_mutually_exclusive_group(required=True)
@@ -168,6 +233,8 @@ def main(argv: list) -> int:
             print(scaffold(args.name, args.into))
         elif args.command == "check":
             print(check(args.folder.resolve()))
+        elif args.command == "describe":
+            print(describe(args.folder.resolve(), "", "(not run)"))
         else:
             publish(args.folder.resolve(), args.visibility)
     except Stop as exc:
