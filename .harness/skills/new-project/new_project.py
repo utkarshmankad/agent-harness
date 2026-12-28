@@ -109,7 +109,7 @@ def describe(folder: Path, repo: str, result: str) -> str:
     parts = [
         f"**Merging this approves the plan below.** {len(found)} milestones, {total} checks. No product code yet.",
         "## Problem\n" + section(constitution, "Problem"),
-        "## Please confirm these guesses\nI made these without asking. A wrong one is cheapest to fix now.\n\n"
+        "## Please confirm these guesses\nA wrong one is cheapest to fix now.\n\n"
         + section(constitution, "Assumptions"),
         "## What must never break\n" + section(constitution, "Must always be true"),
         "## Milestones\n| | Delivers | In short | Checks |\n|---|---|---|---|\n" + "\n".join(rows)
@@ -120,8 +120,8 @@ def describe(folder: Path, repo: str, result: str) -> str:
     for title in ("Out of scope", "Limits"):
         if section(constitution, title):
             parts.append(f"<details><summary><b>{title}</b></summary>\n\n{section(constitution, title)}\n\n</details>")
-    parts += ["## To change something\nComment here, or tell the agent session that made this. "
-              "It updates the files and this description.",
+    parts += ["## To change something\nTell the agent session that made this. It updates the files and this description. "
+              "It does not see comments made here.",
               f"## Verification\n`./verify`: {result}"]
     return "\n\n".join(parts) + "\n"
 
