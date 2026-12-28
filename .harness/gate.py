@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
@@ -33,7 +33,7 @@ SOURCE_EXT = {
 }
 # Files that define the gate. Only a harness/* branch may change them.
 PROTECTED = (".harness/", ".github/", ".claude/settings.json", "verify", "harness.yaml",
-             "AGENTS.md", "docs/constitution.md", ".gitleaks.toml")
+             "AGENTS.md", "docs/constitution.md", ".gitleaks.toml", ".trivyignore.yaml")
 
 
 class ConfigError(Exception):
@@ -248,15 +248,80 @@ def check_workflows(root: Path) -> list:
     return errors
 
 
+def scanner(name: str) -> tuple:
+    """(path, errors, note). A scanner may be missing on a laptop, never in CI."""
+    tool = shutil.which(name)
+    if tool:
+        return tool, [], ""
+    if os.environ.get("CI"):
+        return None, [f"{name} is not installed in CI"], ""
+    return None, [], f"{name} not installed here; CI runs it"
+
+
+def check_actionlint(run: Run) -> tuple:
+    tool, errors, note = scanner("actionlint")
+    if not tool or not list((run.root / ".github" / "workflows").glob("*.y*ml")):
+        return errors, note
+    paths = sorted((run.root / ".github" / "workflows").glob("*.y*ml"))
+    return run.command("actionlint", [tool, "-no-color", *map(str, paths)], run.root), ""
+
+
 def check_secrets(run: Run) -> tuple:
-    tool = shutil.which("gitleaks")
+    tool, errors, note = scanner("gitleaks")
     if not tool:
-        if os.environ.get("CI"):
-            return ["gitleaks is not installed in CI"], ""
-        return [], "gitleaks not installed here; CI runs it"
+        return errors, note
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=run.root, capture_output=True).returncode:
         return [], "no commits to scan yet"
     return run.command("secrets", [tool, "git", "--redact", "--no-banner", "."], run.root), "whole history"
+
+
+def check_exceptions(root: Path, today: date) -> list:
+    """.trivyignore.yaml may hold accepted vulnerabilities, each with a reason and an end date."""
+    path = root / ".trivyignore.yaml"
+    if not path.is_file():
+        return []
+    errors = []
+    lines = [re.sub(r"(^|\s)#.*$", "", line).rstrip() for line in path.read_text(encoding="utf-8").splitlines()]
+    entries = re.split(r"^\s*- id:", "\n".join(lines), flags=re.M)
+    if entries[0].strip() != "vulnerabilities:":
+        errors.append(".trivyignore.yaml: start with 'vulnerabilities:' and one '- id:' entry per line below it")
+    for entry in entries[1:]:
+        name = entry.split("\n")[0].strip()
+        ends = re.search(r"^\s+expired_at:\s*(\d{4}-\d{2}-\d{2})\s*$", entry, re.M)
+        if not re.search(r"^\s+statement:\s*\S.{9,}", entry, re.M):
+            errors.append(f".trivyignore.yaml: {name} needs a 'statement' that says why it is safe")
+        if not ends:
+            errors.append(f".trivyignore.yaml: {name} needs 'expired_at: YYYY-MM-DD'")
+        elif not timedelta(0) <= date.fromisoformat(ends.group(1)) - today <= timedelta(days=90):
+            errors.append(f".trivyignore.yaml: {name} must expire within the next 90 days")
+    return errors
+
+
+def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> None:
+    """Fail on HIGH or CRITICAL vulnerabilities that have a fix."""
+    tool, errors, note = scanner("trivy")
+    name = f"{label}: vulnerable dependencies"
+    if not tool:
+        run.record(name, errors, note)
+        return
+    out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
+    out.unlink(missing_ok=True)
+    ignore = run.root / ".trivyignore.yaml"
+    errors = run.command(f"{label} trivy", [
+        tool, scan[0], "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--ignore-unfixed", "--list-all-pkgs",
+        "--format", "json", "--output", str(out), *(["--ignorefile", str(ignore)] if ignore.is_file() else []),
+        *scan[1:]], run.root)
+    if errors or not out.exists():
+        run.record(name, errors or ["the scanner wrote no report"])
+        return
+    results = json.loads(out.read_text(encoding="utf-8")).get("Results") or []
+    packages = sum(len(r.get("Packages") or []) for r in results)
+    found = {(v["PkgName"], v["InstalledVersion"], v["VulnerabilityID"], v["Severity"], v.get("FixedVersion", "?"))
+             for r in results for v in r.get("Vulnerabilities") or []}
+    errors = [f"{p} {have}: {cve} ({how}), fixed in {fix}" for p, have, cve, how, fix in sorted(found)]
+    if must_find and not packages:
+        errors.append("the scanner saw no packages, so nothing was checked")
+    run.record(name, errors, f"{packages} packages")
 
 
 # --------------------------------------------------------------------------- reading results
@@ -331,6 +396,8 @@ class Python:
             if not run.record(f"{label}: setup", errors):
                 return
             stamp.write_text(wanted, encoding="utf-8")
+        # Scan what is installed: trivy finds nothing in a pyproject.toml. pip only installs; it does not ship.
+        check_dependencies(run, label, ["rootfs", "--skip-dirs", "**/pip", "--skip-dirs", "**/pip-*.dist-info", str(venv)], True)
         if cfg["tier"] != "light":
             run.record(f"{label}: lint", run.command(f"{label} lint", [str(python), "-m", "ruff", "check", "src", "tests"], folder))
         out = run.logs / ("python-" + re.sub(r"\W+", "-", name).strip("-"))
@@ -416,6 +483,8 @@ class Java:
         if cfg["tier"] != "light":
             run.record(f"{label}: coverage", coverage_errors or ([] if notes else ["no Java code was measured"]),
                        "; ".join(notes))
+        # After the build, so Maven has already resolved every version. A project may have no runtime dependencies.
+        check_dependencies(run, label, ["fs", "--skip-dirs", "**/target", str(folder)], False)
 
 
 PROFILES = {"python": Python, "java": Java}
@@ -607,7 +676,9 @@ def cmd_verify(root: Path) -> int:
     run.record("forbidden files", check_forbidden(files))
     run.record("personal data", check_pii(root, files))
     run.record("secrets", *check_secrets(run))
-    run.record("workflows", check_workflows(root))
+    errors, note = check_actionlint(run)
+    run.record("workflows", check_workflows(root) + errors, note)
+    run.record("accepted vulnerabilities", check_exceptions(root, date.today()))
     run.record("plan.md", *check_plan(root))
     code = [p for p in files if is_source(p)]
     run.record("constitution and design", check_constitution(root, bool(code)))
