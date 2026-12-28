@@ -39,8 +39,23 @@ def plan(s1="PENDING", s2="PENDING", t1=" ", t2=" ", pr="—"):
     return PLAN.format(s1=s1, s2=s2, t1=t1, t2=t2, pr=pr)
 
 
+SCANNER = """#!/usr/bin/env python3
+# Stands in for trivy and actionlint. E2E tests use the real ones.
+import json, os, sys
+if "trivy" in sys.argv[0]:
+    vulns = [{"PkgName": "old", "InstalledVersion": "1", "VulnerabilityID": "CVE-1", "Severity": "HIGH", "FixedVersion": "2"}]
+    mode = os.environ.get("FAKE_TRIVY", "ok")
+    if mode == "crash": sys.exit("no database")
+    report = {"Results": [{"Packages": [] if mode == "blind" else [{}], "Vulnerabilities": vulns if mode == "vulnerable" else None}]}
+    open(sys.argv[sys.argv.index("--output") + 1], "w").write(json.dumps(report))
+elif "BROKEN" in "".join(open(p).read() for p in sys.argv[2:]): sys.exit("x.yml:1: broken workflow")
+"""
+
+
 class Project(unittest.TestCase):
     """A temporary repository that contains the real gate."""
+
+    real_scanners = False
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -53,9 +68,17 @@ class Project(unittest.TestCase):
         self.write("docs/constitution.md", "# Constitution\nAll settled.\n")
         self.configure("")
         self.sh("git", "init", "-q", "-b", "main")
+        self.env = dict(os.environ)
+        if not self.real_scanners:
+            tools = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tools, ignore_errors=True)
+            for name in ("trivy", "actionlint"):
+                (tools / name).write_text(SCANNER)
+                (tools / name).chmod(0o755)
+            self.env["PATH"] = f"{tools}:{self.env['PATH']}"
 
     def sh(self, *argv):
-        return subprocess.run(argv, cwd=self.dir, capture_output=True, text=True)
+        return subprocess.run(argv, cwd=self.dir, capture_output=True, text=True, env=getattr(self, "env", None))
 
     def write(self, path, text, executable=False):
         target = self.dir / path
@@ -125,6 +148,31 @@ class Guards(Project):
     def test_unpinned_action(self):
         self.write(".github/workflows/x.yml", "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v7\n")
         self.fails("full commit SHA")
+
+    def test_broken_workflow(self):
+        self.write(".github/workflows/x.yml", "BROKEN\n")
+        self.fails("broken workflow")
+
+    def test_missing_scanners_fail_only_in_ci(self):
+        self.env["PATH"] = os.pathsep.join(
+            p for p in self.env["PATH"].split(os.pathsep) if not any((Path(p) / t).exists() for t in ("trivy", "actionlint", "gitleaks")))
+        self.env.pop("CI", None)
+        self.assertIn("actionlint not installed here; CI runs it", self.passes())
+        self.env["CI"] = "true"
+        self.fails("actionlint is not installed in CI")
+
+    def test_accepted_vulnerabilities_need_a_reason_and_an_end(self):
+        entry = "vulnerabilities:\n  - id: CVE-1\n    statement: {}\n    expired_at: {}\n"
+        today = gate.date(2027, 1, 1)
+        for text, reason in ((entry.format("not reachable from our code", "2027-03-01"), None),
+                             (entry.format("ok", "2027-03-01"), "statement"),
+                             (entry.format("not reachable from our code", "2027-09-01"), "90 days"),
+                             (entry.format("not reachable from our code", "2026-12-01"), "90 days"),
+                             (entry.format("not reachable from our code", "never"), "expired_at"),
+                             ("CVE-1\n", "start with")):
+            self.write(".trivyignore.yaml", text)
+            errors = gate.check_exceptions(self.dir, today)
+            self.assertTrue(any(reason in e for e in errors) if reason else not errors, (text, errors))
 
     def test_open_questions_block_code(self):
         self.configure("  .: python\n")
@@ -286,6 +334,15 @@ class JavaReports(Project):
                 self.java(*numbers)
                 self.fails(reason)
 
+    def test_dependencies(self):
+        self.java(3, 0, 0, 90, 10)
+        self.env["FAKE_TRIVY"] = "vulnerable"
+        self.fails("old 1: CVE-1 (HIGH), fixed in 2")
+        self.env["FAKE_TRIVY"] = "crash"
+        self.fails("no database")
+        self.env["FAKE_TRIVY"] = "blind"  # normal for a Java project without runtime dependencies
+        self.assertIn("0 packages", self.passes())
+
     def test_integration_tests_must_run(self):
         self.java(3, 0, 0, 90, 10)
         self.write("src/test/java/AIT.java", "class AIT {}\n")
@@ -299,6 +356,8 @@ class JavaReports(Project):
 
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
 class RealPython(Project):
+    real_scanners = True
+
     def setUp(self):
         super().setUp()
         self.configure("  .: python\n")
@@ -328,6 +387,10 @@ class RealPython(Project):
         (self.dir / "src/demo/unused.py").unlink()
         self.write(test, self.good)
         self.passes()
+        if shutil.which("trivy"):
+            project = (self.dir / "pyproject.toml").read_text()
+            self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4"]'))
+            self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")
 
 
 POM = """<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion>
@@ -343,6 +406,8 @@ POM = """<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0<
 
 @unittest.skipUnless("java" in E2E, "set HARNESS_E2E=java")
 class RealJava(Project):
+    real_scanners = True
+
     def test_all_outcomes(self):
         self.configure("  .: java\n")
         self.write("pom.xml", POM)
@@ -359,6 +424,11 @@ class RealJava(Project):
         self.fails("branch coverage 50.0%")
         self.write(path, "package demo;\nclass CalcTest {}\n")
         self.fails("no test ran")
+        if shutil.which("trivy"):
+            self.write(path, test % "assertEquals(1, Calc.sign(5));")
+            self.write("pom.xml", POM.replace("<dependencies>", "<dependencies><dependency><groupId>org.apache.logging.log4j"
+                       "</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>"))
+            self.fails("log4j-core 2.14.1: CVE-2021-44228 (CRITICAL)")
 
 
 if __name__ == "__main__":
