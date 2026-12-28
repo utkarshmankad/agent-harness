@@ -45,6 +45,8 @@ SCANNER = """#!/usr/bin/env python3
 import json, os, sys
 if "trivy" in sys.argv[0]:
     vulns = [{"PkgName": "old", "InstalledVersion": "1", "VulnerabilityID": "CVE-1", "Severity": "HIGH", "FixedVersion": "2"}]
+    if os.path.dirname(sys.argv[sys.argv.index("--config") + 1]) != os.path.realpath(".harness") or "--ignorefile" not in sys.argv:
+        sys.exit("trivy would read the project's own settings")
     mode = os.environ.get("FAKE_TRIVY", "ok")
     if mode == "crash": sys.exit("no database")
     report = {"Results": [{"Packages": [] if mode == "blind" else [{}], "Vulnerabilities": vulns if mode == "vulnerable" else None}]}
@@ -157,6 +159,20 @@ class Guards(Project):
         self.sh("git", "add", "-f", ".env")
         self.fails(".env: must not be committed")
 
+    def test_scanner_settings_cannot_be_smuggled_in(self):
+        for path in (".trivyignore", "trivy.yaml", ".gitleaksignore", "web/.trivyignore"):
+            self.write(path, "x\n")
+            self.fails(f"{path}: hides findings from a scanner")
+            (self.dir / path).unlink()
+        self.passes()
+
+    @unittest.skipUnless(shutil.which("gitleaks"), "needs gitleaks")
+    def test_a_comment_cannot_hide_a_secret(self):
+        self.write("notes.md", 'key = "AKIA%s"  # gitleaks:allow\n' % "Z7Q2M4K6P3R5T2WX")
+        self.sh("git", "add", "-A")
+        self.sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
+        self.fails("FAIL  secrets")
+
     def test_personal_data(self):
         self.write("notes.md", "ask jane.doe" + "@" + "corp.io\n")
         ok, out = self.verify()
@@ -230,6 +246,16 @@ class Plan(unittest.TestCase):
                 (plan().replace("**Depends on:** M01", "**Depends on:** M09"), "does not exist"),
                 (plan().replace("### M02 — ", "### M2: "), "write milestone headings")):
             self.assertTrue(any(reason in e for e in gate.parse_plan(text)[1]), (reason, gate.parse_plan(text)[1]))
+
+
+class Workflow(unittest.TestCase):
+    def test_pull_requests_cannot_bring_their_own_judge(self):
+        text = (ROOT / ".github/workflows/gate.yml").read_text()
+        before_rules = text[:text.index("Test the gate itself")]
+        runs = re.findall(r"^\s+run: (.+)$", text, re.M)
+        own = [line for line in runs if ".harness/" in line]
+        self.assertEqual(own, ["python3 -m unittest discover -s .harness/tests"])
+        self.assertLess(before_rules.index("Pull request rules"), text.index("Test the gate itself"))
 
 
 class FinalVerdict(unittest.TestCase):
@@ -468,6 +494,9 @@ class RealPython(Project):
         if shutil.which("trivy"):
             project = (self.dir / "pyproject.toml").read_text()
             self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4"]'))
+            self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")
+            self.write(".trivyignore", "CVE-2021-33503\n")
+            self.write("trivy.yaml", "severity: [LOW]\nscan:\n  skip-dirs: ['**/urllib3*']\n")
             self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")
 
 

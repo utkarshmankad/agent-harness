@@ -1,0 +1,2 @@
+# Deliberately empty. The gate passes this file to trivy so that a trivy.yaml in the project is never read.
+{}
