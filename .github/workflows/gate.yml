@@ -1,5 +1,8 @@
-# Runs the same ./verify checks as your machine, plus the pull-request rules.
-# Make "Harness gate" the required status check on main.
+# The same checks as ./verify on your machine, plus the pull-request rules.
+#   Plan   -> reads harness.yaml and decides which stack jobs exist
+#   Guards -> checks every project shares
+#   Stack  -> one job for each module, with that stack's own tools
+#   Harness gate -> the only required status check on main; its name never changes
 name: Gate
 on:
   pull_request:
@@ -12,42 +15,41 @@ permissions:
 concurrency:
   group: gate-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  HEAD_REF: ${{ github.event.pull_request.head.ref }}
 jobs:
-  gate:
-    name: Harness gate
+  plan:
+    name: Plan
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+    timeout-minutes: 5
+    outputs:
+      modules: ${{ steps.modules.outputs.modules }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: ${{ hashFiles('**/pom.xml') != '' }}
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: maven
-      - name: Install pinned scanners
-        run: .harness/install-tools.sh
-      - name: Choose the gate
-        # A PR is judged by the gate already on main, so it cannot weaken its own judge.
-        # harness/* branches exist to change the gate, so they run their own copy; review those by hand.
+      - &choose
+        name: Choose the gate
+        run: .harness/choose-gate.sh
+      - name: Read the stack from harness.yaml
+        id: modules
         run: |
-          gate="$GITHUB_WORKSPACE/.harness/gate.py"
-          if [[ -n "$BASE_SHA" && "$HEAD_REF" != harness/* ]] && git cat-file -e "$BASE_SHA:.harness/gate.py" 2>/dev/null; then
-            mkdir -p "$RUNNER_TEMP/base"
-            git archive "$BASE_SHA" .harness | tar -x -C "$RUNNER_TEMP/base"
-            gate="$RUNNER_TEMP/base/.harness/gate.py"
-          fi
-          echo "GATE=$gate" >>"$GITHUB_ENV"
+          modules="$(python3 -I "$GATE" modules)"
+          echo "modules=$modules" | tee -a "$GITHUB_OUTPUT"
+
+  guards:
+    name: Guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *choose
+      - name: Install pinned tools
+        run: .harness/install-tools.sh guards
       - name: Pull request rules
         if: ${{ github.event_name == 'pull_request' }}
         env:
@@ -55,8 +57,62 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: python3 -I "$GATE" pr --root "$GITHUB_WORKSPACE"
-      - name: Verify
-        run: python3 -I "$GATE" verify --root "$GITHUB_WORKSPACE"
+        run: python3 -I "$GATE" pr
+      - name: Shared checks
+        run: python3 -I "$GATE" verify --guards
       - name: Test the gate itself
         run: python3 -m unittest discover -s .harness/tests
+
+  stack:
+    name: ${{ matrix.profile }} (${{ matrix.folder }})
+    needs: plan
+    if: ${{ needs.plan.outputs.modules != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.modules) }}
+    env:
+      PROFILE: ${{ matrix.profile }}
+      FOLDER: ${{ matrix.folder }}
+    steps:
+      - *checkout
+      - *choose
+      - name: Set up Python
+        if: ${{ matrix.profile == 'python' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Set up Java
+        if: ${{ matrix.profile == 'java' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Set up Node
+        if: ${{ matrix.profile == 'javascript' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      # Rust needs no step: rustup is on the runner and installs what rust-toolchain.toml pins.
+      - name: Install pinned tools
+        run: .harness/install-tools.sh "$PROFILE"
+      - name: Verify this module
+        run: python3 -I "$GATE" verify --only "$FOLDER"
+
+  gate:
+    name: Harness gate
+    needs: [plan, guards, stack]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - *choose
+      - name: Every job must have passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          MODULES: ${{ needs.plan.outputs.modules }}
+        run: python3 -I "$GATE" combine

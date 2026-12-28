@@ -1,0 +1,168 @@
+"""Shared by the gate and the profiles. Standard library only, Python 3.9+."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HARNESS = Path(__file__).resolve().parent
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+
+
+def repo_files(root: Path) -> list:
+    """Tracked and new files, without ignored ones."""
+    out = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
+    return sorted({p for p in out.split("\0") if p and (root / p).is_file()})
+
+
+def owner_of(path: str, modules: dict) -> str | None:
+    owners = [m for m in modules if m == "." or path.startswith(m + "/")]
+    return max(owners, key=len) if owners else None
+
+
+def owned_files(root: Path, name: str, cfg: dict, extensions: tuple) -> list:
+    """This module's own source files, relative to the module. Nested modules keep theirs."""
+    return [p if name == "." else p[len(name) + 1:] for p in repo_files(root)
+            if p.endswith(extensions) and owner_of(p, cfg["modules"]) == name]
+
+
+REDACT = [
+    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer|basic)?\s*\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"), "[REDACTED]"),
+    (re.compile(r"(?i)(\w+://)[^:/@\s]+:[^@\s]+@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key)[\w.-]*)(\"?\s*[:=]\s*\"?)[^\s\",;&]+"),
+     r"\1\2[REDACTED]"),
+]
+
+
+def redact(text: str) -> str:
+    for pattern, replacement in REDACT:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+class Run:
+    def __init__(self, root: Path):
+        self.root = root
+        self.checks: list = []
+        self.logs = root / ".harness" / "results"
+        self.logs.mkdir(parents=True, exist_ok=True)
+
+    def record(self, name: str, errors: list, note: str = "") -> bool:
+        ok = not errors
+        self.checks.append({"name": name, "ok": ok, "note": note, "errors": errors[:50]})
+        print(f"{'PASS' if ok else 'FAIL'}  {name}{'  (' + note + ')' if note else ''}", flush=True)
+        for error in errors[:20]:
+            print(f"      - {error}")
+        if len(errors) > 20:
+            print(f"      ... and {len(errors) - 20} more")
+        return ok
+
+    def log_path(self, label: str) -> Path:
+        return self.logs / (re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-") + ".log")
+
+    def fresh_dir(self, label: str) -> Path:
+        """An empty folder for reports, so an old one is never judged."""
+        out = self.log_path(label).with_suffix("")
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(parents=True)
+        return out
+
+    def command(self, label: str, argv: list, cwd: Path, env: dict | None = None) -> list:
+        """Run a command, keep a redacted log, return errors."""
+        log = self.log_path(label)
+        try:
+            done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
+                                  text=True, errors="replace")
+        except OSError as exc:
+            return [f"could not run {argv[0]}: {exc.strerror}"]
+        text = redact(done.stdout)
+        log.write_text(text, encoding="utf-8")
+        if done.returncode == 0:
+            return []
+        tail = [line for line in text.splitlines() if line.strip()][-15:]
+        return [f"'{' '.join(map(str, argv[:6]))}' exited {done.returncode}", *tail,
+                f"full log: {log.relative_to(self.root)}"]
+
+
+def scanner(name: str) -> tuple:
+    """(path, errors, note). A scanner may be missing on a laptop, never in CI."""
+    tool = shutil.which(name)
+    if tool:
+        return tool, [], ""
+    if os.environ.get("CI"):
+        return None, [f"{name} is not installed in CI"], ""
+    return None, [], f"{name} not installed here; CI runs it"
+
+
+def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> None:
+    """Fail on HIGH or CRITICAL vulnerabilities that have a fix."""
+    tool, errors, note = scanner("trivy")
+    name = f"{label}: vulnerable dependencies"
+    if not tool:
+        run.record(name, errors, note)
+        return
+    out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
+    out.unlink(missing_ok=True)
+    ignore = run.root / ".trivyignore.yaml"
+    errors = run.command(f"{label} trivy", [
+        tool, scan[0], "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--ignore-unfixed", "--list-all-pkgs",
+        "--format", "json", "--output", str(out), *(["--ignorefile", str(ignore)] if ignore.is_file() else []),
+        *scan[1:]], run.root)
+    if errors or not out.exists():
+        run.record(name, errors or ["the scanner wrote no report"])
+        return
+    results = json.loads(out.read_text(encoding="utf-8")).get("Results") or []
+    packages = sum(len(r.get("Packages") or []) for r in results)
+    found = {(v["PkgName"], v["InstalledVersion"], v["VulnerabilityID"], v["Severity"], v.get("FixedVersion", "?"))
+             for r in results for v in r.get("Vulnerabilities") or []}
+    errors = [f"{p} {have}: {cve} ({how}), fixed in {fix}" for p, have, cve, how, fix in sorted(found)]
+    if must_find and not packages:
+        errors.append("the scanner saw no packages, so nothing was checked")
+    run.record(name, errors, f"{packages} packages")
+
+
+def read_junit(paths: list) -> dict:
+    totals = {"run": 0, "failed": 0, "skipped": 0}
+    for path in paths:
+        node = ET.parse(path).getroot()
+        for suite in ([node] if node.tag == "testsuite" else node.iter("testsuite")):
+            tests, skipped = int(suite.get("tests", 0)), int(suite.get("skipped", 0))
+            totals["run"] += tests - skipped
+            totals["skipped"] += skipped
+            totals["failed"] += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+    return totals
+
+
+def judge_tests(totals: dict, tier: str) -> list:
+    errors = []
+    if totals["run"] == 0:
+        errors.append("no test ran")
+    if totals["failed"]:
+        errors.append(f"{totals['failed']} test(s) failed")
+    if totals["skipped"] and tier != "light":
+        errors.append(f"{totals['skipped']} test(s) skipped; skipped tests are not allowed")
+    return errors
+
+
+def judge_coverage(covered: dict, floor: int) -> tuple:
+    """covered: {'line': (hit, total), 'branch': (hit, total)}"""
+    errors, notes = [], []
+    if covered["line"][1] == 0:
+        return ["coverage report contains no code"], ""
+    for kind, (hit, total) in covered.items():
+        if total == 0:
+            continue
+        notes.append(f"{kind} {100 * hit / total:.1f}%")
+        if 100 * hit < floor * total:
+            errors.append(f"{kind} coverage {100 * hit / total:.1f}% is below {floor}%")
+    return errors, ", ".join(notes)

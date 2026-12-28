@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Create a project from the harness. Used by the /new-project skill. Python 3.9+, needs git and gh.
 
+  new_project.py stacks                           the stacks the gate can test
   new_project.py scaffold NAME [--into DIR]       new folder, first commit on main, branch harness/setup
   new_project.py check FOLDER                     is the setup ready for the owner to review?
   new_project.py describe FOLDER                  print the pull request description
@@ -217,6 +218,7 @@ def protect(folder: Path, repo: str) -> str:
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("stacks")
     one = commands.add_parser("scaffold")
     one.add_argument("name")
     one.add_argument("--into", type=Path, default=HARNESS_REPO.parent)
@@ -229,7 +231,10 @@ def main(argv: list) -> int:
     choice.add_argument("--public", dest="visibility", action="store_const", const="public")
     args = parser.parse_args(argv)
     try:
-        if args.command == "scaffold":
+        if args.command == "stacks":
+            for name, profile in gate.PROFILES.items():
+                print(f"{name}: {profile.__doc__.strip()}")
+        elif args.command == "scaffold":
             print(scaffold(args.name, args.into))
         elif args.command == "check":
             print(check(args.folder.resolve()))

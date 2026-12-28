@@ -22,18 +22,42 @@ It asks a few questions, writes the constitution, the design and the milestone p
 
 New projects always use the version on this repository's `main`, never unmerged local edits.
 
+## The stack decides the CI stages
+
+`harness.yaml` maps each code folder to a profile. `/new-project` fills it in from your answers.
+
+```yaml
+modules:
+  api: java
+  web: javascript
+```
+
+CI then runs **Plan**, **Guards**, one job for each module with that stack's own tools, and finally **Harness gate**, the only check `main` requires. If any job fails, or is skipped while there is code to test, the gate fails.
+
+| | python | java | javascript (and TypeScript) | rust |
+|---|---|---|---|---|
+| Format | | google-java-format | | cargo fmt |
+| Lint and bugs | Ruff | SpotBugs | ESLint | Clippy |
+| Types | | compiler | tsc, strict | compiler |
+| Tests | pytest | Maven, JUnit | Vitest | cargo test |
+| Coverage | lines, branches | lines, branches | lines, branches | lines |
+| Vulnerable dependencies | yes | yes | yes | yes |
+
+**Adding a stack:** write `.harness/profiles/<name>.py` on a `harness/*` branch, add its tools to `install-tools.sh` and its setup step to `gate.yml`, and add a `Real...` test with planted failures. Code in a language without a profile always fails.
+
 ## What `./verify` checks
 
 | Check | Fails when |
 |---|---|
-| Source ownership | Any code file has no profile that tests it |
+| Source ownership | Any code file has no profile that tests it, or sits where its tools ignore it |
 | Tests | One fails, one is skipped, or none ran |
-| Coverage | Any module is under the floor for lines or branches (default 80%) |
-| Lint | Ruff finds a problem (Python only for now) |
+| Coverage | Any module is under the floor (default 80%), or any code is hidden from the measurement |
 | Dependencies | A HIGH or CRITICAL vulnerability has a fix you haven't taken |
 | Guards | Secrets, personal data, forbidden files, broken or unpinned GitHub Actions |
 | Constitution and design | Code exists while `NEEDS CLARIFICATION` is still there |
 | Plan | `plan.md` is malformed, or a milestone is `DONE` with open boxes |
+
+`./verify --only web` checks one module. `./verify --guards` runs only the shared checks. Work is done when plain `./verify` passes.
 
 The result is saved to `.harness/results/verify.json` with the commit it ran on.
 On pull requests CI also checks the branch, title, evidence, one-milestone scope and that the gate itself was not touched.
@@ -48,7 +72,7 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 To update an existing project, replace its `.harness/` and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific.
 
-The scanners (gitleaks, actionlint, trivy) always run in CI. To run them locally too: `brew install gitleaks actionlint trivy`.
+The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 
 A new vulnerability can turn a project red overnight. Upgrade the package. If that isn't possible yet, accept it for at most 90 days in `.trivyignore.yaml`, on a `harness/*` branch:
 
@@ -61,5 +85,5 @@ vulnerabilities:
 
 ```bash
 python3 -m unittest discover -s .harness/tests                             # fast
-HARNESS_E2E=python,java python3 -m unittest discover -s .harness/tests     # builds real projects
+HARNESS_E2E=rust python3 -m unittest discover -s .harness/tests -k Real    # builds a real project; any stack
 ```

@@ -18,7 +18,7 @@ The tool is `python3 "${CLAUDE_SKILL_DIR}/new_project.py"`, called TOOL below.
 
 ## 1. Ask, once
 If the statement is empty, ask for it and stop. Otherwise send one message with at most 5 questions, and only questions whose answer would change the plan. Give your suggested answer with each. Always include:
-- **Name and stack:** suggest a repository name (lowercase, hyphens) and a stack. The gate can test only Python and Java, so say so if the problem needs anything else.
+- **Name and stack:** suggest a repository name (lowercase, hyphens) and a stack, with one reason tied to the problem. Different folders may use different stacks. Offer only stacks the gate can test: what `TOOL stacks` prints. If the owner needs another, stop and say that a profile must be added to agent-harness first. Never write one here.
 - **Private or public?** Suggest private. On a free GitHub plan the rules on `main` are enforced only for public repositories.
 
 Wait for the answers. Do not ask a second round; write any remaining guess into the constitution under `## Assumptions`.
@@ -33,7 +33,7 @@ Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `har
   - "Parts" names real folders or files and gives each a boundary. "Data" has exact field names and types.
   - "Decisions" are the 3 to 7 choices that would be expensive to change later, each with a real alternative you rejected and why.
   - "Risks" name the milestone or rule that catches each one. If nothing catches it, fix the plan.
-- **`harness.yaml`**: list every code folder the plan will use under `modules`. Agents cannot change this file during a milestone. Leave `tier` and `coverage` alone unless the owner chose otherwise.
+- **`harness.yaml`**: list every code folder the plan will use under `modules`, each with its stack. This decides which jobs CI runs. Agents cannot change this file during a milestone. Leave `tier` and `coverage` alone unless the owner chose otherwise.
 - **`plan.md`**: add the milestones under `## Milestones`, in the format shown in that file.
   - Usually 4 to 10. Each fits one session and ends in something that runs.
   - M01 is the thinnest working slice: build files, one real behaviour, one real test. Never "set up the project" alone.
