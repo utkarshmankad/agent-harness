@@ -21,13 +21,19 @@ elif a[:2] == ["repo", "view"]: print("me/demo")
 elif a[0] == "api" and "POST" in a:
     if os.environ.get("GH_FREE"): sys.exit("gh: Upgrade to GitHub Pro or make this repository public to enable this feature.")
     json.loads(pathlib.Path(a[a.index("--input") + 1]).read_text()); (state / "ruleset").touch()
+elif a[0] == "api" and "PATCH" in a: (state / "pr").write_text(json.load(sys.stdin)["body"])
 elif a[0] == "api": print("main: harness gate" if (state / "ruleset").exists() else "")
-elif a[:2] == ["pr", "view"]: print("https://pr/1") if (state / "pr").exists() else sys.exit(1)
+elif a[:2] == ["pr", "view"]:
+    if not (state / "pr").exists(): sys.exit(1)
+    status = os.environ.get("GH_PR", "OPEN")
+    print(status if "--jq" in a else json.dumps({"number": 1, "url": "https://pr/1", "state": status}))
 elif a[:2] == ["pr", "create"]:
     if os.environ.get("GH_BREAK"): sys.exit("network down")
     (state / "pr").write_text(a[a.index("--body") + 1]); print("https://pr/1")
 """
-PLAN = "\n### M0{n} — Step {n}\n- **Status:** PENDING\n- **Depends on:** —\n\n**Done when:**\n- [ ] prints {n}\n"
+CONSTITUTION = "# C\n## Problem\nCount things.\n## Must always be true\n1. Exact.\n## Assumptions\n- One user.\n## Limits\n- Small.\n"
+DESIGN = "# D\n## Shape\nin to out\n## Parts\ncli\n## Decisions\nplain files\n## Risks\nbad rows\n"
+PLAN = "\n### M0{n} — Step {n}\n- **Status:** PENDING\n- **Depends on:** {d}\n\nPrints {n}. Then stops.\n\n**Done when:**\n- [ ] prints {n}\n"
 
 
 class NewProject(unittest.TestCase):
@@ -57,10 +63,11 @@ class NewProject(unittest.TestCase):
         return done.stdout + done.stderr
 
     def fill(self):
-        (self.project / "docs/constitution.md").write_text("# Constitution\nSettled.\n")
+        (self.project / "docs/constitution.md").write_text(CONSTITUTION)
+        (self.project / "docs/design.md").write_text(DESIGN)
         (self.project / "README.md").write_text("# demo\n")
         with open(self.project / "plan.md", "a") as fh:
-            fh.write(PLAN.format(n=1) + PLAN.format(n=2))
+            fh.write(PLAN.format(n=1, d="—") + PLAN.format(n=2, d="M01"))
         with open(self.project / "harness.yaml", "a") as fh:
             fh.write("  .: python\n")
 
@@ -85,7 +92,7 @@ class NewProject(unittest.TestCase):
     def test_check(self):
         self.tool("scaffold", "demo")
         out = self.tool("check", self.project, ok=False)
-        for reason in ("constitution.md still says", "README.md still says", "at least 2 milestones", "no modules"):
+        for reason in ("constitution.md still says", "design.md still says", "README.md still says", "needs a '## Assumptions'", "at least 2 milestones", "no modules"):
             self.assertIn(reason, out)
         self.fill()
         self.assertIn("VERIFIED: ", self.tool("check", self.project))
@@ -109,6 +116,9 @@ class NewProject(unittest.TestCase):
         self.assertEqual(sum(c[:2] == ["repo", "create"] for c in calls), 1)
         self.assertTrue(all("--public" not in c and c[:2] != ["pr", "merge"] for c in calls))
         body = (self.state / "pr").read_text()
+        for part in ("Count things.", "- One user.", "1. Exact.", "| **M02** | Step 2 | Prints 2. | 1 |", "M01 --> M02",
+                     "in to out", "plain files", "bad rows", "2 milestones, 2 checks", "me/demo/blob/harness/setup/plan.md"):
+            self.assertIn(part, body)
         head = self.git("rev-parse", "--short=7", "HEAD").strip()
         self.assertIn(f"checks passed at {head}\n", body)
         self.assertEqual(self.git("rev-parse", "origin/harness/setup").strip()[:7], head)
@@ -118,6 +128,15 @@ class NewProject(unittest.TestCase):
         done = subprocess.run([sys.executable, ".harness/gate.py", "pr"], cwd=self.project, env={**self.env, **env},
                               capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_publish_again_updates_the_pull_request(self):
+        self.tool("scaffold", "demo")
+        self.fill()
+        self.tool("publish", self.project, "--private")
+        (self.project / "docs/constitution.md").write_text(CONSTITUTION.replace("One user", "Two users"))
+        self.assertIn("(updated)", self.tool("publish", self.project, "--private"))
+        self.assertIn("- Two users.", (self.state / "pr").read_text())
+        self.assertIn("already merged", self.tool("publish", self.project, "--private", ok=False, GH_PR="MERGED"))
 
     def test_free_plan_is_reported(self):
         self.tool("scaffold", "demo")
