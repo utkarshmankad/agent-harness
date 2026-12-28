@@ -37,6 +37,8 @@ These lines take priority over the skills:
 - Skip brainstorming for docs, settings and one-file fixes.
 
 ## Layout
-- Python: code in `src/`, tests in `tests/`, a `dev` extra in `pyproject.toml`.
-- Java: Maven, `src/main/java` and `src/test/java`. Classes named `*IT` need the failsafe plugin.
-- List every code folder under `modules` in `harness.yaml`. Unlisted code fails the gate.
+Each folder under `modules` in `harness.yaml` uses one stack. Unlisted code fails the gate.
+- **python:** code in `src/`, tests in `tests/`, a `dev` extra in `pyproject.toml`.
+- **java:** Maven, `src/main/java` and `src/test/java`, formatted with google-java-format. Classes named `*IT` need the failsafe plugin.
+- **javascript** (and TypeScript): npm with a committed `package-lock.json`, ESLint, Vitest with `@vitest/coverage-v8`, `strict` TypeScript. Code in `src/`, tests in `tests/` or as `src/**/*.test.ts`.
+- **rust:** committed `Cargo.lock`, and a `rust-toolchain.toml` that pins an exact version with `clippy`, `rustfmt` and `llvm-tools`.

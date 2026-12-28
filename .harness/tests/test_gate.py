@@ -1,6 +1,7 @@
 """Tests for the gate. Fast by default; HARNESS_E2E=python,java also builds real projects."""
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -40,7 +41,7 @@ def plan(s1="PENDING", s2="PENDING", t1=" ", t2=" ", pr="—"):
 
 
 SCANNER = """#!/usr/bin/env python3
-# Stands in for trivy and actionlint. E2E tests use the real ones.
+# Stands in for trivy, actionlint and google-java-format. E2E tests use the real ones.
 import json, os, sys
 if "trivy" in sys.argv[0]:
     vulns = [{"PkgName": "old", "InstalledVersion": "1", "VulnerabilityID": "CVE-1", "Severity": "HIGH", "FixedVersion": "2"}]
@@ -48,7 +49,7 @@ if "trivy" in sys.argv[0]:
     if mode == "crash": sys.exit("no database")
     report = {"Results": [{"Packages": [] if mode == "blind" else [{}], "Vulnerabilities": vulns if mode == "vulnerable" else None}]}
     open(sys.argv[sys.argv.index("--output") + 1], "w").write(json.dumps(report))
-elif "BROKEN" in "".join(open(p).read() for p in sys.argv[2:]): sys.exit("x.yml:1: broken workflow")
+elif "BROKEN" in "".join(open(p).read() for p in sys.argv[2:] if os.path.isfile(p)): sys.exit("x.yml:1: broken file")
 """
 
 
@@ -72,7 +73,7 @@ class Project(unittest.TestCase):
         if not self.real_scanners:
             tools = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, tools, ignore_errors=True)
-            for name in ("trivy", "actionlint"):
+            for name in ("trivy", "actionlint", "google-java-format"):
                 (tools / name).write_text(SCANNER)
                 (tools / name).chmod(0o755)
             self.env["PATH"] = f"{tools}:{self.env['PATH']}"
@@ -90,8 +91,8 @@ class Project(unittest.TestCase):
     def configure(self, modules, tier="standard"):
         self.write("harness.yaml", CONFIG.format(tier=tier, modules=modules))
 
-    def verify(self):
-        done = self.sh("./verify")
+    def verify(self, *args):
+        done = self.sh("./verify", *args)
         result = json.loads((self.dir / ".harness/results/verify.json").read_text())
         self.assertEqual(done.returncode == 0, result["ok"])
         return result["ok"], done.stdout + done.stderr
@@ -119,8 +120,26 @@ class Guards(Project):
 
     def test_language_without_a_profile_fails(self):
         self.configure("  .: python\n")
-        self.write("web/app.ts", "export {}\n")
-        self.fails("no profile can test .ts")
+        self.write("web/app.go", "package main\n")
+        self.fails("no profile can test .go")
+
+    def test_modules_become_ci_jobs(self):
+        self.configure("  .: python\n  web: javascript\n  later: rust\n")
+        self.write("src/a.py", "x = 1\n")
+        self.write("web/src/a.ts", "export const x = 1;\n")
+        out = self.sh(sys.executable, "-I", ".harness/gate.py", "modules").stdout
+        self.assertEqual(json.loads(out), [
+            {"name": "python (.)", "folder": ".", "profile": "python"},
+            {"name": "javascript (web)", "folder": "web", "profile": "javascript"}])
+        ok, out = self.verify("--guards")
+        self.assertTrue(ok, out)
+        self.assertIn("VERIFIED (guards only)", out)
+        ok, out = self.verify("--only", "web")
+        self.assertFalse(ok)
+        self.assertIn("javascript web: setup", out)
+        self.assertNotIn("personal data", out)
+        for folder in ("later", "other"):  # nothing checked is never a pass
+            self.assertFalse(self.verify("--only", folder)[0])
 
     def test_code_outside_the_measured_folders_fails(self):
         self.configure("  .: python\n")
@@ -151,7 +170,7 @@ class Guards(Project):
 
     def test_broken_workflow(self):
         self.write(".github/workflows/x.yml", "BROKEN\n")
-        self.fails("broken workflow")
+        self.fails("broken file")
 
     def test_missing_scanners_fail_only_in_ci(self):
         self.env["PATH"] = os.pathsep.join(
@@ -213,6 +232,21 @@ class Plan(unittest.TestCase):
             self.assertTrue(any(reason in e for e in gate.parse_plan(text)[1]), (reason, gate.parse_plan(text)[1]))
 
 
+class FinalVerdict(unittest.TestCase):
+    def test_jobs(self):
+        def judge(**results):
+            jobs = {"plan": "success", "guards": "success", "stack": "success", **results}
+            return gate.judge_jobs({k: {"result": v} for k, v in jobs.items() if v})
+        self.assertEqual(judge(), [])
+        for result in ("failure", "cancelled", "skipped", None):
+            for job in ("plan", "guards", "stack"):
+                self.assertEqual(judge(**{job: result}), [f"{job}: {result or 'missing'}"])
+
+    def test_a_project_without_code_gets_a_named_job(self):
+        self.assertEqual(gate.ci_jobs({"modules": {"later": "rust"}}, ["README.md"]),
+                         [{"name": "No code yet", "folder": "", "profile": "none"}])
+
+
 class PullRequests(unittest.TestCase):
     CODE = ["src/a.py", "tests/test_a.py", "plan.md"]
 
@@ -238,6 +272,15 @@ class PullRequests(unittest.TestCase):
         self.rejected("depends on M01", ref="feat/m02-b", title="feat(m02): b")
         self.rejected("not in the approved plan", ref="feat/m03-b", title="feat(m03): b")
         self.rejected("already DONE", old=plan(s1="DONE", t1="x", pr="PR #3"))
+
+    def test_inline_tests_count(self):
+        rust = ["src/lib.rs", "plan.md"]
+        self.rejected("no test changed", changed=rust)
+        self.assertEqual(self.judge(changed=rust, inline_tests=True), [])
+        pattern = gate.PROFILES["rust"].INLINE_TEST
+        for line, expected in (("+    #[test]", True), ("+#[tokio::test]", True), ("+        assert_eq!(a, b);", True),
+                               ("+    let test = 1;", False), ("     #[test]", False)):
+            self.assertEqual(bool(re.search(pattern, line, re.M)), expected, line)
 
     def test_evidence_is_required(self):
         self.rejected("## Verification", body="## Verification\nnone\n")
@@ -343,6 +386,11 @@ class JavaReports(Project):
         self.env["FAKE_TRIVY"] = "blind"  # normal for a Java project without runtime dependencies
         self.assertIn("0 packages", self.passes())
 
+    def test_format(self):
+        self.java(3, 0, 0, 90, 10)
+        self.write("src/main/java/A.java", "class A {} // BROKEN\n")
+        self.fails("FAIL  java .: format")
+
     def test_integration_tests_must_run(self):
         self.java(3, 0, 0, 90, 10)
         self.write("src/test/java/AIT.java", "class AIT {}\n")
@@ -352,6 +400,36 @@ class JavaReports(Project):
         self.java(3, 0, 0, 90, 10)
         self.write("other/src/main/java/B.java", "class B {}\n")
         self.fails("other: no coverage report")
+
+
+class RustCoverage(unittest.TestCase):
+    """Reading lcov, tested without LLVM. HARNESS_E2E=rust runs the real thing."""
+    LIB = ("pub fn a() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        super::a();\n    }\n}\n"
+           "\npub fn b() {}\n")
+
+    def judge(self, files, lcov):
+        folder = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, folder)
+        for path, text in files.items():
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_text(text)
+        report = "".join(f"SF:{folder / path}\n" + "".join(f"DA:{n},{h}\n" for n, h in rows) for path, rows in lcov.items())
+        return gate.PROFILES["rust"].judge_lcov(folder, list(files), report, 80)
+
+    def test_inline_tests_do_not_flatter(self):
+        rows = [(1, 0), (2, 0), (3, 0), *((n, 1) for n in range(5, 12)), (13, 1)]
+        errors, note = self.judge({"src/lib.rs": self.LIB}, {"src/lib.rs": rows})
+        self.assertEqual(note, "line 25.0%")
+        self.assertTrue(errors)
+
+    def test_hidden_code(self):
+        covered = {"src/lib.rs": [(1, 1)]}
+        errors, _ = self.judge({"src/lib.rs": "fn a() {}\n", "src/dead.rs": "pub(crate) async fn x() {}\n"}, covered)
+        self.assertIn("declared with 'mod'", errors[0])
+        errors, _ = self.judge({"src/lib.rs": "fn a() {}\n", "src/types.rs": "pub struct X;\n"}, covered)
+        self.assertEqual(errors, [])
+        errors, _ = self.judge({"src/lib.rs": "#[coverage(off)]\nfn a() {}\n"}, covered)
+        self.assertIn("not allowed", errors[0])
 
 
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
@@ -411,10 +489,10 @@ class RealJava(Project):
     def test_all_outcomes(self):
         self.configure("  .: java\n")
         self.write("pom.xml", POM)
-        self.write("src/main/java/demo/Calc.java", "package demo;\npublic class Calc {\n"
+        self.write("src/main/java/demo/Calc.java", "package demo;\n\npublic class Calc {\n"
                    "  public static int sign(int n) {\n    if (n < 0) {\n      return -1;\n    }\n    return 1;\n  }\n}\n")
-        test = ("package demo;\nimport static org.junit.jupiter.api.Assertions.assertEquals;\nimport org.junit.jupiter.api.Test;\n"
-                "class CalcTest {\n  @Test void sign() {\n    new Calc();\n    assertEquals(-1, Calc.sign(-5));\n    %s\n  }\n}\n")
+        test = ("package demo;\n\nimport static org.junit.jupiter.api.Assertions.assertEquals;\n\nimport org.junit.jupiter.api.Test;\n"
+                "\nclass CalcTest {\n  @Test\n  void sign() {\n    new Calc();\n    assertEquals(-1, Calc.sign(-5));\n    %s\n  }\n}\n")
         path = "src/test/java/demo/CalcTest.java"
         self.write(path, test % "assertEquals(1, Calc.sign(5));")
         self.passes()
@@ -429,6 +507,110 @@ class RealJava(Project):
             self.write("pom.xml", POM.replace("<dependencies>", "<dependencies><dependency><groupId>org.apache.logging.log4j"
                        "</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>"))
             self.fails("log4j-core 2.14.1: CVE-2021-44228 (CRITICAL)")
+            self.write("pom.xml", POM)
+        source = (self.dir / "src/main/java/demo/Calc.java").read_text()
+        self.write("src/main/java/demo/Calc.java", source.replace("  public static", "public static"))
+        self.fails("FAIL  java .: format")
+        self.write("src/main/java/demo/Calc.java", source.replace("int n) {", "int n) {\n    String s = null;\n    if (n == 99) {\n"
+                   "      return s.length();\n    }"))
+        self.fails("FAIL  java .: bugs")
+
+
+@unittest.skipUnless("javascript" in E2E, "set HARNESS_E2E=javascript")
+class RealJavaScript(Project):
+    real_scanners = True
+
+    def test_all_outcomes(self):
+        self.configure("  web: javascript\n")
+        web = self.dir / "web"
+        self.write("web/package.json", json.dumps({"name": "demo", "version": "0.0.0", "private": True, "type": "module"}))
+        self.write("web/src/calc.ts", "export function sign(n: number): number {\n  if (n < 0) return -1;\n  return 1;\n}\n")
+        self.write("web/src/types.ts", "export interface Point {\n  x: number;\n}\n")
+        good = ('import { expect, test } from "vitest";\nimport { sign } from "../src/calc.js";\n\ntest("sign", () => {\n'
+                "  expect(sign(-5)).toBe(-1);\n  expect(sign(5)).toBe(1);\n});\n")
+        test = "web/tests/calc.test.ts"
+        self.write(test, good)
+        strict = {"compilerOptions": {"strict": True, "module": "nodenext", "target": "es2023", "skipLibCheck": True},
+                  "include": ["src", "tests"]}
+        self.write("web/tsconfig.json", json.dumps(strict))
+        self.write("web/eslint.config.js", 'import js from "@eslint/js";\nimport ts from "typescript-eslint";\n\n'
+                   "export default ts.config(js.configs.recommended, ts.configs.recommended);\n")
+        self.fails("package-lock.json is missing")
+        subprocess.run(["npm", "install", "-s", "-D", "vitest@5", "eslint@10", "@eslint/js@10", "typescript-eslint@8",
+                        "typescript@%s" % os.environ.get("HARNESS_TS", "6")], cwd=web, check=True)
+        self.fails("npm install -D @vitest/coverage-v8")
+        subprocess.run(["npm", "install", "-s", "-D", "@vitest/coverage-v8@5"], cwd=web, check=True)
+        self.assertIn("line 100.0%, branch 100.0%", self.passes())
+
+        def planted(path, text, reason):
+            old = (self.dir / path).read_text() if (self.dir / path).exists() else None
+            self.write(path, text)
+            self.fails(reason)
+            (self.dir / path).unlink() if old is None else self.write(path, old)
+
+        planted(test, good.replace("toBe(1)", "toBe(9)"), "1 test(s) failed")
+        planted(test, good + 'test.skip("later", () => {});\n', "1 test(s) skipped")
+        planted(test, good + 'test.only("focus", () => {});\n', "FAIL  javascript web: tests")
+        planted(test, "export {};\n", "No test suite found")
+        hidden = "export function hidden(a: number): number {\n" + "  a += 1;\n" * 9 + "  return a;\n}\n"
+        planted("web/src/hidden.ts", hidden, "line coverage")
+        planted("web/src/hidden.ts", "/* v8 ignore file */\n" + hidden, "'ignore' comments")
+        self.write("web/src/hidden.ts", hidden)
+        planted("web/vitest.config.ts", 'import { defineConfig } from "vitest/config";\n\nexport default defineConfig({\n'
+                '  test: { coverage: { exclude: ["src/hidden.ts"] } },\n});\n', "src/hidden.ts: missing from the coverage report")
+        (web / "src/hidden.ts").unlink()
+        planted("web/src/calc.ts", (web / "src/calc.ts").read_text() + "const unused = 1;\n", "no-unused-vars")
+        planted("web/src/calc.ts", (web / "src/calc.ts").read_text() + 'export const n: number = "x";\n', "TS2322")
+        planted("web/tsconfig.json", json.dumps({**strict, "include": ["tests"], "exclude": ["src"]}), "src/types.ts: tsconfig.json leaves")
+        planted("web/tsconfig.json", json.dumps({**strict, "compilerOptions": {**strict["compilerOptions"], "strict": False}}),
+                '"strict": true')
+        planted("web/stray.ts", "export {};\n", "must be in src/ or tests/")
+        self.passes()
+        if shutil.which("trivy"):
+            subprocess.run(["npm", "install", "-s", "lodash@4.17.15"], cwd=web, check=True)
+            self.fails("lodash 4.17.15: CVE-")
+
+
+@unittest.skipUnless("rust" in E2E, "set HARNESS_E2E=rust")
+class RealRust(Project):
+    real_scanners = True
+
+    def test_all_outcomes(self):
+        measured = shutil.which("cargo-llvm-cov")
+        self.configure("  .: rust\n")
+        self.write("Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n')
+        good = ("pub fn sign(n: i32) -> i32 {\n    if n < 0 {\n        return -1;\n    }\n    1\n}\n\n#[cfg(test)]\nmod tests {\n"
+                "    use super::*;\n\n    #[test]\n    fn negative() {\n        assert_eq!(sign(-5), -1);\n    }\n}\n")
+        self.write("src/lib.rs", good)
+        self.write("tests/positive.rs", "#[test]\nfn positive() {\n    assert_eq!(demo::sign(5), 1);\n}\n")
+        self.sh("cargo", "generate-lockfile")
+        self.fails("rust-toolchain.toml must pin")
+        self.write("rust-toolchain.toml", '[toolchain]\nchannel = "1.100.1"\ncomponents = ["clippy", "rustfmt", "llvm-tools"]\n')
+        out = self.passes()
+        self.assertIn("tests  (2 ran)", out)
+        if measured:
+            self.assertIn("line 100.0%", out)
+
+        def planted(path, text, reason):
+            old = (self.dir / path).read_text() if (self.dir / path).exists() else None
+            self.write(path, text)
+            self.fails(reason)
+            (self.dir / path).unlink() if old is None else self.write(path, old)
+
+        planted("src/lib.rs", good.replace("sign(-5), -1", "sign(-5), 7"), "1 test(s) failed")
+        planted("src/lib.rs", good.replace("    #[test]\n", "    #[test]\n    #[ignore]\n"), "1 test(s) skipped")
+        planted("src/lib.rs", good.replace("    1\n", "        1\n"), "FAIL  rust .: format")
+        planted("src/lib.rs", good.replace("        return -1;\n    }\n    1\n", "        return -1;\n    }\n    return 1;\n"),
+                "FAIL  rust .: lint")
+        planted("stray.rs", "fn main() {}\n", "otherwise Cargo ignores it")
+        if measured:
+            planted("src/lib.rs", "pub fn unused(a: i32) -> i32 {\n    let b = a + 1;\n    b * 2\n}\n\n" + good, "line coverage")
+            planted("src/dead.rs", "pub fn dead() -> i32 {\n    7\n}\n", "src/dead.rs: not in the coverage report")
+        self.passes()
+        if shutil.which("trivy"):
+            self.write("Cargo.toml", (self.dir / "Cargo.toml").read_text() + '\n[dependencies]\ntime = "=0.1.43"\nsmallvec = "=1.6.0"\n')
+            self.sh("cargo", "generate-lockfile")
+            self.fails("smallvec 1.6.0: CVE-2021-25900 (CRITICAL)")
 
 
 if __name__ == "__main__":

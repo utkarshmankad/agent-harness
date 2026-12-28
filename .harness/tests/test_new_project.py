@@ -71,11 +71,16 @@ class NewProject(unittest.TestCase):
         with open(self.project / "harness.yaml", "a") as fh:
             fh.write("  .: python\n")
 
+    def test_stacks(self):
+        self.assertEqual([line.split(":")[0] for line in self.tool("stacks").splitlines()], ["java", "javascript", "python", "rust"])
+
     def test_scaffold(self):
         self.assertIn(str(self.project.name), self.tool("scaffold", "demo"))
         files = self.git("ls-files").split()
         self.assertIn(".harness/gate.py", files)
+        self.assertIn(".harness/profiles/rust.py", files)
         self.assertTrue(os.access(self.project / "verify", os.X_OK))
+        self.assertTrue(os.access(self.project / ".harness/choose-gate.sh", os.X_OK))
         self.assertFalse([f for f in files if "skills" in f or "e2e" in f or "test_new_project" in f], files)
         self.assertIn("project: demo", (self.project / "harness.yaml").read_text())
         self.assertEqual(self.git("branch", "--show-current").strip(), "harness/setup")

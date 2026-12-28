@@ -1,36 +1,52 @@
 #!/usr/bin/env python3
 """The harness gate. Standard library only, Python 3.9+.
 
-  gate.py verify [--root DIR]   guards, tests, coverage; writes .harness/results/verify.json
-  gate.py pr     [--root DIR]   pull-request rules (CI only, reads PR_* and *_SHA variables)
-  gate.py plan   [--root DIR]   checks plan.md on its own
+  gate.py verify  [--root DIR] [--only FOLDER | --guards]
+                                everything, one module, or only the checks every project shares;
+                                writes .harness/results/verify.json
+  gate.py modules [--root DIR]  the stack jobs CI should run, as JSON
+  gate.py combine               the final verdict over all CI jobs (reads RESULTS)
+  gate.py pr      [--root DIR]  pull-request rules (CI only, reads PR_* and *_SHA variables)
+  gate.py plan    [--root DIR]  checks plan.md on its own
 
 Design rule: anything the gate does not understand is a failure, never a skip.
 """
 from __future__ import annotations
 
+import argparse
+import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-HARNESS = Path(__file__).resolve().parent
-TIERS = ("light", "standard")
-JACOCO = "org.jacoco:jacoco-maven-plugin:0.8.16"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import HARNESS, Run, git, owner_of, repo_files, scanner  # noqa: E402
 
-# Extension -> profile that can test it. None = we know it is code but have no profile yet.
-SOURCE_EXT = {
-    ".py": "python", ".java": "java",
-    **dict.fromkeys((
-        ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte", ".go", ".rs", ".kt", ".kts",
-        ".scala", ".groovy", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp", ".swift", ".dart",
-        ".ex", ".exs", ".lua", ".r", ".pl", ".ipynb"), None),
-}
+TIERS = ("light", "standard")
+
+# Code we recognise but cannot test yet. A profile claims its own extensions; the rest fail the gate.
+OTHER_CODE = (".vue", ".svelte", ".go", ".kt", ".kts", ".scala", ".groovy", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
+              ".h", ".hpp", ".swift", ".dart", ".ex", ".exs", ".lua", ".r", ".pl", ".ipynb", ".js", ".ts", ".rs", ".py",
+              ".java")
+
+
+def load_profiles() -> dict:
+    """One file per stack in .harness/profiles. Its name is what harness.yaml uses."""
+    found = {}
+    for path in sorted((HARNESS / "profiles").glob("*.py")):
+        spec = importlib.util.spec_from_file_location(f"profile_{path.stem}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        found[path.stem] = module
+    return found
+
+
+PROFILES = load_profiles()
+SOURCE_EXT = {**dict.fromkeys(OTHER_CODE), **{ext: name for name, p in PROFILES.items() for ext in p.EXTENSIONS}}
 # Files that define the gate. Only a harness/* branch may change them.
 PROTECTED = (".harness/", ".github/", ".claude/settings.json", "verify", "harness.yaml",
              "AGENTS.md", "docs/constitution.md", ".gitleaks.toml", ".trivyignore.yaml")
@@ -99,68 +115,6 @@ def load_config(root: Path) -> dict:
     return parse_config(path.read_text(encoding="utf-8"))
 
 
-# --------------------------------------------------------------------------- helpers
-
-def git(root: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
-
-
-def repo_files(root: Path) -> list:
-    """Tracked and new files, without ignored ones."""
-    out = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard")
-    return sorted({p for p in out.split("\0") if p and (root / p).is_file()})
-
-
-REDACT = [
-    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer|basic)?\s*\S+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"), "[REDACTED]"),
-    (re.compile(r"(?i)(\w+://)[^:/@\s]+:[^@\s]+@"), r"\1[REDACTED]@"),
-    (re.compile(r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key)[\w.-]*)(\"?\s*[:=]\s*\"?)[^\s\",;&]+"),
-     r"\1\2[REDACTED]"),
-]
-
-
-def redact(text: str) -> str:
-    for pattern, replacement in REDACT:
-        text = pattern.sub(replacement, text)
-    return text
-
-
-class Run:
-    def __init__(self, root: Path):
-        self.root = root
-        self.checks: list = []
-        self.logs = root / ".harness" / "results"
-        self.logs.mkdir(parents=True, exist_ok=True)
-
-    def record(self, name: str, errors: list, note: str = "") -> bool:
-        ok = not errors
-        self.checks.append({"name": name, "ok": ok, "note": note, "errors": errors[:50]})
-        print(f"{'PASS' if ok else 'FAIL'}  {name}{'  (' + note + ')' if note else ''}", flush=True)
-        for error in errors[:20]:
-            print(f"      - {error}")
-        if len(errors) > 20:
-            print(f"      ... and {len(errors) - 20} more")
-        return ok
-
-    def command(self, label: str, argv: list, cwd: Path) -> list:
-        """Run a command, keep a redacted log, return errors."""
-        log = self.logs / (re.sub(r"[^A-Za-z0-9]+", "-", label).strip("-") + ".log")
-        try:
-            done = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  text=True, errors="replace")
-        except OSError as exc:
-            return [f"could not run {argv[0]}: {exc.strerror}"]
-        text = redact(done.stdout)
-        log.write_text(text, encoding="utf-8")
-        if done.returncode == 0:
-            return []
-        tail = [line for line in text.splitlines() if line.strip()][-15:]
-        return [f"'{' '.join(map(str, argv[:6]))}' exited {done.returncode}", *tail,
-                f"full log: {log.relative_to(self.root)}"]
-
-
 # --------------------------------------------------------------------------- guards
 
 FORBIDDEN = re.compile(r"(^|/)\.env(\.[^/]+)?$|\.(pem|key|p12|jks|log)$|(^|/)(target|node_modules|\.venv|\.idea|"
@@ -219,8 +173,7 @@ def check_ownership(files: list, modules: dict) -> list:
         if ext not in SOURCE_EXT or path.startswith((".harness/", ".claude/")):
             continue
         need = SOURCE_EXT[ext]
-        owners = [m for m in modules if m == "." or path.startswith(m + "/")]
-        owner = max(owners, key=len) if owners else None
+        owner = owner_of(path, modules)
         if need is None:
             errors.append(f"{path}: no profile can test {ext} files yet; add one before adding this code")
         elif owner is None:
@@ -246,16 +199,6 @@ def check_workflows(root: Path) -> list:
             if re.search(r"continue-on-error:\s*true", code):
                 errors.append(f"{where}: continue-on-error hides failures")
     return errors
-
-
-def scanner(name: str) -> tuple:
-    """(path, errors, note). A scanner may be missing on a laptop, never in CI."""
-    tool = shutil.which(name)
-    if tool:
-        return tool, [], ""
-    if os.environ.get("CI"):
-        return None, [f"{name} is not installed in CI"], ""
-    return None, [], f"{name} not installed here; CI runs it"
 
 
 def check_actionlint(run: Run) -> tuple:
@@ -295,199 +238,6 @@ def check_exceptions(root: Path, today: date) -> list:
         elif not timedelta(0) <= date.fromisoformat(ends.group(1)) - today <= timedelta(days=90):
             errors.append(f".trivyignore.yaml: {name} must expire within the next 90 days")
     return errors
-
-
-def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> None:
-    """Fail on HIGH or CRITICAL vulnerabilities that have a fix."""
-    tool, errors, note = scanner("trivy")
-    name = f"{label}: vulnerable dependencies"
-    if not tool:
-        run.record(name, errors, note)
-        return
-    out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
-    out.unlink(missing_ok=True)
-    ignore = run.root / ".trivyignore.yaml"
-    errors = run.command(f"{label} trivy", [
-        tool, scan[0], "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--ignore-unfixed", "--list-all-pkgs",
-        "--format", "json", "--output", str(out), *(["--ignorefile", str(ignore)] if ignore.is_file() else []),
-        *scan[1:]], run.root)
-    if errors or not out.exists():
-        run.record(name, errors or ["the scanner wrote no report"])
-        return
-    results = json.loads(out.read_text(encoding="utf-8")).get("Results") or []
-    packages = sum(len(r.get("Packages") or []) for r in results)
-    found = {(v["PkgName"], v["InstalledVersion"], v["VulnerabilityID"], v["Severity"], v.get("FixedVersion", "?"))
-             for r in results for v in r.get("Vulnerabilities") or []}
-    errors = [f"{p} {have}: {cve} ({how}), fixed in {fix}" for p, have, cve, how, fix in sorted(found)]
-    if must_find and not packages:
-        errors.append("the scanner saw no packages, so nothing was checked")
-    run.record(name, errors, f"{packages} packages")
-
-
-# --------------------------------------------------------------------------- reading results
-
-def read_junit(paths: list) -> dict:
-    totals = {"run": 0, "failed": 0, "skipped": 0}
-    for path in paths:
-        node = ET.parse(path).getroot()
-        for suite in ([node] if node.tag == "testsuite" else node.iter("testsuite")):
-            tests, skipped = int(suite.get("tests", 0)), int(suite.get("skipped", 0))
-            totals["run"] += tests - skipped
-            totals["skipped"] += skipped
-            totals["failed"] += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
-    return totals
-
-
-def judge_tests(totals: dict, tier: str) -> list:
-    errors = []
-    if totals["run"] == 0:
-        errors.append("no test ran")
-    if totals["failed"]:
-        errors.append(f"{totals['failed']} test(s) failed")
-    if totals["skipped"] and tier != "light":
-        errors.append(f"{totals['skipped']} test(s) skipped; skipped tests are not allowed")
-    return errors
-
-
-def judge_coverage(covered: dict, floor: int) -> tuple:
-    """covered: {'line': (hit, total), 'branch': (hit, total)}"""
-    errors, notes = [], []
-    if covered["line"][1] == 0:
-        return ["coverage report contains no code"], ""
-    for kind, (hit, total) in covered.items():
-        if total == 0:
-            continue
-        notes.append(f"{kind} {100 * hit / total:.1f}%")
-        if 100 * hit < floor * total:
-            errors.append(f"{kind} coverage {100 * hit / total:.1f}% is below {floor}%")
-    return errors, ", ".join(notes)
-
-
-# --------------------------------------------------------------------------- profiles
-
-class Python:
-    """src/ holds the code, tests/ holds the tests, pyproject.toml has a 'dev' extra with the test tools."""
-
-    @staticmethod
-    def layout(path: str, shown: str) -> list:
-        if path.startswith(("src/", "tests/")):
-            return []
-        return [f"{shown}: Python code must be in src/ or tests/, otherwise its coverage is not measured"]
-
-    @staticmethod
-    def is_test(path: str) -> bool:
-        return "/tests/" in "/" + path
-
-    @staticmethod
-    def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
-        label = f"python {name}"
-        project = folder / "pyproject.toml"
-        if not project.is_file():
-            run.record(f"{label}: setup", ["pyproject.toml is missing"])
-            return
-        venv, stamp = folder / ".venv", folder / ".venv" / ".harness-stamp"
-        python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        wanted = project.read_text(encoding="utf-8")
-        if not (python.exists() and stamp.exists() and stamp.read_text(encoding="utf-8") == wanted):
-            errors = [] if python.exists() else run.command(f"{label} venv", [sys.executable, "-m", "venv", ".venv"], folder)
-            errors = errors or run.command(
-                f"{label} install",
-                [str(python), "-m", "pip", "install", "-q", "-e", ".[dev]", "pytest", "pytest-cov", "ruff"], folder)
-            if not run.record(f"{label}: setup", errors):
-                return
-            stamp.write_text(wanted, encoding="utf-8")
-        # Scan what is installed: trivy finds nothing in a pyproject.toml. pip only installs; it does not ship.
-        check_dependencies(run, label, ["rootfs", "--skip-dirs", "**/pip", "--skip-dirs", "**/pip-*.dist-info", str(venv)], True)
-        if cfg["tier"] != "light":
-            run.record(f"{label}: lint", run.command(f"{label} lint", [str(python), "-m", "ruff", "check", "src", "tests"], folder))
-        out = run.logs / ("python-" + re.sub(r"\W+", "-", name).strip("-"))
-        shutil.rmtree(out, ignore_errors=True)  # never judge an old report
-        out.mkdir(parents=True)
-        junit, cover = out / "junit.xml", out / "coverage.xml"
-        errors = run.command(f"{label} tests", [
-            str(python), "-m", "pytest", "tests", "-q", f"--junitxml={junit}", "--cov=src", "--cov-branch",
-            f"--cov-config={HARNESS / 'coveragerc'}", f"--cov-report=xml:{cover}", "--cov-fail-under=0"], folder)
-        totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}
-        run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran")
-        if cfg["tier"] == "light":
-            return
-        if not cover.exists():
-            run.record(f"{label}: coverage", ["no coverage report was produced"])
-            return
-        node = ET.parse(cover).getroot()
-        errors, note = judge_coverage({
-            "line": (int(node.get("lines-covered", 0)), int(node.get("lines-valid", 0))),
-            "branch": (int(node.get("branches-covered", 0)), int(node.get("branches-valid", 0)))}, cfg["coverage"])
-        run.record(f"{label}: coverage", errors, note)
-
-
-class Java:
-    """Maven. Code in src/main/java, tests in src/test/java, one coverage floor per Maven module."""
-
-    @staticmethod
-    def layout(path: str, shown: str) -> list:
-        if re.search(r"(^|/)src/(main|test)/java/", path):
-            return []
-        return [f"{shown}: Java code must be in src/main/java or src/test/java, otherwise Maven ignores it"]
-
-    @staticmethod
-    def is_test(path: str) -> bool:
-        return "/src/test/" in "/" + path
-
-    @staticmethod
-    def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
-        label = f"java {name}"
-        if not (folder / "pom.xml").is_file():
-            run.record(f"{label}: setup", ["pom.xml is missing"])
-            return
-        wrapper = folder / ("mvnw.cmd" if os.name == "nt" else "mvnw")
-        maven = str(wrapper) if wrapper.exists() else shutil.which("mvn")
-        if not maven:
-            run.record(f"{label}: setup", ["no ./mvnw wrapper and mvn is not installed"])
-            return
-        own_jacoco = "jacoco-maven-plugin" in (folder / "pom.xml").read_text(encoding="utf-8")
-        goals = ["clean", "verify"] if own_jacoco else [
-            "clean", f"{JACOCO}:prepare-agent", "verify", f"{JACOCO}:report"]
-        errors = run.command(f"{label} build", [maven, "-B", "-ntp", *goals], folder)
-
-        sources = [p for p in repo_files(run.root) if p.endswith(".java")]
-        prefix = "" if name == "." else name + "/"
-        units: dict = {}
-        for path in sources:
-            match = re.match(r"(.*?)src/(main|test)/java/", path)
-            if match and path.startswith(prefix):
-                units.setdefault(match.group(1).rstrip("/") or ".", []).append(path)
-        totals = {"run": 0, "failed": 0, "skipped": 0}
-        coverage_errors, notes = [], []
-        for unit, paths in sorted(units.items()):
-            target = run.root / unit / "target"
-            unit_reports = list(target.glob("surefire-reports/TEST-*.xml"))
-            it_reports = list(target.glob("failsafe-reports/TEST-*.xml"))
-            for key, value in read_junit(unit_reports + it_reports).items():
-                totals[key] += value
-            if any(p.endswith("IT.java") for p in paths) and read_junit(it_reports)["run"] == 0:
-                errors.append(f"{unit}: *IT.java files exist but no integration test ran (configure maven-failsafe-plugin)")
-            if not any("/src/main/java/" in "/" + p for p in paths):
-                continue
-            report = target / "site" / "jacoco" / "jacoco.xml"
-            if not report.exists():
-                coverage_errors.append(f"{unit}: no coverage report, so none of its code was tested")
-                continue
-            counts = {c.get("type"): (int(c.get("covered")), int(c.get("covered")) + int(c.get("missed")))
-                      for c in ET.parse(report).getroot().findall("counter")}
-            bad, note = judge_coverage({"line": counts.get("LINE", (0, 0)), "branch": counts.get("BRANCH", (0, 0))},
-                                       cfg["coverage"])
-            coverage_errors += [f"{unit}: {e}" for e in bad]
-            notes.append(f"{unit}: {note}")
-        run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran")
-        if cfg["tier"] != "light":
-            run.record(f"{label}: coverage", coverage_errors or ([] if notes else ["no Java code was measured"]),
-                       "; ".join(notes))
-        # After the build, so Maven has already resolved every version. A project may have no runtime dependencies.
-        check_dependencies(run, label, ["fs", "--skip-dirs", "**/target", str(folder)], False)
-
-
-PROFILES = {"python": Python, "java": Java}
 
 
 # --------------------------------------------------------------------------- plan.md
@@ -590,7 +340,7 @@ def is_test(path: str) -> bool:
 
 
 def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
-             old_plan: str, new_plan: str, bot: bool = False) -> list:
+             old_plan: str, new_plan: str, bot: bool = False, inline_tests: bool = False) -> list:
     errors = []
     branch = BRANCH.match(ref)
     harness_pr = bool(branch and branch.group("kind") == "harness")
@@ -612,7 +362,8 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
     if "./verify" not in evidence:
         errors.append("the PR body needs a '## Verification' section that shows the ./verify result")
     product = [p for p in code if not is_test(p)]
-    if (branch.group("num") or branch.group("kind") == "fix") and product and not any(is_test(p) for p in code):
+    if (branch.group("num") or branch.group("kind") == "fix") and product and not inline_tests \
+            and not any(is_test(p) for p in code):
         errors.append("product code changed but no test changed")
     if not branch.group("num"):
         kind = branch.group("kind")
@@ -663,15 +414,14 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
 
 # --------------------------------------------------------------------------- commands
 
-def cmd_verify(root: Path) -> int:
-    run = Run(root)
-    try:
-        cfg = load_config(root)
-    except ConfigError as exc:
-        run.record("harness.yaml", [str(exc)])
-        return finish(run, {})
-    run.record("harness.yaml", [], f"{cfg['project']}, {cfg['tier']}")
-    files = repo_files(root)
+def modules_with_code(cfg: dict, files: list) -> list:
+    code = [p for p in files if is_source(p)]
+    return [m for m in cfg["modules"] if any(owner_of(p, cfg["modules"]) == m for p in code)]
+
+
+def guards(run: Run, cfg: dict, files: list) -> None:
+    """The checks every project shares, whatever its stack."""
+    root = run.root
     run.record("every source file has a test profile", check_ownership(files, cfg["modules"]))
     run.record("forbidden files", check_forbidden(files))
     run.record("personal data", check_pii(root, files))
@@ -680,30 +430,72 @@ def cmd_verify(root: Path) -> int:
     run.record("workflows", check_workflows(root) + errors, note)
     run.record("accepted vulnerabilities", check_exceptions(root, date.today()))
     run.record("plan.md", *check_plan(root))
-    code = [p for p in files if is_source(p)]
-    run.record("constitution and design", check_constitution(root, bool(code)))
-    for name, profile in cfg["modules"].items():
-        if any(name == "." or p.startswith(name + "/") for p in code):
-            PROFILES[profile].check(run, name, root / name, cfg)
-        else:
-            print(f"NOTE  module '{name}' has no code yet, so there is nothing to test")
-    if not code:
-        print("NOTE  no code yet: only the guards ran")
-    return finish(run, cfg)
+    run.record("constitution and design", check_constitution(root, any(is_source(p) for p in files)))
 
 
-def finish(run: Run, cfg: dict) -> int:
+def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
+    run = Run(root)
+    scope = "guards only" if only_guards else f"only {only}" if only else ""
+    try:
+        cfg = load_config(root)
+        if only and only not in cfg["modules"]:
+            raise ConfigError(f"harness.yaml has no module {only!r}")
+    except ConfigError as exc:
+        run.record("harness.yaml", [str(exc)])
+        return finish(run, {}, scope)
+    run.record("harness.yaml", [], f"{cfg['project']}, {cfg['tier']}")
+    files = repo_files(root)
+    if not only:
+        guards(run, cfg, files)
+    ready = modules_with_code(cfg, files)
+    if not only_guards:
+        for name in [only] if only else cfg["modules"]:
+            if name in ready:
+                PROFILES[cfg["modules"][name]].check(run, name, root / name, cfg)
+            elif only:
+                run.record(name, ["this module has no code, so nothing was checked"])
+            else:
+                print(f"NOTE  module '{name}' has no code yet, so there is nothing to test")
+        if not ready:
+            print("NOTE  no code yet: only the guards ran")
+    return finish(run, cfg, scope)
+
+
+def ci_jobs(cfg: dict, files: list) -> list:
+    """One CI job for each module with code. Without code, one job that says so: a skipped job proves nothing."""
+    return [{"name": f"{cfg['modules'][m]} ({m})", "folder": m, "profile": cfg["modules"][m]}
+            for m in modules_with_code(cfg, files)] or [{"name": "No code yet", "folder": "", "profile": "none"}]
+
+
+def cmd_modules(root: Path) -> int:
+    print(json.dumps(ci_jobs(load_config(root), repo_files(root))))
+    return 0
+
+
+def judge_jobs(results: dict) -> list:
+    """Every CI job must have succeeded. None may be skipped."""
+    jobs = ("plan", "guards", "stack")
+    errors = [f"{job}: {(results.get(job) or {}).get('result', 'missing')}" for job in jobs
+              if (results.get(job) or {}).get("result") != "success"]
+    return errors + [f"unexpected job {job}" for job in results if job not in jobs]
+
+
+def finish(run: Run, cfg: dict, scope: str = "") -> int:
     ok = all(c["ok"] for c in run.checks)
     try:
         commit = git(run.root, "rev-parse", "HEAD").strip()
     except subprocess.CalledProcessError:
         commit = None
     result = {"ok": ok, "commit": commit, "uncommitted_changes": bool(git(run.root, "status", "--porcelain").strip()),
-              "tier": cfg.get("tier"), "gate_version": (HARNESS / "VERSION").read_text().strip(),
+              "tier": cfg.get("tier"), "scope": scope or "everything", "gate_version": (HARNESS / "VERSION").read_text().strip(),
               "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": run.checks}
     (run.logs / "verify.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     failed = sum(not c["ok"] for c in run.checks)
-    print(f"\n{'VERIFIED' if ok else 'NOT VERIFIED'}: {len(run.checks) - failed}/{len(run.checks)} checks passed"
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
+            page.write("| | Check | |\n|---|---|---|\n" + "".join(
+                f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['note'].replace('|', '/')} |\n" for c in run.checks))
+    print(f"\n{'VERIFIED' if ok else 'NOT VERIFIED'}{' (' + scope + ')' if scope else ''}: {len(run.checks) - failed}/{len(run.checks)} checks passed"
           f" at {commit[:7] if commit else 'no commit yet'}"
           f"{' plus uncommitted changes' if result['uncommitted_changes'] else ''}")
     return 0 if ok else 1
@@ -714,13 +506,24 @@ def show(root: Path, revision: str, path: str) -> str:
     return done.stdout if done.returncode == 0 else ""
 
 
+def has_inline_tests(root: Path, base: str, head: str, changed: list) -> bool:
+    """Some languages keep tests inside the source file. Look at the changed lines for them."""
+    for path in changed:
+        profile = PROFILES.get(SOURCE_EXT.get(os.path.splitext(path)[1].lower()) or "")
+        pattern = getattr(profile, "INLINE_TEST", None)
+        if pattern and re.search(pattern, git(root, "diff", "-U0", base, head, "--", path), re.M):
+            return True
+    return False
+
+
 def cmd_pr(root: Path) -> int:
     env = os.environ
     base = git(root, "merge-base", env["BASE_SHA"], env["HEAD_SHA"]).strip()
     changed = git(root, "diff", "--name-only", "--no-renames", "-z", base, env["HEAD_SHA"]).split("\0")
     errors = judge_pr(env.get("PR_TITLE", ""), env.get("PR_BODY", ""), env.get("HEAD_REF", ""), env.get("PR_NUMBER", ""),
                       [p for p in changed if p], show(root, base, "plan.md"), show(root, env["HEAD_SHA"], "plan.md"),
-                      env.get("PR_AUTHOR") == "dependabot[bot]")
+                      env.get("PR_AUTHOR") == "dependabot[bot]",
+                      has_inline_tests(root, base, env["HEAD_SHA"], [p for p in changed if p]))
     print("PASS  pull request rules" if not errors else "FAIL  pull request rules")
     for error in errors:
         print(f"      - {error}")
@@ -728,16 +531,28 @@ def cmd_pr(root: Path) -> int:
 
 
 def main(argv: list) -> int:
-    if not argv or argv[0] not in ("verify", "pr", "plan") or (argv[1:] and (len(argv) != 3 or argv[1] != "--root")):
-        print(__doc__)
-        return 2
-    root = Path(argv[2] if len(argv) == 3 else ".").resolve()
-    if argv[0] == "verify":
-        return cmd_verify(root)
-    if argv[0] == "pr":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("verify", "modules", "combine", "pr", "plan"):
+        command = commands.add_parser(name)
+        command.add_argument("--root", type=Path, default=Path("."))
+        if name == "verify":
+            choice = command.add_mutually_exclusive_group()
+            choice.add_argument("--only", metavar="FOLDER")
+            choice.add_argument("--guards", action="store_true")
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    if args.command == "verify":
+        return cmd_verify(root, args.only, args.guards)
+    if args.command == "modules":
+        return cmd_modules(root)
+    if args.command == "pr":
         return cmd_pr(root)
-    errors, note = check_plan(root)
-    print(f"{'FAIL' if errors else 'PASS'}  plan.md  ({note})", *(f"      - {e}" for e in errors), sep="\n")
+    if args.command == "combine":
+        errors, note = judge_jobs(json.loads(os.environ["RESULTS"])), "all CI jobs"
+    else:
+        errors, note = check_plan(root)
+    print(f"{'FAIL' if errors else 'PASS'}  {note}", *(f"      - {e}" for e in errors), sep="\n")
     return 1 if errors else 0
 
 
