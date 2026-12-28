@@ -1,0 +1,55 @@
+---
+name: new-project
+description: Turn a problem statement into a new project repository with the agent harness, a constitution and a milestone plan, ready for the owner to review.
+argument-hint: "<problem statement>"
+disable-model-invocation: true
+allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/new_project.py" *)
+---
+
+# New project
+
+The owner's problem statement:
+
+$ARGUMENTS
+
+Turn it into a project they can approve by merging one pull request. You write the plan, not the product: **no product code in this session.** Do not use the Superpowers brainstorming or writing-plans skills here; this skill replaces them for project setup.
+
+The tool is `python3 "${CLAUDE_SKILL_DIR}/new_project.py"`, called TOOL below.
+
+## 1. Ask, once
+If the statement is empty, ask for it and stop. Otherwise send one message with at most 5 questions, and only questions whose answer would change the plan. Give your suggested answer with each. Always include:
+- **Name and stack:** suggest a repository name (lowercase, hyphens) and a stack. The gate can test only Python and Java, so say so if the problem needs anything else.
+- **Private or public?** Suggest private. On a free GitHub plan the rules on `main` are enforced only for public repositories.
+
+Wait for the answers. Do not ask a second round; write any remaining guess into the constitution under "Assumptions".
+
+## 2. Create the folder
+Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `harness/setup`. Work only inside that folder.
+
+## 3. Write four files
+- **`docs/constitution.md`**, one page. Replace every `NEEDS CLARIFICATION`. "Must always be true" holds 3 to 7 rules a test could prove false. Add an "Assumptions" list with everything you guessed.
+- **`harness.yaml`**: list every code folder the plan will use under `modules`. Agents cannot change this file during a milestone. Leave `tier` and `coverage` alone unless the owner chose otherwise.
+- **`plan.md`**: add the milestones under `## Milestones`, in the format shown in that file.
+  - Usually 4 to 10. Each fits one session and ends in something that runs.
+  - M01 is the thinnest working slice: build files, one real behaviour, one real test. Never "set up the project" alone.
+  - Put the riskiest unknown as early as possible.
+  - Every "Done when" box is a result someone can check, with an exact value or command. "Works well" is not a result.
+  - Every constitution rule is proven by at least one milestone; name the rule there.
+- **`README.md`**: what this is, for whom, and how to run `./verify`. Do not describe features that do not exist yet.
+
+## 4. Check
+Read `plan.md` once as a sceptical reviewer: what would the owner regret approving? Fix it. Then run `TOOL check <folder>` and fix what it reports. Never edit the gate to get a pass.
+
+## 5. Publish for review
+Run `TOOL publish <folder> --private` (or `--public`, only if the owner chose it). It creates the GitHub repository, protects `main` where the plan allows, and opens the setup pull request.
+
+If it fails halfway, fix the cause and run the same command again; it continues where it stopped.
+
+## 6. Hand over, then stop
+Reply with:
+- the pull request link
+- the milestones, one line each
+- your assumptions, and the one you are least sure of
+- whether `main` is protected, exactly as the tool reported it
+
+Finish with: "Merging this pull request approves the plan." Never merge it yourself, and do not start M01.

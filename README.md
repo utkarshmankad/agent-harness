@@ -4,19 +4,23 @@ A project template where an AI agent does the work and a gate decides whether it
 
 ## Start a project
 
+Once per machine, in the folder where you cloned this repository:
+
 ```bash
-gh repo create my-project --template utkarshmankad/agent-harness --private --clone
-cd my-project
-git switch -c harness/setup
+mkdir -p ~/.claude/skills
+ln -s "$PWD/.harness/skills/new-project" ~/.claude/skills/new-project
 ```
 
-1. `harness.yaml`: set the project name and list your code folders under `modules`.
-2. `docs/constitution.md`: replace every `NEEDS CLARIFICATION`.
-3. `plan.md`: add your milestones.
-4. Run `./verify`, push, open a PR titled `harness: set up my-project` with the result under `## Verification`, and merge it. That merge is your approval of the plan.
-5. In Claude Code, with Superpowers installed: "Do the next milestone."
+Then, in Claude Code:
 
-List every folder you plan to use, even before it exists. Agents can't edit `harness.yaml` during a milestone.
+```text
+/new-project <your problem statement>
+```
+
+It asks a few questions, writes the constitution and the milestone plan, creates the repository beside this one and opens one pull request.
+**Merging that pull request is your approval of the plan.** Then open the new folder in Claude Code and say "Do the next milestone."
+
+New projects always use the version on this repository's `main`, never unmerged local edits.
 
 ## What `./verify` checks
 
@@ -33,10 +37,10 @@ List every folder you plan to use, even before it exists. Agents can't edit `har
 The result is saved to `.harness/results/verify.json` with the commit it ran on.
 On pull requests CI also checks the branch, title, evidence, one-milestone scope and that the gate itself was not touched.
 
-## One-time GitHub settings
+## Protecting `main`
 
-On `main`, require a pull request and the status check **Harness gate**, and block force pushes.
-Without this, the rules about merging are only instructions and local hooks.
+`/new-project` applies `.harness/ruleset.json`: pull request required, **Harness gate** green, squash only, no force push, no bypass.
+GitHub's free plan allows this only on public repositories. Without it, the rules about merging are only instructions and local hooks.
 
 ## Changing or updating the gate
 
