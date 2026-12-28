@@ -15,3 +15,7 @@ coverage: 80
 modules:
   # .: python
   # services/api: java
+  jobs: python
+  api: java
+  web: javascript
+  engine: rust

@@ -1,0 +1,8 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "jobs"
+version = "0"
+[project.optional-dependencies]
+dev = []
