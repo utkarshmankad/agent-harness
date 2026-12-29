@@ -71,10 +71,17 @@ alias autopilot="$PWD/.harness/skills/autopilot/autopilot.py"
 autopilot start ../my-project     # also: status, resume, stop, clean
 ```
 
+**Auto-merge on or off.** Set it in `harness.yaml`. A change takes effect once it is on `main`:
+
+| | Green pull requests | Everything else below |
+|---|---|---|
+| `auto_merge: on` | the autopilot merges them | same |
+| `auto_merge: off`, or no such line | wait for you, with a notification; the next milestone starts after you merge | same |
+
 Every two minutes it does the first of these that applies:
 
 1. Continue work that was interrupted.
-2. Merge a pull request whose gate is green on its newest commit and that is up to date with `main`. If the gate is red, Claude repairs it.
+2. With `auto_merge: on`, merge a pull request whose gate is green on its newest commit and that is up to date with `main`. If the gate is red, Claude repairs it.
 3. Repair `main` when its gate is red, for example because of a new vulnerability. The gate also runs on `main` every night.
 4. Start the next milestone in a new Claude session.
 
@@ -84,12 +91,13 @@ Every two minutes it does the first of these that applies:
 
 **What still waits for you.** You get a notification, and `status` says why:
 
+- every green pull request when `auto_merge` is `off`
 - pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.mcp.json` and the constitution, or that change the plan
 - pull requests whose branch was ever aimed at a branch other than `main`
 - a leaked secret, or a question only you can answer
 - a task that is not solved after 4 attempts, or a pull request you closed
 
-To hold any other pull request, make it a draft. To merge everything yourself, set `merge: owner`.
+To hold any other pull request, make it a draft.
 
 Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
 
@@ -102,7 +110,7 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
-To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific. Copy `AGENTS.md` too. For the autopilot, also add `merge: auto` to its `harness.yaml`.
+To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific. Copy `AGENTS.md` too. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 
 The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 

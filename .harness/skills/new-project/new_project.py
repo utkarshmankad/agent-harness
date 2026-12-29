@@ -98,7 +98,7 @@ def describe(folder: Path, repo: str, result: str) -> str:
     def link(path: str) -> str:
         return f"[`{path}`](https://github.com/{repo}/blob/harness/setup/{path})" if repo else f"`{path}`"
     try:
-        automatic = gate.load_config(folder)["merge"] == "auto"
+        automatic = gate.load_config(folder)["auto_merge"]
     except gate.ConfigError:
         automatic = False
     rows, arrows = [], []
@@ -113,7 +113,7 @@ def describe(folder: Path, repo: str, result: str) -> str:
     total = sum(i["open"] + i["ticked"] for i in found.values())
     parts = [
         f"**Merging this approves the plan below.** {len(found)} milestones, {total} checks. No product code yet.",
-        *(["**Pull requests then merge without you** when the gate is green, once the autopilot runs (`merge: auto` in "
+        *(["**Pull requests then merge without you** when the gate is green, once the autopilot runs (`auto_merge: on` in "
            + link("harness.yaml") + "). Changes to the gate or to this plan still wait for you."] if automatic else []),
         "## Problem\n" + section(constitution, "Problem"),
         "## Please confirm these guesses\nA wrong one is cheapest to fix now.\n\n"
