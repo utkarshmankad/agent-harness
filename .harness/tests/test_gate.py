@@ -221,6 +221,15 @@ class Guards(Project):
         self.fails("'tier' must be one of")
 
 
+class Protected(unittest.TestCase):
+    def test_agent_settings_and_gate_files(self):
+        for path in ("CLAUDE.md", "web/claude.md", ".claude", "a/.claude/x.json", ".mcp.json", "AGENTS.md", ".harness", ".GitHub/x",
+                     "Verify", "docs/constitution.md", ".harne\u017f\u017f/gate.py"):
+            self.assertTrue(gate.is_protected(path), path)
+        for path in ("src/verify", "docs/claude.md.txt", "src/agents.py", "plan.md", ".github.md", ".harness-notes"):
+            self.assertFalse(gate.is_protected(path), path)
+
+
 class Config(unittest.TestCase):
     def test_reads(self):
         cfg = gate.parse_config(CONFIG.format(tier="light", modules="  .: python # note\n  api/v1: java\n"))

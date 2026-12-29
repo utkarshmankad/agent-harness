@@ -205,13 +205,15 @@ class Autopilot:
 
     # ------------------------------------------------------------------ pull requests
 
-    def gate_run(self, sha: str, branch: str = "main") -> tuple:
-        """('passed' | 'failed' | 'cancelled' | 'pending', run id) for the newest gate run on this commit and branch.
+    def gate_run(self, sha: str, branch: str = "main", number: int | None = None) -> tuple:
+        """('passed' | 'failed' | 'cancelled' | 'pending', run id) for the newest gate run on this commit.
 
-        The branch matters: another pull request with the same commit is judged by other rules."""
+        For a pull request, only its own runs into main count: the same commit can also be in a pull request with
+        another branch or target, which is judged by other rules."""
         runs = [r for r in self.api(f"actions/workflows/gate.yml/runs?head_sha={sha}&per_page=50")["workflow_runs"]
                 if r["head_branch"] == branch and (r["event"] == "pull_request") == (branch != "main")
-                and r["head_repository"]["full_name"] == self.repo]
+                and r["head_repository"]["full_name"] == self.repo
+                and (number is None or any(p["number"] == number and p["base"]["ref"] == "main" for p in r["pull_requests"]))]
         if not runs:
             return "pending", None
         newest = max(runs, key=lambda r: r["run_number"])
@@ -254,7 +256,7 @@ class Autopilot:
                 return self.work(self.task_for(f"PR #{number}", branch), (
                     f"PR #{number} (branch {branch}) conflicts with main. Merge origin/main into it, resolve the conflicts "
                     "without losing either side, run ./verify and push."))
-            verdict, run_id = self.gate_run(sha, branch)
+            verdict, run_id = self.gate_run(sha, branch, number)
             if verdict == "passed":
                 # The title and description can change after the run, so apply the pull request rules once more.
                 errors = gate.judge_pr(
@@ -434,7 +436,8 @@ class Autopilot:
         if folder == self.repo_dir and self.git("branch", "--show-current", cwd=folder) == branch \
                 and not self.git("status", "--porcelain", cwd=folder):
             self.git("switch", "-q", "--detach", "origin/main", cwd=folder)
-        if run(["git", "branch", "-D", branch], folder, check=False).returncode == 0:  # git refuses a checked-out branch
+        self.git("branch", "-D", branch, check=False, cwd=folder)  # git refuses a checked-out branch
+        if not self.git("rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False, cwd=folder):
             self.log(f"deleted local branch {branch} in {folder}")
 
 

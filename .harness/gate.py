@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -57,13 +58,14 @@ class ConfigError(Exception):
 
 
 # Settings and instructions that agents load by themselves, in any folder.
-AGENT_FILES = re.compile(r"(^|/)(\.claude/|(claude|claude\.local|agents)\.md$|\.mcp\.json$)")
+AGENT_FILES = re.compile(r"(^|/)(\.claude(/|$)|(claude|claude\.local|agents)\.md$|\.mcp\.json$)")
 
 
 def is_protected(path: str) -> bool:
-    path = path.lower()  # macOS opens CLAUDE.md and claude.md as the same file
+    path = unicodedata.normalize("NFKC", path).casefold()  # macOS opens CLAUDE.md and claude.md as the same file
+    # "path + /" also catches a symlink that takes the place of a protected folder.
     return bool(AGENT_FILES.search(path)) or any(
-        path == p.lower() or (p.endswith("/") and path.startswith(p)) for p in PROTECTED)
+        path == p.casefold() or (p.endswith("/") and (path + "/").startswith(p)) for p in PROTECTED)
 
 
 # --------------------------------------------------------------------------- config

@@ -46,7 +46,7 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     sha = a[1].split("head_sha=")[1].split("&")[0]
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
-    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": "me/demo"}, "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
+    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": "me/demo"}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
     print(json.dumps({"workflow_runs": runs}))
 elif a[:2] == ["run", "rerun"]: pass
 else: sys.exit("unexpected gh call: %s" % a)
@@ -228,8 +228,9 @@ class AutopilotTest(unittest.TestCase):
 
     def test_a_green_run_of_another_branch_does_not_count(self):
         self.pull("fix/x", {"b.txt": "1"})
-        self.github(run_branch="docs/same-commit")
-        self.tick()
+        for other in ({"run_branch": "docs/same-commit"}, {"run_branch": None, "run_base": "somewhere-else"}):
+            self.github(**other)
+            self.tick()
         self.assertEqual((self.merged(), self.claude), ([], []))
 
     def test_the_pull_request_rules_are_checked_again_before_merging(self):
