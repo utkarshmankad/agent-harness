@@ -614,14 +614,12 @@ def has_inline_tests(root: Path, base: str, head: str, changed: list) -> bool:
 
 def other_workflow_edits(root: Path, base: str, head: str, changed: list) -> list:
     """Dependabot moves an action to a new version. Any other change to a workflow is not its own."""
-    line = re.compile(r"\s*(?:- )?uses: *([\w./-]+)@[0-9a-f]{40}(?: +#.*)?")
-    errors = []
-    for path in (p for p in changed if p.startswith(".github/workflows/")):
-        rows = git(root, "diff", "-U0", "--no-renames", "--no-ext-diff", base, head, "--", path).split("\n@@", 1)[-1].splitlines()[1:]
-        sides = [[line.fullmatch(row[1:]) for row in rows if row.startswith(sign)] for sign in "-+"]
-        if not sides[0] or None in sides[0] + sides[1] or [m.group(1) for m in sides[0]] != [m.group(1) for m in sides[1]]:
-            errors.append(f"{path}: Dependabot may only change the version of an action here")
-    return errors
+    def without_versions(revision: str, path: str) -> bytes | None:
+        # Bytes, because YAML ends a line at more characters than git does.
+        done = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True)
+        return re.sub(rb"(?m)^( *(?:- )?uses: *[\w./-]+)@[0-9a-f]{40}(?: +#[ \w./-]*)?$", rb"\1", done.stdout) if done.returncode == 0 else None
+    return [f"{path}: Dependabot may only change the version of an action here" for path in changed if path.startswith(".github/workflows/")
+            and (without_versions(base, path) is None or without_versions(base, path) != without_versions(head, path))]
 
 
 def cmd_pr(root: Path) -> int:

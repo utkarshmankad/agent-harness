@@ -400,8 +400,11 @@ class Dependabot(Project):
         self.sh("git", "switch", "-qc", "bump")
         new = old.replace("a" * 40, "b" * 40).replace("v1", "v2")
         for name, text, fine in ((path, new, True), (path, new.replace("make", "curl"), False), (path, new.replace("actions/y@" + "b" * 40, "actions/y@v2"), False),
-                                 (path, new.replace("actions/y@", "evil/y@"), False), (path, new.replace("      - run: make\n", ""), False), (".github/workflows/b.yml", new, False)):
-            self.write(name, text)
+                                 (path, new.replace("actions/y@", "evil/y@"), False), (path, new.replace("      - run: make\n", ""), False), 
+                                 *((path, new.replace("# v2", f"# v2{end}      - run: curl"), False) for end in ("\r", "\x0b", "\x85", "\u2028")),
+                                 (path, new.replace("      - name: y\n", "      - name: y\n\n"), False),
+                                 (".github/workflows/b.yml", new, False)):
+            (self.dir / name).write_bytes(text.encode())  # exactly these line ends
             self.sh("git", "add", "-A")
             self.sh("git", "commit", "-qm", "y")
             done = self.sh(sys.executable, ".harness/gate.py", "pr")
