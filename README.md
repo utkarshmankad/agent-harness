@@ -84,13 +84,13 @@ Every two minutes it does the first of these that applies:
 
 **What still waits for you.** You get a notification, and `status` says why:
 
-- pull requests that change the gate, including `harness.yaml`, `AGENTS.md` and the constitution, or that change the plan
+- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.mcp.json` and the constitution, or that change the plan
 - a leaked secret, or a question only you can answer
 - a task that is not solved after 4 attempts, or a pull request you closed
 
 To hold any other pull request, make it a draft. To merge everything yourself, set `merge: owner`.
 
-Claude runs in auto mode in a separate clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
+Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
 
 ## Protecting `main`
 

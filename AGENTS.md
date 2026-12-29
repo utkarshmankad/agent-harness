@@ -24,7 +24,7 @@ If the same problem beats you twice, set the milestone to `BLOCKED` with the rea
 
 ## Never
 - Merge a PR, push to `main`, or change repository settings.
-- Edit the gate (`.harness/`, `.github/`, `.claude/settings.json`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
+- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.mcp.json`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
 - Create a `harness/*` branch unless the owner asked for that change.
 - Skip, delete or loosen a test to get a pass.
 - Read or commit `.env` files, keys, or real personal data.

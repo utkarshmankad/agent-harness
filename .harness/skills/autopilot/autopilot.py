@@ -9,7 +9,8 @@
   autopilot.py tick KEY        one round; launchd calls this every two minutes
 
 The agent never merges. This script does, and only what `held` and `gate_run` below allow.
-It works in its own clone, so it never touches files you are editing. Git and state.json hold everything it needs
+The agent works in the clone 'repo', so it never touches files you are editing. Every decision about merging is read from
+a second clone, 'control', where the agent does not work. Git and state.json hold everything it needs
 to continue after a crash. Python 3.9+, needs git, gh and claude.
 """
 from __future__ import annotations
@@ -91,7 +92,7 @@ def next_milestone(plan: str) -> tuple:
 class Autopilot:
     def __init__(self, key: str):
         self.key, self.dir = key, HOME / key
-        self.repo_dir = self.dir / "repo"
+        self.repo_dir, self.control = self.dir / "repo", self.dir / "control"
         if not (self.dir / "state.json").is_file():
             raise Stop(f"the autopilot was never started for {key}")
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
@@ -118,13 +119,19 @@ class Autopilot:
             run(["osascript", "-e", script, text[:200], f"Autopilot: {self.repo}"], check=False)
 
     def git(self, *args, check: bool = True, cwd: Path | None = None) -> str:
-        return run(["git", *args], cwd or self.repo_dir, check).stdout.strip()
+        """Runs in the control clone unless told otherwise, and never runs hooks a project or an agent put there."""
+        safe = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+        return run(["git", *safe, *args], cwd or self.control, check).stdout.strip()
+
+    def is_ancestor(self, older: str, newer: str, folder: Path | None = None) -> bool:
+        return run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", older, newer], folder or self.control,
+                   check=False).returncode == 0
 
     def api(self, path: str) -> dict:
         return json.loads(run(["gh", "api", f"repos/{self.repo}/{path}"]).stdout)
 
-    def on_main(self, path: str) -> str:
-        return run(["git", "show", f"origin/main:{path}"], self.repo_dir, check=False).stdout
+    def show(self, revision: str, path: str) -> str:
+        return run(["git", "--no-replace-objects", "show", f"{revision}:{path}"], self.control, check=False).stdout
 
     # ------------------------------------------------------------------ one round
 
@@ -138,8 +145,9 @@ class Autopilot:
             if self.state.get("blocked") or self.state.get("wait_until", 0) > time.time():
                 return
             try:
-                if not (self.repo_dir / ".git").exists():
-                    run(["gh", "repo", "clone", self.repo, self.repo_dir])
+                for clone in (self.control, self.repo_dir):
+                    if not (clone / ".git").exists():
+                        run(["gh", "repo", "clone", self.repo, clone])
                 while self.step():
                     pass
                 self.save(network_errors=0)
@@ -160,7 +168,7 @@ class Autopilot:
         """Do the most urgent thing. True means: look again at once."""
         self.git("fetch", "-q", "--prune", "origin")
         try:
-            merge = gate.parse_config(self.on_main("harness.yaml")).get("merge", "owner")
+            merge = gate.parse_config(self.show("origin/main", "harness.yaml")).get("merge", "owner")
         except gate.ConfigError as exc:
             raise Blocked(str(exc)) from exc
         if merge != "auto":
@@ -184,7 +192,7 @@ class Autopilot:
                 f"The gate fails on main: run {run_id}, see `gh run view {run_id} --log-failed`. A new vulnerability in a "
                 "dependency is the usual cause. Fix it on a fix/ branch from origin/main and open a pull request."))
 
-        name, finished = next_milestone(self.on_main("plan.md"))
+        name, finished = next_milestone(self.show("origin/main", "plan.md"))
         if name:
             self.save(finished=False)
             return self.work(self.task_for(name), (
@@ -197,10 +205,13 @@ class Autopilot:
 
     # ------------------------------------------------------------------ pull requests
 
-    def gate_run(self, sha: str, event: str = "") -> tuple:
-        """('passed' | 'failed' | 'cancelled' | 'pending', run id) for the newest gate run on exactly this commit."""
+    def gate_run(self, sha: str, branch: str = "main") -> tuple:
+        """('passed' | 'failed' | 'cancelled' | 'pending', run id) for the newest gate run on this commit and branch.
+
+        The branch matters: another pull request with the same commit is judged by other rules."""
         runs = [r for r in self.api(f"actions/workflows/gate.yml/runs?head_sha={sha}&per_page=50")["workflow_runs"]
-                if not event or r["event"] == event]
+                if r["head_branch"] == branch and (r["event"] == "pull_request") == (branch != "main")
+                and r["head_repository"]["full_name"] == self.repo]
         if not runs:
             return "pending", None
         newest = max(runs, key=lambda r: r["run_number"])
@@ -211,7 +222,7 @@ class Autopilot:
     def pull_requests(self) -> bool | None:
         """Move open pull requests along. None when there is nothing left to wait for."""
         me = self.state["login"]
-        fields = "number,headRefName,headRefOid,author,isDraft,isCrossRepository"
+        fields = "number,title,body,headRefName,headRefOid,author,isDraft,isCrossRepository"
         pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "open", "--base", "main",
                                 "--limit", "100", "--json", fields]).stdout)
         waiting = False
@@ -221,8 +232,8 @@ class Autopilot:
                 continue
             if self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False) != sha:
                 return False  # pushed a moment ago; look again next round
-            changed = self.git("diff", "--name-only", "--no-renames", "-z", f"origin/main...{sha}").split("\0")
-            reason = held(branch, [p for p in changed if p])
+            changed = [p for p in self.git("diff", "--name-only", "--no-renames", "-z", f"origin/main...{sha}").split("\0") if p]
+            reason = held(branch, changed)
             if reason:
                 if self.state.setdefault("told", {}).get(str(number)) != sha:
                     self.state["told"][str(number)] = sha
@@ -231,8 +242,7 @@ class Autopilot:
                 task = self.state.get("task")
                 waiting |= bool(task and task.get("branch") == branch)
                 continue
-            fresh = run(["git", "merge-base", "--is-ancestor", "origin/main", sha], self.repo_dir, check=False).returncode == 0
-            if not fresh:
+            if not self.is_ancestor("origin/main", sha):
                 done = run(["gh", "api", "-X", "PUT", f"repos/{self.repo}/pulls/{number}/update-branch",
                             "-f", f"expected_head_sha={sha}"], check=False)
                 if done.returncode == 0:
@@ -244,8 +254,15 @@ class Autopilot:
                 return self.work(self.task_for(f"PR #{number}", branch), (
                     f"PR #{number} (branch {branch}) conflicts with main. Merge origin/main into it, resolve the conflicts "
                     "without losing either side, run ./verify and push."))
-            verdict, run_id = self.gate_run(sha, "pull_request")
+            verdict, run_id = self.gate_run(sha, branch)
             if verdict == "passed":
+                # The title and description can change after the run, so apply the pull request rules once more.
+                errors = gate.judge_pr(
+                    pull["title"], pull["body"], branch, str(number), changed, self.show("origin/main", "plan.md"),
+                    self.show(sha, "plan.md"), inline_tests=gate.has_inline_tests(self.control, "origin/main", sha, changed))
+                if errors:
+                    return self.work(self.task_for(f"PR #{number}", branch), (
+                        f"Your PR #{number} (branch {branch}) breaks the pull request rules. Fix them:\n- " + "\n- ".join(errors)))
                 run(["gh", "pr", "merge", number, "-R", self.repo, "--squash", "--match-head-commit", sha])
                 self.log(f"PR #{number}: gate green, merged ({branch})")
                 self.save(task=None)
@@ -314,22 +331,25 @@ class Autopilot:
 
     def prepare(self, task: dict) -> None:
         """Put the clone on the task's branch, or on the newest main for new work."""
+        repo = self.repo_dir
+        self.git("fetch", "-q", "--prune", "origin", cwd=repo)
         if not task["branch"]:
-            self.git("switch", "-q", "--detach", "origin/main")
+            self.git("switch", "-q", "--detach", "origin/main", cwd=repo)
             return
-        self.git("switch", "-q", task["branch"])
-        if self.git("rev-parse", "-q", "--verify", f"origin/{task['branch']}", check=False):
-            self.git("merge", "-q", "--ff-only", f"origin/{task['branch']}", check=False)
+        self.git("switch", "-q", task["branch"], cwd=repo)
+        if self.git("rev-parse", "-q", "--verify", f"origin/{task['branch']}", check=False, cwd=repo):
+            self.git("merge", "-q", "--ff-only", f"origin/{task['branch']}", check=False, cwd=repo)
 
     def keep_work(self, task: dict) -> None:
         """Commit whatever the agent left behind, locally, so nothing depends on an open window."""
-        branch = self.git("branch", "--show-current")
-        if self.git("status", "--porcelain"):
+        repo = self.repo_dir
+        branch = self.git("branch", "--show-current", cwd=repo)
+        if self.git("status", "--porcelain", cwd=repo):
             if not branch or branch in ("main", "master"):
                 branch = f"chore/unfinished-{task['session'][:8]}"
-                self.git("switch", "-q", "-c", branch)
-            self.git("add", "-A")
-            self.git("commit", "-q", "-m", f"wip: unfinished work on {task['name']}")
+                self.git("switch", "-q", "-c", branch, cwd=repo)
+            self.git("add", "-A", cwd=repo)
+            self.git("commit", "-q", "-m", f"wip: unfinished work on {task['name']}", cwd=repo)
         if branch and branch not in ("main", "master"):
             task["branch"] = branch
 
@@ -409,10 +429,11 @@ class Autopilot:
         if not (folder / ".git").exists():
             return
         tip = self.git("rev-parse", "-q", "--verify", f"refs/heads/{branch}", check=False, cwd=folder)
-        if not tip or run(["git", "merge-base", "--is-ancestor", tip, sha], folder, check=False).returncode:
+        if not tip or not (self.is_ancestor(tip, sha) or self.is_ancestor(tip, sha, folder)):
             return  # gone already, or it has commits that were not merged
-        if folder == self.repo_dir and self.git("branch", "--show-current") == branch and not self.git("status", "--porcelain"):
-            self.git("switch", "-q", "--detach", "origin/main")
+        if folder == self.repo_dir and self.git("branch", "--show-current", cwd=folder) == branch \
+                and not self.git("status", "--porcelain", cwd=folder):
+            self.git("switch", "-q", "--detach", "origin/main", cwd=folder)
         if run(["git", "branch", "-D", branch], folder, check=False).returncode == 0:  # git refuses a checked-out branch
             self.log(f"deleted local branch {branch} in {folder}")
 

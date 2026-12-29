@@ -48,7 +48,7 @@ def load_profiles() -> dict:
 PROFILES = load_profiles()
 SOURCE_EXT = {**dict.fromkeys(OTHER_CODE), **{ext: name for name, p in PROFILES.items() for ext in p.EXTENSIONS}}
 # Files that define the gate. Only a harness/* branch may change them.
-PROTECTED = (".harness/", ".github/", ".claude/settings.json", "verify", "harness.yaml",
+PROTECTED = (".harness/", ".github/", "verify", "harness.yaml",
              "AGENTS.md", "docs/constitution.md", ".gitleaks.toml", ".trivyignore.yaml")
 
 
@@ -56,8 +56,14 @@ class ConfigError(Exception):
     pass
 
 
+# Settings and instructions that agents load by themselves, in any folder.
+AGENT_FILES = re.compile(r"(^|/)(\.claude/|(claude|claude\.local|agents)\.md$|\.mcp\.json$)")
+
+
 def is_protected(path: str) -> bool:
-    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in PROTECTED)
+    path = path.lower()  # macOS opens CLAUDE.md and claude.md as the same file
+    return bool(AGENT_FILES.search(path)) or any(
+        path == p.lower() or (p.endswith("/") and path.startswith(p)) for p in PROTECTED)
 
 
 # --------------------------------------------------------------------------- config

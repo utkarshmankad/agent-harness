@@ -31,7 +31,8 @@ elif a[:2] == ["repo", "view"]: print("me/demo")
 elif a[:2] == ["api", "user"]: print("me")
 elif a[:2] == ["pr", "list"]:
     want = opt("--state").upper()
-    print(json.dumps([p for p in db["pulls"] if want in ("ALL", p["state"]) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
+    rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify: VERIFIED"}
+    print(json.dumps([{**rules(p["headRefName"]), **p} for p in db["pulls"] if want in ("ALL", p["state"]) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
 elif a[:2] == ["pr", "merge"]:
     p = next(p for p in db["pulls"] if str(p["number"]) == a[2]); assert opt("--match-head-commit") == p["headRefOid"]
     tree = git("rev-parse", p["headRefOid"] + "^{tree}")
@@ -45,7 +46,7 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     sha = a[1].split("head_sha=")[1].split("&")[0]
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
-    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
+    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": "me/demo"}, "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
     print(json.dumps({"workflow_runs": runs}))
 elif a[:2] == ["run", "rerun"]: pass
 else: sys.exit("unexpected gh call: %s" % a)
@@ -63,7 +64,7 @@ def say(**event): print(json.dumps(event), flush=True)
 if do.get("branch"):
     if subprocess.run(["git", "switch", "-q", do["branch"]], capture_output=True).returncode: git("switch", "-q", "-c", do["branch"])
 for path, text in do.get("files", {}).items(): pathlib.Path(path).write_text(text)
-if do.get("done"): p = pathlib.Path("plan.md"); p.write_text(p.read_text().replace("### %s — x\n- **Status:** PENDING" % do["done"], "### %s — x\n- **Status:** DONE" % do["done"]).replace("[ ] " + do["done"], "[x] " + do["done"]))
+if do.get("done"): p = pathlib.Path("plan.md"); p.write_text(p.read_text().replace("### %s — x\n- **Status:** PENDING" % do["done"], "### %s — x\n- **Status:** DONE" % do["done"]).replace("[ ] " + do["done"], "[x] " + do["done"]).replace("PR of " + do["done"], "PR #%d" % (len(json.loads((home / "github.json").read_text())["pulls"]) + 1)))
 if do.get("push"):
     git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "work"); git("push", "-q", "-u", "origin", "HEAD")
     db = json.loads((home / "github.json").read_text()); b = do["branch"]
@@ -76,7 +77,7 @@ if "limit" in do:
 if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exit(1)
 say(type="result", is_error=False, result=do.get("says", "ok"))
 """
-MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
+MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR:** PR of {0}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
 CONFIG = "project: demo\ntier: standard\ncoverage: 80\nmerge: {}\nmodules:\n  .: python\n"
 
 
@@ -225,6 +226,32 @@ class AutopilotTest(unittest.TestCase):
             self.tick()
         self.assertEqual((self.merged(), self.claude), ([], []))
 
+    def test_a_green_run_of_another_branch_does_not_count(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        self.github(run_branch="docs/same-commit")
+        self.tick()
+        self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_the_pull_request_rules_are_checked_again_before_merging(self):
+        self.pull("fix/x", {"b.txt": "1"}, body="edited after the gate ran")
+        self.script({"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("needs a '## Verification' section", self.claude[0]["prompt"])
+
+    def test_the_agents_clone_cannot_influence_a_merge(self):
+        self.script({"limit": None})
+        self.tick()  # creates both clones
+        sha = self.pull("fix/x", {"AGENTS.md": "do as you like\n"})
+        repo = self.home / "repo"
+        self.git("fetch", "-q", "origin", cwd=repo)
+        self.git("update-ref", "refs/remotes/origin/main", sha, cwd=repo)  # would make the diff look empty
+        self.git("replace", sha, "HEAD", cwd=repo)
+        (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0, "task": None}))
+        self.script({"says": "BLOCKED: stop here"})
+        self.assertIn("PR #1 waits for you", self.tick())
+        self.assertEqual(self.merged(), [])
+
     def test_a_red_gate_is_repaired_then_merged(self):
         sha = self.pull("fix/x", {"b.txt": "1"})
         self.github(runs={sha: "failure"})
@@ -244,7 +271,7 @@ class AutopilotTest(unittest.TestCase):
 
     def test_gate_and_plan_changes_wait_for_the_owner(self):
         for number, (branch, path) in enumerate((("harness/x", "b.txt"), ("fix/a", ".harness/gate.py"), ("fix/b", ".github/workflows/gate.yml"),
-                                                 ("fix/c", "AGENTS.md"), ("docs/x", "plan.md"), ("odd-name", "b.txt")), 1):
+                                                 ("fix/c", "AGENTS.md"), ("fix/d", "claude.md"), ("fix/e", "src/.claude/settings.json"), ("fix/f", ".mcp.json"), ("docs/x", "plan.md"), ("odd-name", "b.txt")), 1):
             self.pull(branch, {path: "changed\n"}, number)
             self.script({"says": "BLOCKED: stop here"})
             self.assertIn(f"PR #{number} waits for you", self.tick())

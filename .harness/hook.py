@@ -88,7 +88,7 @@ def check_bash(command: str, root: str, on: str) -> str:
             written += tokens[-1:] if name == "cp" else tokens[1:]
         for token in written:
             path = relative(token.strip("\"'"), root)
-            if is_protected(path) or path in (".harness", ".github"):
+            if is_protected(path) or path in (".harness", ".github", ".claude"):
                 return f"{path} is part of the gate. It may change only on a harness/* branch."
     return ""
 
