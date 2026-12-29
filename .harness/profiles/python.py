@@ -12,6 +12,8 @@ from common import (HARNESS, Run, check_dependencies, fingerprint, judge_coverag
                     rewritten)
 
 EXTENSIONS = (".py",)
+ECOSYSTEM = "pip"  # its name in .github/dependabot.yml
+MANIFESTS = r"requirements[\w.-]*\.(txt|in)|pyproject\.toml"  # what Dependabot may change
 # Ruff's classic defaults. A project may add rules, but these always count.
 BASELINE = "E4,E7,E9,F"
 NOQA = re.compile(r"#\s*noqa\s*:\s*((?:[A-Z]+[0-9]+[\s,]*)+)", re.I)
@@ -141,6 +143,52 @@ def judge_ruff(folder: Path, findings: list) -> list:
     return errors
 
 
+LOCK = "requirements-dev.txt"
+LOCK_COMMAND = f"uv pip compile --universal --extra dev --generate-hashes -o {LOCK} pyproject.toml"
+PINNED = re.compile(r"([A-Za-z0-9][\w.-]*)(?:\[[\w.,\s-]*\])?==([\w.!+-]+)(?:\s*;(?:(?!\s--?\w).)+?)?(?:\s+--hash=sha(?:256|384|512):[0-9a-f]{64,128})+")
+
+
+def plain_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def check_lock(folder: Path) -> tuple:
+    """({package: versions}, errors). The lock file names every package with its exact version and hashes."""
+    path, locked, errors = folder / LOCK, {}, []
+    if not path.is_file():
+        return {}, [f"{LOCK} is missing. It locks every package, also the ones for tests, to an exact version and hash.",
+                    f"put pytest, pytest-cov, ruff and the build tool (such as setuptools) into the 'dev' extra, then run: {LOCK_COMMAND}"]
+    text = re.sub(r"\\\r?\n", " ", path.read_text(encoding="utf-8"))
+    for line in (re.sub(r"(^|\s)#.*", "", row).strip() for row in text.splitlines()):
+        match = PINNED.fullmatch(line)
+        if match:
+            locked.setdefault(plain_name(match.group(1)), set()).add(match.group(2))
+        elif line:
+            errors.append(f"{LOCK}: every line needs an exact version and hash, not {line[:80]!r}")
+    build = re.search(r"^\[build-system\][^\[]*?^requires\s*=\s*\[((?:[^\]\"']|\"[^\"]*\"|'[^']*')*)\]", (folder / "pyproject.toml").read_text(encoding="utf-8"), re.M)
+    tools = re.findall(r"[\"']\s*([A-Za-z0-9][\w.-]*)", build.group(1)) if build else ["setuptools"]  # what pip uses when nothing is said
+    for tool in ("pytest", "pytest-cov", "ruff", *tools):
+        if plain_name(tool) not in locked:
+            errors.append(f"{LOCK}: {tool} is not in it; add {tool} to the 'dev' extra and run: {LOCK_COMMAND}")
+    return locked, errors
+
+
+def install(run: Run, label: str, folder: Path, python: Path, locked: dict) -> list:
+    """Install the locked packages and nothing else. Wheels only: building one would fetch tools that no lock file names."""
+    pip, quiet = [str(python), "-m", "pip"], {"PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    errors = run.command(f"{label} install", [*pip, "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", LOCK], folder, quiet)
+    # --no-index: whatever pyproject.toml asks for must be there already, so a package missing from the lock file fails.
+    errors = errors or run.command(f"{label} install project", [*pip, "install", "-q", "--no-index", "--no-build-isolation", "-e", ".[dev]"], folder, quiet)
+    if errors:
+        return [*errors, f"if pyproject.toml changed, renew the lock file: {LOCK_COMMAND}"]
+    errors = run.command(f"{label} packages", [*pip, "freeze", "--all", "--exclude-editable"], folder, quiet)
+    for name, sign, version in re.findall(r"^([\w.-]+)(==| @ )(\S+)", run.output, re.M):
+        own = plain_name(name) in ("pip", "setuptools") and plain_name(name) not in locked  # they come with the virtualenv
+        if not own and (sign != "==" or version not in locked.get(plain_name(name), ())):
+            errors.append(f"{name} {version} is installed but not in {LOCK}")
+    return errors
+
+
 def lint(run: Run, label: str, folder: Path, python: Path, files: list) -> list:
     ruff = [str(python), "-m", "ruff", "check", "--no-cache"]
     added = ["--extend-select", BASELINE]
@@ -185,15 +233,16 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         return
     venv, stamp = folder / ".venv", folder / ".venv" / ".harness-stamp"
     python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    wanted = project.read_text(encoding="utf-8")
-    if not (python.exists() and stamp.exists() and stamp.read_text(encoding="utf-8") == wanted):
-        errors = [] if python.exists() else run.command(f"{label} venv", [sys.executable, "-m", "venv", ".venv"], folder)
-        errors = errors or run.command(
-            f"{label} install",
-            [str(python), "-m", "pip", "install", "-q", "-e", ".[dev]", "pytest", "pytest-cov", "ruff"], folder)
-        if not run.record(f"{label}: setup", errors):
-            return
-        stamp.write_text(wanted, encoding="utf-8")
+    locked, errors = check_lock(folder)
+    wanted = "" if errors else project.read_text(encoding="utf-8") + (folder / LOCK).read_text(encoding="utf-8")
+    if not errors and not (python.exists() and stamp.exists() and stamp.read_text(encoding="utf-8") == wanted):
+        # Start empty, so no package stays behind that the lock file no longer names.
+        errors = run.command(f"{label} venv", [sys.executable, "-m", "venv", "--clear", ".venv"], folder)
+        errors = errors or install(run, label, folder, python, locked)
+        if not errors:
+            stamp.write_text(wanted, encoding="utf-8")
+    if not run.record(f"{label}: setup", errors, f"{len(locked)} packages locked"):
+        return
     # Scan what is installed: trivy finds nothing in a pyproject.toml. pip only installs; it does not ship.
     check_dependencies(run, label, ["rootfs", "--skip-dirs", "**/pip", "--skip-dirs", "**/pip-*.dist-info", str(venv)], True)
     files = owned_files(run.root, name, cfg, EXTENSIONS)

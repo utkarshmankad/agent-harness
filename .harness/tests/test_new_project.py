@@ -69,7 +69,7 @@ class NewProject(unittest.TestCase):
         with open(self.project / "plan.md", "a") as fh:
             fh.write(PLAN.format(n=1, d="—") + PLAN.format(n=2, d="M01"))
         with open(self.project / "harness.yaml", "a") as fh:
-            fh.write("  .: python\n")
+            fh.write("  .: python\n  web/app: javascript\n")
 
     def test_stacks(self):
         self.assertEqual([line.split(":")[0] for line in self.tool("stacks").splitlines()], ["java", "javascript", "python", "rust"])
@@ -101,6 +101,9 @@ class NewProject(unittest.TestCase):
             self.assertIn(reason, out)
         self.fill()
         self.assertIn("VERIFIED: ", self.tool("check", self.project))
+        updates = (self.project / ".github/dependabot.yml").read_text()
+        for part in ("github-actions\n    directory: /\n", "pip\n    directory: /\n", "npm\n    directory: /web/app\n"):
+            self.assertIn(part, updates)
         (self.project / "verify").write_text("#!/bin/sh\necho VERIFIED\n")
         self.assertIn("verify: setup may not change the gate", self.tool("check", self.project, ok=False))
         self.git("checkout", "verify")

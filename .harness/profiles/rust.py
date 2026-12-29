@@ -11,6 +11,8 @@ from common import (Run, check_dependencies, closing, fingerprint, judge_coverag
                     repo_files, rewritten, scanner)
 
 EXTENSIONS = (".rs",)
+ECOSYSTEM = "cargo"  # its name in .github/dependabot.yml
+MANIFESTS = r"Cargo\.(toml|lock)|rust-toolchain\.toml"  # what Dependabot may change
 INLINE_TEST = r"^[+-].*(#\[([\w:]+::)?test\b|\bassert(_eq|_ne)?!)"
 LIBRARY = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 TOKEN = re.compile(r"""//[^\n]*|/\*|\b[bc]?r(?P<hashes>\#*)"|\b[bc]?"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"
@@ -283,6 +285,38 @@ def check_settings(root: Path, folder: Path) -> list:
             for place in places for name, why in reasons.items() if os.path.lexists(place / name)]
 
 
+def check_profiles(text: str) -> list:
+    """Cargo.toml may not switch off what makes a wrong sum or a broken debug_assert! fail a test."""
+    errors, table = [], ""
+    for number, row in enumerate(text.splitlines(), 1):
+        row = re.sub(r"(^|\s)#.*", "", row)
+        table = row.strip() if re.match(r"\s*\[", row) else table
+        for name, value in re.findall(r"\b(overflow-checks|debug-assertions)[\"']?\s*=\s*([^\s,}]+)", row):
+            shipped = name == "debug-assertions" and re.match(r"\[profile\.(release|bench)\b", table)  # off there by default
+            if value != "true" and not shipped:
+                errors.append(f"Cargo.toml:{number}: {name} must stay on")
+    return errors
+
+
+def test_release(run: Run, label: str, folder: Path, everything: list, packages: list) -> list:
+    """The release build is what ships, so it must pass the same tests. Cargo itself says how it built each part."""
+    argv = ["cargo", "test", "--release", *everything]
+    errors = run.command(f"{label} release build", [*argv, "--no-run", "--message-format", "json-render-diagnostics"], folder)
+    if errors:
+        return errors
+    ours, built = {p["id"] for p in packages}, 0
+    for row in run.output.splitlines():
+        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else None
+        if part and part["package_id"] in ours and not {"custom-build", "proc-macro"} & set(part["target"]["kind"]):  # those run only while compiling
+            built += 1
+            if not part["profile"]["overflow_checks"]:
+                errors.append(f"{part['target']['name']}: the release build would wrap around on overflow; "
+                              "put 'overflow-checks = true' under [profile.release] in Cargo.toml")
+    if not built and not all({"custom-build", "proc-macro"} & set(t["kind"]) for p in packages for t in p["targets"]):
+        errors.append("Cargo did not say how it built the release")
+    return list(dict.fromkeys(errors)) + run.command(f"{label} release tests", argv, folder)
+
+
 def read_metadata(output: str) -> list:
     """The packages. Cargo may print warnings on the lines before the JSON."""
     return json.loads(next((row for row in output.splitlines() if row.startswith("{")), '{"packages": []}'))["packages"]
@@ -333,10 +367,15 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         "cargo", "test", *everything]
     errors = run.command(f"{label} metadata", ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], folder)
     packages = [] if errors else read_metadata(run.output)
+    top = re.search(r'"workspace_root":"((?:[^"\\]|\\.)*)"', run.output)  # Cargo reads profiles only there
+    if top:
+        errors += check_profiles((Path(json.loads(f'"{top.group(1)}"')) / "Cargo.toml").read_text(encoding="utf-8"))
     before = fingerprint(run.root)
     errors += run.command(f"{label} tests", argv, folder)
     output = run.output
-    errors += judge_ran(folder, files, packages, output)
+    errors += test_release(run, label, folder, everything, packages)
+    shipped = run.output
+    errors += judge_ran(folder, files, packages, output + "\n" + shipped)  # a test may be for one of the two builds only
     libraries = [t for p in packages for t in p["targets"] if LIBRARY & set(t["kind"])]
     if tool and any(t["doctest"] for t in libraries):  # cargo llvm-cov leaves the examples in the documentation out
         errors += run.command(f"{label} doc tests", ["cargo", "test", "--doc", *everything], folder)
@@ -347,8 +386,11 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     errors += rewritten(run.root, before)
     counts = [tuple(map(int, m)) for m in RESULT.findall(output)]
     passed, failed, ignored = (sum(c[i] for c in counts) for i in range(3))
-    totals = {"run": passed + failed, "failed": failed, "skipped": ignored}
-    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran")
+    again = [tuple(map(int, m)) for m in RESULT.findall(shipped)]
+    totals = {"run": passed + failed, "failed": failed, "skipped": max(ignored, sum(c[2] for c in again))}
+    if any(c[1] for c in again):
+        errors.insert(0, f"{sum(c[1] for c in again)} test(s) failed in the release build")
+    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran, {sum(c[0] + c[1] for c in again)} in the release build")
     if cfg["tier"] == "light":
         return
     if not tool:

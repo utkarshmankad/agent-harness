@@ -350,6 +350,10 @@ def check_constitution(root: Path, has_code: bool) -> list:
 
 TITLE = re.compile(r"^(feat|fix|test|refactor|docs|ci|chore|harness)(\([a-z0-9-]+\))?: \S.*")
 BRANCH = re.compile(r"^(?:feat/m(?P<num>\d{2})-[a-z0-9-]+|(?P<kind>fix|test|refactor|docs|ci|chore|harness)/[a-z0-9-]+)$")
+COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
+# The last line of ./verify when everything passed. "VERIFIED (only web)" is not the whole project.
+VERIFIED = re.compile(r"\bVERIFIED: ([1-9]\d*)/\1 checks passed\b")
+UNCHANGED = re.compile(r"^[\s>*_-]*Behaviou?r unchanged because:[\s*_]*\w[^\n]{9,}", re.M | re.I)
 VERIFICATION = re.compile(r"^#{1,6}\s*Verification\b[^\n]*\n(.*?)(?=^#{1,6}\s|\Z)", re.M | re.S | re.I)
 
 
@@ -362,6 +366,13 @@ def is_test(path: str) -> bool:
     return bool(profile and profile.is_test(path))
 
 
+def may_update(path: str) -> bool:
+    """What Dependabot changes: dependency files, lock files and workflows."""
+    if is_protected(path):
+        return bool(re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path))
+    return any(re.fullmatch(p.MANIFESTS, path.rsplit("/", 1)[-1]) for p in PROFILES.values())
+
+
 def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
              old_plan: str, new_plan: str, bot: bool = False, inline_tests: bool = False) -> list:
     errors = []
@@ -369,7 +380,7 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
     harness_pr = bool(branch and branch.group("kind") == "harness")
     guarded = [p for p in changed if is_protected(p)]
     if bot:  # Dependabot writes its own titles and bodies, but may touch only what it updates
-        return [f"{p}: Dependabot may not change this" for p in guarded if not p.startswith(".github/workflows/")]
+        return [f"{p}: Dependabot may not change this" for p in changed if not may_update(p)]
     if guarded and not harness_pr:
         errors += [f"{p}: gate files may change only on a harness/* branch" for p in guarded]
     code = [p for p in changed if is_source(p)]
@@ -380,14 +391,21 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
     if not branch:
         errors.append(f"branch name {ref!r} is not allowed; use feat/m01-slug, fix/slug, docs/slug, harness/slug ...")
         return errors
-    section = VERIFICATION.search(body or "")
-    evidence = section.group(1).strip() if section else ""
-    if "./verify" not in evidence:
-        errors.append("the PR body needs a '## Verification' section that shows the ./verify result")
+    body = COMMENT.sub("", body or "")
+    section = VERIFICATION.search(body)
+    evidence = section.group(1) if section else ""
+    if re.search(r"\bNOT\W+VERIFIED\b", evidence, re.I):
+        errors.append("'## Verification' shows a failed ./verify; fix the cause and paste the new result")
+    elif not VERIFIED.search(evidence):
+        errors.append("the PR body needs a '## Verification' section with the last line of a passing ./verify, "
+                      "such as 'VERIFIED: 9/9 checks passed at 1a2b3c4'")
     product = [p for p in code if not is_test(p)]
-    if (branch.group("num") or branch.group("kind") == "fix") and product and not inline_tests \
-            and not any(is_test(p) for p in code):
-        errors.append("product code changed but no test changed")
+    if product and not inline_tests and not any(is_test(p) for p in code):
+        if branch.group("num") or branch.group("kind") == "fix":
+            errors.append("product code changed but no test changed")
+        elif not harness_pr and not UNCHANGED.search(body):
+            errors.append("product code changed but no test changed; change a test, or add a line "
+                          "'Behaviour unchanged because: ...' with the reason to the PR body")
     if not branch.group("num"):
         kind = branch.group("kind")
         if not re.match(rf"{kind}[(:]", title):
@@ -437,6 +455,30 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
 
 # --------------------------------------------------------------------------- commands
 
+def dependabot_needs(modules: dict) -> list:
+    return [("github-actions", "/"), *((PROFILES[profile].ECOSYSTEM, "/" if folder == "." else "/" + folder) for folder, profile in modules.items())]
+
+
+def dependabot_text(modules: dict) -> str:
+    """The .github/dependabot.yml that covers these modules."""
+    return "version: 2\nupdates:\n" + "".join(
+        f"  - package-ecosystem: {ecosystem}\n    directory: {folder}\n    schedule:\n      interval: weekly\n"
+        f"    commit-message:\n      prefix: {'ci' if ecosystem == 'github-actions' else 'chore'}\n" for ecosystem, folder in dependabot_needs(modules))
+
+
+def check_dependabot(root: Path, modules: dict) -> list:
+    """Every module gets its updates. Only this simple layout is read; an entry written in another way does not count."""
+    path = root / ".github" / "dependabot.yml"
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    found = set()
+    for entry in re.split(r"^\s*-\s+(?=package-ecosystem:)", re.sub(r"(^|\s)#.*", "", text), flags=re.M)[1:]:
+        values = dict(re.findall(r"^\s*(package-ecosystem|directory|open-pull-requests-limit):\s*[\"']?([^\s\"']+)", entry, re.M))
+        if values.get("open-pull-requests-limit") != "0":
+            found.add((values["package-ecosystem"], "/" + values.get("directory", "").strip("/")) if "directory" in values else ())
+    missing = [f"no update of {ecosystem} in {folder}" for ecosystem, folder in dependabot_needs(modules) if (ecosystem, folder) not in found]
+    return missing and [*missing, "write .github/dependabot.yml with: python3 .harness/gate.py dependabot > .github/dependabot.yml"]
+
+
 def modules_with_code(cfg: dict, files: list) -> list:
     code = [p for p in files if is_source(p)]
     return [m for m in cfg["modules"] if any(owner_of(p, cfg["modules"]) == m for p in code)]
@@ -451,6 +493,7 @@ def guards(run: Run, cfg: dict, files: list) -> None:
     run.record("secrets", *check_secrets(run))
     errors, note = check_actionlint(run)
     run.record("workflows", check_workflows(root) + errors, note)
+    run.record("dependency updates", check_dependabot(root, cfg["modules"]), "Dependabot")
     run.record("accepted vulnerabilities", check_exceptions(root, date.today()))
     run.record("plan.md", *check_plan(root))
     run.record("constitution and design", check_constitution(root, any(is_source(p) for p in files)))
@@ -518,6 +561,9 @@ def finish(run: Run, cfg: dict, scope: str = "") -> int:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
             page.write("| | Check | |\n|---|---|---|\n" + "".join(
                 f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['note'].replace('|', '/')} |\n" for c in run.checks))
+            warnings = [f"- {c['name']}: {w}\n" for c in run.checks for w in c["warnings"]]
+            if warnings:
+                page.write("\n**Known vulnerabilities that do not fail the gate**\n\n" + "".join(warnings) + "\n")
     print(f"\n{'VERIFIED' if ok else 'NOT VERIFIED'}{' (' + scope + ')' if scope else ''}: {len(run.checks) - failed}/{len(run.checks)} checks passed"
           f" at {commit[:7] if commit else 'no commit yet'}"
           f"{' plus uncommitted changes' if result['uncommitted_changes'] else ''}")
@@ -556,7 +602,7 @@ def cmd_pr(root: Path) -> int:
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("verify", "modules", "combine", "pr", "plan"):
+    for name in ("verify", "modules", "combine", "pr", "plan", "dependabot"):
         command = commands.add_parser(name)
         command.add_argument("--root", type=Path, default=Path("."))
         if name == "verify":
@@ -569,6 +615,9 @@ def main(argv: list) -> int:
         return cmd_verify(root, args.only, args.guards)
     if args.command == "modules":
         return cmd_modules(root)
+    if args.command == "dependabot":
+        print(dependabot_text(load_config(root)["modules"]), end="")
+        return 0
     if args.command == "pr":
         return cmd_pr(root)
     if args.command == "combine":

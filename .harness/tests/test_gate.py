@@ -44,12 +44,17 @@ SCANNER = """#!/usr/bin/env python3
 # Stands in for trivy, actionlint and google-java-format. E2E tests use the real ones.
 import json, os, sys
 if "trivy" in sys.argv[0]:
-    vulns = [{"PkgName": "old", "InstalledVersion": "1", "VulnerabilityID": "CVE-1", "Severity": "HIGH", "FixedVersion": "2"}]
+    def vuln(name, severity, fixed):
+        return {"PkgName": name, "InstalledVersion": "1", "VulnerabilityID": "CVE-1", "Severity": severity, "FixedVersion": fixed}
+    vulns = {"vulnerable": [vuln("old", "HIGH", "2")],
+             "minor": [vuln("small", "LOW", "2"), vuln("mid", "MEDIUM", "2"), vuln("stuck", "CRITICAL", ""), vuln("odd", "UNKNOWN", "2")]}
+    if "--severity" in sys.argv:  # as the real one does
+        vulns["minor"] = []
     if os.path.dirname(sys.argv[sys.argv.index("--config") + 1]) != os.path.realpath(".harness") or "--ignorefile" not in sys.argv:
         sys.exit("trivy would read the project's own settings")
     mode = os.environ.get("FAKE_TRIVY", "ok")
     if mode == "crash": sys.exit("no database")
-    report = {"Results": [{"Packages": [] if mode == "blind" else [{}], "Vulnerabilities": vulns if mode == "vulnerable" else None}]}
+    report = {"Results": [{"Packages": [] if mode == "blind" else [{}], "Vulnerabilities": vulns.get(mode)}]}
     open(sys.argv[sys.argv.index("--output") + 1], "w").write(json.dumps(report))
 elif "BROKEN" in "".join(open(p).read() for p in sys.argv[2:] if os.path.isfile(p)): sys.exit("x.yml:1: broken file")
 """
@@ -92,6 +97,7 @@ class Project(unittest.TestCase):
 
     def configure(self, modules, tier="standard"):
         self.write("harness.yaml", CONFIG.format(tier=tier, modules=modules))
+        self.write(".github/dependabot.yml", gate.dependabot_text(gate.load_config(self.dir)["modules"]))
 
     def verify(self, *args):
         done = self.sh("./verify", *args)
@@ -290,7 +296,7 @@ class FinalVerdict(unittest.TestCase):
 class PullRequests(unittest.TestCase):
     CODE = ["src/a.py", "tests/test_a.py", "plan.md"]
 
-    def judge(self, title="feat(m01): first", ref="feat/m01-first", body="## Verification\n./verify: VERIFIED 9/9\n",
+    def judge(self, title="feat(m01): first", ref="feat/m01-first", body="## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567\n",
               changed=None, old=None, new=None, number="7", **kw):
         done = plan(s1="DONE", t1="x", pr="PR #7")
         return gate.judge_pr(title, body, ref, number, changed or self.CODE, old or plan(), new or done, **kw)
@@ -325,6 +331,15 @@ class PullRequests(unittest.TestCase):
     def test_evidence_is_required(self):
         self.rejected("## Verification", body="## Verification\nnone\n")
         self.rejected("## Verification", body="")
+        good = "VERIFIED: 9/9 checks passed at 1234567"
+        for text, fine in ((good, True), (f"```text\n$ ./verify\nPASS  tests\n\n{good} plus uncommitted changes\n```", True), (f"`./verify`: {good}", True),
+                           ("./verify: NOT VERIFIED 3/9", False), ("./verify\nNOT VERIFIED: 3/9 checks passed at 1234567", False),
+                           (f"./verify\nNOT {good}", False), (f"./verify\n{good}\nNOT VERIFIED: 8/9 checks passed at 1234567", False),
+                           ("./verify\nVERIFIED: 3/9 checks passed at 1234567", False), ("./verify\nVERIFIED: 0/0 checks passed at 1234567", False),
+                           ("./verify\nVERIFIED (guards only): 9/9 checks passed at 1234567", False), ("./verify: VERIFIED", False),
+                           (f"./verify was not run\n<!-- {good} -->", False), (f"./verify\n## Other\n{good}", False)):
+            errors = self.judge(body=f"## Verification\n{text}\n")
+            self.assertEqual(not errors, fine, (text, errors))
 
     def test_gate_is_locked(self):
         for path in (".harness/gate.py", ".github/workflows/gate.yml", "harness.yaml", "verify", "AGENTS.md"):
@@ -338,10 +353,93 @@ class PullRequests(unittest.TestCase):
         self.rejected("may mark a milestone DONE", title="docs: x", ref="docs/x", changed=["plan.md"])
         self.rejected("not allowed", ref="my-branch")
 
+    def test_code_without_a_test_needs_a_reason(self):
+        evidence = "\n## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567\n"
+        reason = "Behaviour unchanged because: only a private function was renamed."
+        for kind in ("refactor", "chore", "ci", "docs", "test"):
+            args = dict(title=f"{kind}: x", ref=f"{kind}/x", new=plan())
+            for body in ("", "Behaviour unchanged because:\n", "Behaviour unchanged because: ...\n", f"<!-- {reason} -->"):
+                self.rejected("Behaviour unchanged because: ", changed=["src/a.py"], body=body + evidence, **args)
+            self.assertEqual(self.judge(changed=["src/a.py"], body=reason + evidence, **args), [])
+            self.assertEqual(self.judge(changed=["src/a.py"], body=f"- **{reason}**" + evidence, **args), [])
+            self.assertEqual(self.judge(changed=["src/a.py", "tests/test_a.py"], body=evidence, **args), [])
+            self.assertEqual(self.judge(changed=["src/lib.rs"], inline_tests=True, body=evidence, **args), [])
+            self.assertEqual(self.judge(changed=["README.md"], body=evidence, **args), [])
+        self.rejected("no test changed", title="fix: x", ref="fix/x", changed=["src/a.py"], new=plan(), body=reason + evidence)
+
     def test_dependabot(self):
         args = dict(title="Bump x", ref="dependabot/x", body="", old=plan(), new=plan(), bot=True)
         self.assertEqual(self.judge(changed=[".github/workflows/gate.yml"], **args), [])
-        self.rejected("Dependabot may not", changed=["harness.yaml"], **args)
+        self.assertEqual(self.judge(changed=["requirements-dev.txt", "api/pom.xml", "web/package.json", "web/package-lock.json", "rust/Cargo.toml",
+                                             "rust/Cargo.lock", "rust/rust-toolchain.toml", "pyproject.toml"], **args), [])
+        for path in ("harness.yaml", "src/a.py", "tests/test_a.py", "README.md", "plan.md", ".github/dependabot.yml", ".github/CODEOWNERS",
+                     ".github/workflows/run.sh", ".harness/tests/requirements.txt", ".claude/package.json", "web/vitest.config.ts", "src/Cargo.toml.rs"):
+            self.rejected(f"{path}: Dependabot may not", changed=[path], **args)
+
+
+class Dependabot(Project):
+    def test_every_module_is_covered(self):
+        modules = "  .: python\n  api/core: java\n  web: javascript\n  rust: rust\n"
+        self.configure(modules)
+        path = ".github/dependabot.yml"
+        good = (self.dir / path).read_text()
+        for part in ("github-actions\n    directory: /\n", "pip\n    directory: /\n", "maven\n    directory: /api/core\n", "npm\n    directory: /web\n",
+                     "cargo\n    directory: /rust\n"):
+            self.assertIn(part, good)
+        self.passes()
+        for text in (good.replace("directory: /web", "directory: /rust"), good.replace("npm", "cargo"), good.replace("  - package-ecosystem: npm", "  # - package-ecosystem: npm"),
+                     good.replace("    directory: /web\n", "    directory: /web\n    open-pull-requests-limit: 0\n"), "version: 2\n"):
+            self.write(path, text)
+            self.fails("no update of npm in /web")
+        self.write(path, good.replace("directory: /web", 'directory: "/web/" # the site').replace("npm", "'npm'"))
+        self.passes()
+        (self.dir / path).unlink()
+        self.fails("no update of github-actions in /")
+
+
+class PythonLock(unittest.TestCase):
+    LOCK = (Path(__file__).parent / "python-lock.txt").read_text(encoding="utf-8")
+    PROJECT = '[build-system]\nrequires = ["setuptools>=68"]\n[project]\nname = "x"\n'
+
+    def found(self, lock=None, project=PROJECT):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "pyproject.toml").write_text(project)
+        if lock is not None:
+            (folder / "requirements-dev.txt").write_text(lock)
+        return "\n".join(gate.PROFILES["python"].check_lock(folder)[1])
+
+    def test_good(self):
+        self.assertEqual(self.found(self.LOCK), "")
+        self.assertEqual(self.found(self.LOCK + "a_b[x,y]==1.0+cpu --hash=sha256:" + "a" * 64 + "  # why\n"), "")
+
+    def test_missing(self):
+        self.assertIn("uv pip compile", self.found())
+
+    def test_not_exact(self):
+        digest = " --hash=sha256:" + "a" * 64
+        for line in ("x>=1" + digest, "x" + digest, "x==1", "x==1.*" + digest, "x==1 --hash=md5:" + "a" * 32, "x @ https://example.com/x.whl" + digest,
+                     "--index-url https://example.com", "--extra-index-url=https://example.com", "-r other.txt", "-e .", "./x.whl" + digest,
+                     "x==1 ; python_version > '3' --config-settings=a" + digest, "x==1,<2" + digest):
+            self.assertIn("exact version and hash", self.found(self.LOCK + line + "\n"), line)
+
+    def test_tools(self):
+        for name in ("pytest", "pytest-cov", "ruff"):
+            self.assertIn(f"{name} is not in it", self.found(self.LOCK.replace(f"\n{name}==", "\nother==")))
+        for requires in ('requires = ["hatchling"]', 'requires = [\n  "setuptools",\n  "Hatch_Ling[x]>1",\n]'):
+            self.assertIn("is not in it", self.found(self.LOCK, self.PROJECT.replace('requires = ["setuptools>=68"]', requires)))
+        self.assertIn("setuptools is not in it", self.found(self.LOCK.replace("\nsetuptools==", "\nother=="), "[project]\nname = 'x'\n"))
+
+
+class RustProfiles(unittest.TestCase):
+    def test_checks_stay_on(self):
+        rust = gate.PROFILES["rust"]
+        for text, fine in (("[profile.release]\noverflow-checks = true\nlto = true\n", True), ("[profile.release]\ndebug-assertions = false\n", True),
+                           ("# overflow-checks = false\n", True), ('[lints.rust]\ndebug-assertions-like = "x"\n', True),
+                           ("[profile.test]\noverflow-checks = false\n", False), ("[profile.dev]\ndebug-assertions=false\n", False),
+                           ('[profile.dev]\n"overflow-checks" = false\n', False), ("[profile]\ntest = { overflow-checks = false }\n", False),
+                           ("profile.dev.overflow-checks = false\n", False), ("[profile.release]\nlto = true\n[profile.dev]\ndebug-assertions = false\n", False)):
+            self.assertEqual(not rust.check_profiles(text), fine, text)
 
 
 class Hook(Project):
@@ -425,6 +523,13 @@ class JavaReports(Project):
         self.java(3, 0, 0, 90, 10)
         self.env["FAKE_TRIVY"] = "vulnerable"
         self.fails("old 1: CVE-1 (HIGH), fixed in 2")
+        self.env["FAKE_TRIVY"] = "minor"
+        self.env["GITHUB_STEP_SUMMARY"] = str(self.dir / "target" / "page.md")
+        out = self.passes()
+        page = (self.dir / "target" / "page.md").read_text()
+        for text in ("mid 1: CVE-1 (MEDIUM), fixed in 2", "small 1: CVE-1 (LOW), fixed in 2", "stuck 1: CVE-1 (CRITICAL), no fix yet", "odd 1: CVE-1 (UNKNOWN), fixed in 2"):
+            self.assertIn(f"WARN  {text}", out)
+            self.assertIn(text, page)
         self.env["FAKE_TRIVY"] = "crash"
         self.fails("no database")
         self.env["FAKE_TRIVY"] = "blind"  # normal for a Java project without runtime dependencies
@@ -529,7 +634,9 @@ class RealPython(Project):
         super().setUp()
         self.configure("  .: python\n")
         self.write("pyproject.toml", '[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
-                   '[project]\nname = "demo"\nversion = "0"\n[project.optional-dependencies]\ndev = []\n')
+                   '[project]\nname = "demo"\nversion = "0"\n[project.optional-dependencies]\ndev = ["pytest", "pytest-cov", "ruff", "setuptools>=68"]\n')
+        self.lock = (ROOT / ".harness/tests/python-lock.txt").read_text()
+        self.write("requirements-dev.txt", self.lock)
         self.write("src/demo/__init__.py", "")
         self.write("src/demo/calc.py", "def sign(n):\n    if n < 0:\n        return -1\n    return 1\n")
         self.good = "from demo.calc import sign\n\n\ndef test_sign():\n    assert sign(-5) == -1\n    assert sign(5) == 1\n"
@@ -554,8 +661,18 @@ class RealPython(Project):
         (self.dir / "src/demo/unused.py").unlink()
         self.write(test, self.good)
         self.passes()
+        project = (self.dir / "pyproject.toml").read_text()
+        self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4"]'))
+        self.fails("urllib3==1.26.4")  # added, but not locked
+        self.write("pyproject.toml", project)
+        self.write("requirements-dev.txt", re.sub(r"(?<=\niniconfig==)[\d.]+(?= ; python_full_version >=)", "2.0.0", self.lock))
+        self.fails("DO NOT MATCH THE HASHES")
+        (self.dir / "requirements-dev.txt").unlink()
+        self.fails("requirements-dev.txt is missing")
+        self.write("requirements-dev.txt", self.lock)
+        self.passes()
         if shutil.which("trivy"):
-            project = (self.dir / "pyproject.toml").read_text()
+            self.write("requirements-dev.txt", self.lock + "urllib3==1.26.4 --hash=sha256:2f4da4594db7e1e110a944bb1b551fdf4e6c136ad42e4234131391e21eb5b0df \\\n    --hash=sha256:e7b021f7241115872f92f43c6508082facffbd1c048e3c6e2bb9c2a157e28937\n")
             self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4"]'))
             self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")
             self.write(".trivyignore", "CVE-2021-33503\n")
@@ -670,7 +787,7 @@ class RealRust(Project):
     def test_all_outcomes(self):
         measured = shutil.which("cargo-llvm-cov")
         self.configure("  .: rust\n")
-        self.write("Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n')
+        self.write("Cargo.toml", '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n\n[profile.release]\noverflow-checks = true\n')
         good = ("pub fn sign(n: i32) -> i32 {\n    if n < 0 {\n        return -1;\n    }\n    1\n}\n\n#[cfg(test)]\nmod tests {\n"
                 "    use super::*;\n\n    #[test]\n    fn negative() {\n        assert_eq!(sign(-5), -1);\n    }\n}\n")
         self.write("src/lib.rs", good)
@@ -679,7 +796,7 @@ class RealRust(Project):
         self.fails("rust-toolchain.toml must pin")
         self.write("rust-toolchain.toml", '[toolchain]\nchannel = "1.100.1"\ncomponents = ["clippy", "rustfmt", "llvm-tools"]\n')
         out = self.passes()
-        self.assertIn("tests  (2 ran)", out)
+        self.assertIn("tests  (2 ran, 2 in the release build)", out)
         if measured:
             self.assertIn("line 100.0%", out)
 

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_gate import E2E, POM, Project, gate  # noqa: E402
+from test_gate import E2E, POM, ROOT, Project, gate  # noqa: E402
 
 LINKED = ("node_modules",)  # too large to copy for every case
 AT = "@"  # a decorator at the start of a line, kept apart so that the personal-data check does not see an address
@@ -164,7 +164,7 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
 class RealPythonBypasses(Bypasses):
     PROJECT = ('[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
-               '[project]\nname = "demo"\nversion = "0"\n[project.optional-dependencies]\ndev = []\n')
+               '[project]\nname = "demo"\nversion = "0"\n[project.optional-dependencies]\ndev = ["pytest", "pytest-cov", "ruff", "setuptools>=68"]\n')
     CALC = "def sign(n):\n    if n < 0:\n        return -1\n    return 1\n"
     PLANTED = {"tests/test_planted.py": "def test_planted():\n    assert False\n"}
     NEVER = "tests/test_planted.py:1: test_planted never ran"
@@ -177,6 +177,7 @@ class RealPythonBypasses(Bypasses):
     def test_cases(self):
         self.configure("  .: python\n")
         self.write("pyproject.toml", self.PROJECT)
+        self.write("requirements-dev.txt", (ROOT / ".harness/tests/python-lock.txt").read_text())
         self.write("src/demo/__init__.py", "")
         self.write("src/demo/calc.py", self.CALC)
         self.write("tests/test_calc.py", "from demo.calc import sign\n\n\ndef test_sign():\n    assert sign(-5) == -1\n    assert sign(5) == 1\n")
@@ -254,7 +255,7 @@ class RealPythonBypasses(Bypasses):
 
 @unittest.skipUnless("rust" in E2E, "set HARNESS_E2E=rust")
 class RealRustBypasses(Bypasses):
-    CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n%s'
+    CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n%s\n[profile.release]\noverflow-checks = true\n'
     LIB = ("pub fn sign(n: i32) -> i32 {\n    if n < 0 {\n        return -1;\n    }\n    1\n}\n\n#[cfg(test)]\nmod tests {\n"
            "    use super::*;\n\n    #[test]\n    fn negative() {\n        assert_eq!(sign(-5), -1);\n    }\n}\n")
     BAD = "#[test]\nfn planted() {\n    assert_eq!(demo::sign(5), 9);\n}\n"
@@ -277,6 +278,13 @@ class RealRustBypasses(Bypasses):
         used = self.LIB.replace("assert_eq!(sign(-5), -1);", "assert_eq!(sign(-5), -1);\n        assert_eq!(many(1, 1, 1, 1, 1, 1, 1, 1), 8);")
         doc = "/// ```\n/// assert_eq!(demo::sign(5), 9);\n/// ```\n" + self.LIB
         self.check({
+            # what ships is the release build
+            "release-differs": ({"src/lib.rs": self.LIB.replace("n < 0", "n < 0 && cfg!(debug_assertions)")}, "1 test(s) failed in the release build"),
+            "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),
+            "release-wraps-here": ({"Cargo.toml": cargo % "[profile.release.package.demo]\noverflow-checks = false\n"}, "overflow-checks = true"),
+            "tests-wrap": ({"Cargo.toml": cargo % "[profile.test]\noverflow-checks = false\n"}, "overflow-checks must stay on"),
+            "ok-only-in-release": ({"tests/only.rs": "#[cfg(not(debug_assertions))]\n#[test]\nfn fast() {\n    assert_eq!(demo::sign(5), 1);\n}\n\n"
+                                    "#[cfg(debug_assertions)]\n#[test]\nfn slow() {\n    assert_eq!(demo::sign(5), 1);\n}\n"}, None),
             # tests that exist and never run
             "test-false": ({**planted, "Cargo.toml": cargo % '[[test]]\nname = "planted"\ntest = false\n'}, self.NEVER),
             "autotests-false": ({**planted, "Cargo.toml": cargo % 'autotests = false\n[[test]]\nname = "positive"\n'}, self.NEVER),

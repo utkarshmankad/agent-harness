@@ -11,6 +11,8 @@ from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprin
                     owned_files, read_junit, rewritten, scanner)
 
 EXTENSIONS = (".java",)
+ECOSYSTEM = "maven"  # its name in .github/dependabot.yml
+MANIFESTS = r"pom\.xml"  # what Dependabot may change
 JACOCO = "org.jacoco:jacoco-maven-plugin:0.8.16"
 SPOTBUGS = "com.github.spotbugs:spotbugs-maven-plugin:4.10.5.0"
 CATEGORIES = {"BAD_PRACTICE", "MT_CORRECTNESS", "MALICIOUS_CODE"}  # these silence every pattern of their kind

@@ -10,6 +10,8 @@ from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprin
 
 TYPESCRIPT = (".ts", ".tsx", ".mts", ".cts")
 EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", *TYPESCRIPT)
+ECOSYSTEM = "npm"  # its name in .github/dependabot.yml
+MANIFESTS = r"package(-lock)?\.json"  # what Dependabot may change
 TEST = re.compile(r"(^|/)(tests|__tests__)/|[-_.](test|tests|spec)\.[cm]?[jt]sx?$")
 # Settings that tools expect in the module's top folder, such as vitest.config.ts.
 SETTINGS = re.compile(r"[\w.-]+\.(config|setup)\.[cm]?[jt]s|next-env\.d\.ts")
