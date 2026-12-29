@@ -24,9 +24,10 @@ If the same problem beats you twice, set the milestone to `BLOCKED` with the rea
 
 ## Never
 - Merge a PR, push to `main`, or change repository settings.
-- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.mcp.json`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
+- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.codex/`, `.agents/`, `AGENTS.override.md`, `.mcp.json`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
 - Create a `harness/*` branch unless the owner asked for that change.
-- Skip, delete or loosen a test to get a pass.
+- Skip, delete, hide or loosen a test to get a pass.
+- Silence a finding for a whole file, module or project. Fix it, or accept one named rule on one line or item and say why.
 - Read or commit `.env` files, keys, or real personal data.
 - Reword an approved milestone. Propose scope changes in a `docs/` PR.
 
@@ -40,6 +41,7 @@ These lines take priority over the skills:
 
 ## Layout
 Each folder under `modules` in `harness.yaml` uses one stack. Unlisted code fails the gate.
+Every test in the source must run in CI, under the name it has there. A test the gate cannot see running fails, also when only a setting or an operating system leaves it out.
 - **python:** code in `src/`, tests in `tests/`, a `dev` extra in `pyproject.toml`.
 - **java:** Maven, `src/main/java` and `src/test/java`, formatted with google-java-format. Classes named `*IT` need the failsafe plugin.
 - **javascript** (and TypeScript): npm with a committed `package-lock.json`, ESLint, Vitest with `@vitest/coverage-v8`, `strict` TypeScript. Code in `src/`, tests in `tests/` or as `src/**/*.test.ts`.

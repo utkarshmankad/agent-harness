@@ -1,6 +1,7 @@
 """Shared by the gate and the profiles. Standard library only, Python 3.9+."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
+# Scripts for the harness and for agents. They are not part of the product, and only a harness/* branch may change them.
+NOT_PRODUCT = (".harness/", ".claude/", ".codex/", ".agents/")
 
 
 def git(root: Path, *args: str) -> str:
@@ -30,7 +33,7 @@ def owner_of(path: str, modules: dict) -> str | None:
 def owned_files(root: Path, name: str, cfg: dict, extensions: tuple) -> list:
     """This module's own source files, relative to the module. Nested modules keep theirs."""
     return [p if name == "." else p[len(name) + 1:] for p in repo_files(root)
-            if p.endswith(extensions) and owner_of(p, cfg["modules"]) == name]
+            if p.endswith(extensions) and not p.startswith(NOT_PRODUCT) and owner_of(p, cfg["modules"]) == name]
 
 
 REDACT = [
@@ -55,6 +58,7 @@ class Run:
         self.checks: list = []
         self.logs = root / ".harness" / "results"
         self.logs.mkdir(parents=True, exist_ok=True)
+        self.output = ""  # of the last command, not redacted: for reading results, never for printing
 
     def record(self, name: str, errors: list, note: str = "") -> bool:
         ok = not errors
@@ -84,7 +88,9 @@ class Run:
                                   stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
                                   text=True, errors="replace")
         except OSError as exc:
+            self.output = ""
             return [f"could not run {argv[0]}: {exc.strerror}"]
+        self.output = done.stdout
         text = redact(done.stdout)
         log.write_text(text, encoding="utf-8")
         if done.returncode == 0:
@@ -133,6 +139,40 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> Non
     run.record(name, errors, f"{packages} packages")
 
 
+def blank(text: str, token: re.Pattern) -> str:
+    """Replace comments and strings with spaces, so that every position and line number stays the same."""
+    return token.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+def closing(text: str, start: int) -> int:
+    """The position just after the bracket that closes the one at 'start'. Give it blanked text."""
+    depth = 0
+    for index in range(start, len(text)):
+        depth += (text[index] in "([{") - (text[index] in ")]}")
+        if not depth:
+            return index + 1
+    return len(text)
+
+
+def line_at(text: str, position: int) -> int:
+    return text.count("\n", 0, position) + 1
+
+
+def fingerprint(root: Path) -> dict:
+    return {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in repo_files(root)}
+
+
+def rewritten(root: Path, before: dict) -> list:
+    """Tests that update their own expected results always pass."""
+    after = fingerprint(root)
+    return [f"{path}: running the tests changed this file; they may not update what they expect"
+            for path in sorted(before) if after.get(path) != before[path]]
+
+
+def never_ran(path: str, line: int, name: str) -> str:
+    return f"{path}:{line}: {name} never ran; a setting, a condition or its place hides it from the test tool"
+
+
 def read_junit(paths: list) -> dict:
     totals = {"run": 0, "failed": 0, "skipped": 0}
     for path in paths:
@@ -142,6 +182,8 @@ def read_junit(paths: list) -> dict:
             totals["run"] += tests - skipped
             totals["skipped"] += skipped
             totals["failed"] += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+        # Surefire can run a failed test again and report it as passed.
+        totals["failed"] += sum(1 for case in node.iter("testcase") if case.find("flakyFailure") is not None or case.find("flakyError") is not None)
     return totals
 
 

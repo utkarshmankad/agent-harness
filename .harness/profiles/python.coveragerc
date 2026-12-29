@@ -5,5 +5,5 @@ branch = True
 # "pragma: no cover" is deliberately not honoured: an agent could use it to dodge the floor.
 include_namespace_packages = True
 exclude_lines =
-    if TYPE_CHECKING:
-    if __name__ == .__main__.:
+    ^\s*if (typing\.)?TYPE_CHECKING:\s*(#.*)?$
+    ^\s*if __name__ == .__main__.:\s*(#.*)?$

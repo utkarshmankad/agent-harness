@@ -224,9 +224,10 @@ class Guards(Project):
 class Protected(unittest.TestCase):
     def test_agent_settings_and_gate_files(self):
         for path in ("CLAUDE.md", "web/claude.md", ".claude", "a/.claude/x.json", ".mcp.json", "AGENTS.md", ".harness", ".GitHub/x",
+                     "AGENTS.override.md", "web/agents.override.md", ".codex/config.toml", "a/.codex", ".agents/skills/x/run.py", "a/.Agents/x",
                      "Verify", "docs/constitution.md", ".harne\u017f\u017f/gate.py"):
             self.assertTrue(gate.is_protected(path), path)
-        for path in ("src/verify", "docs/claude.md.txt", "src/agents.py", "plan.md", ".github.md", ".harness-notes"):
+        for path in ("src/verify", "docs/claude.md.txt", "src/agents.py", "src/agents/a.py", "src/codex/a.py", "plan.md", ".github.md", ".harness-notes"):
             self.assertFalse(gate.is_protected(path), path)
 
 
@@ -381,6 +382,10 @@ class Hook(Project):
 STUB = """#!/usr/bin/env python3
 # Stands in for Maven: writes the reports a real build would write.
 import pathlib, sys
+for word in sys.argv:
+    if word.startswith("-Doutput="):  # the gate asks for the settings
+        pathlib.Path(word[9:]).write_text("<project/>")
+        sys.exit(0)
 tests, failures, skipped, covered, missed = {numbers}
 t = pathlib.Path("target"); (t / "surefire-reports").mkdir(parents=True, exist_ok=True)
 if tests:
@@ -429,6 +434,18 @@ class JavaReports(Project):
         self.java(3, 0, 0, 90, 10)
         self.write("src/main/java/A.java", "class A {} // BROKEN\n")
         self.fails("FAIL  java .: format")
+
+    def test_maven_settings_above_the_module(self):
+        self.java(3, 0, 0, 90, 10)
+        self.configure("  app: java\n")
+        (self.dir / "app").mkdir()
+        for name in ("pom.xml", "src", "mvnw"):
+            (self.dir / name).rename(self.dir / "app" / name)
+        self.passes()
+        for path in (".mvn/maven.config", ".mvn/jvm.config", "app/.mvn/maven.config"):
+            self.write(path, "--define\nspotbugs.skip=true\n")
+            self.fails(f"{path}: spotbugs.skip may not be set")
+            (self.dir / path).unlink()
 
     def test_integration_tests_must_run(self):
         self.java(3, 0, 0, 90, 10)
