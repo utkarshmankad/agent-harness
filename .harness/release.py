@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate  # noqa: E402
 from common import HARNESS, Run, git, repo_files  # noqa: E402
 
-TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))")
+TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))", re.ASCII)
 RUNNERS = {"linux-x86_64": "ubuntu-latest", "macos-arm64": "macos-latest"}
 SMOKE = "smoke-test.sh"
 
@@ -160,7 +160,7 @@ def pack(target: Path, top: str, files: list) -> None:
 
 def build_source(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
     same_version(".harness/VERSION", (HARNESS / "VERSION").read_text(encoding="utf-8").strip(), version)
-    top = f"{name}-{version}"
+    top = f"agent-harness-{version}"  # harness.yaml holds only a placeholder name here
     must(run.command("release source", ["git", "archive", "--format=tar.gz", f"--prefix={top}/", "-o", str(out / f"{top}.tar.gz"), "HEAD"], folder))
 
 

@@ -496,6 +496,22 @@ class Hook(Project):
             self.assertEqual(self.ask("Edit", file_path=path), 2, path)
         self.assertEqual(self.ask("Read", file_path=".env"), 2)
 
+    def test_releases_belong_to_the_owner(self):
+        for command in ("git push origin v1.2.3", "git push origin tag v1", "git push --tags", "git push --tag origin", "git push --follow-t origin feat/x",
+                        "git push origin HEAD:refs/tags/v1.2.3", "git push origin tags/v1.2.3", "git push --repo=origin v1.2.3",
+                        "git push origin 'refs/*:refs/*'", "git -c push.followTags=true push origin feat/x",
+                        "git -c remote.origin.push=refs/tags/v1 push origin", "gh release create v1.2.3", "gh release new v1.2.3",
+                        "gh release -R a/b create v1", "gh -R a/b release edit v1 --draft=false", "gh release delete-asset v1 x", "gh release upload v1 x",
+                        "gh api -X POST repos/a/b/git/refs -f ref=refs/tags/v1", "gh api repos/a/b/releases -ftag_name=v1", "gh api -XDELETE /repos/a/b/releases/3",
+                        "gh api --method=PATCH repos/a/b/releases/3", "gh api -iXPOST repos/a/b/releases", "gh api --input=x repos/a/b/git/tags",
+                        "gh api graphql -f query='mutation { createRelease(input: {}) { x } }'"):
+            for on in ("feat/m01-x", "harness/x"):
+                self.assertEqual(self.ask("Bash", on=on, command=command), 2, command)
+        for command in ("gh release view v1.2.3", "gh release list -R a/b", "gh release download v1", "gh api repos/a/b/releases", "gh release --help",
+                        "gh api repos/a/b/releases --jq '.[].tag_name'", "gh workflow run release.yml -f tag=v1.2.3", "git tag", "git tag v1.2.3",
+                        "gh api -X PATCH repos/a/b/pulls/1 -F body=@x.md", "git push -u origin harness/release-workflow", "git push origin feat/m02-version"):
+            self.assertEqual(self.ask("Bash", command=command), 0, command)
+
     def test_allows(self):
         for command in ("./verify", "git push -u origin feat/m01-x", "git push --force-with-lease origin feat/m01-x",
                         "git merge origin/main", "cat harness.yaml", "cat .harness/results/verify.json", "cat .env.example",
