@@ -192,6 +192,9 @@ def check_ownership(files: list, modules: dict) -> list:
         ext = os.path.splitext(path)[1].lower()
         if ext not in SOURCE_EXT or path.startswith(NOT_PRODUCT):
             continue
+        if not path.endswith(ext):
+            errors.append(f"{path}: write the extension in lower case, otherwise the tools pass over it")
+            continue
         need = SOURCE_EXT[ext]
         owner = owner_of(path, modules)
         if need is None:

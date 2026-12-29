@@ -7,8 +7,8 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import (Run, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran, owned_files,
-                    repo_files, scanner)
+from common import (Run, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran, owned_files,
+                    repo_files, rewritten, scanner)
 
 EXTENSIONS = (".rs",)
 INLINE_TEST = r"^[+-].*(#\[([\w:]+::)?test\b|\bassert(_eq|_ne)?!)"
@@ -17,7 +17,9 @@ TOKEN = re.compile(r"""//[^\n]*|/\*|\b[bc]?r(?P<hashes>\#*)"|\b[bc]?"(?:\\.|[^"\
                        |'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\\'\n])'""", re.S | re.X)
 ATTRIBUTE = re.compile(r"#\s*(!?)\s*\[")
 ITEM = re.compile(r"#\s*!?\s*\[|\bmacro_rules!\s*\w+\s*[({\[]|\bmod\s+(?:r#)?(?P<mod>\w+)\s*(?P<open>[{;])|\bfn\s+(?:r#)?(?P<fn>\w+)|[{};]")
-TEST = re.compile(r"\s*(?:\w+\s*::\s*)*(?:test|rstest|test_case|quickcheck)\s*(?:\(|$)")
+TEST = re.compile(r"\s*(?:\w+\s*::\s*)*(?:test|gtest|rstest|test_case|quickcheck)\s*(?:\(|$)")
+# These make several tests out of one function, named after it.
+MANY = re.compile(r"\s*(?:\w+\s*::\s*)*(?:rstest|test_case|case|parameterized)\s*(?:\(|$)")
 RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;", re.M)
 
 
@@ -91,7 +93,7 @@ def marks_test(attribute: str) -> bool:
 
 
 def read_source(source: str) -> dict:
-    """What the file declares: tests as (line, name), modules as (name, parents, path attribute), and whether macros hold tests."""
+    """What the file declares: tests as (line, name, several?), modules as (name, parents, paths), and whether macros hold tests."""
     text = plain(source)
     tests, modules, macros, stack, pending, position = [], [], False, [], [], 0
     while True:
@@ -107,16 +109,19 @@ def read_source(source: str) -> dict:
         parents = [name for name in stack if name]
         if word.startswith("macro_rules!"):
             position = closing(text, match.end() - 1)
-            macros = macros or bool(re.search(r"#\s*\[\s*(\w+\s*::\s*)*test\b", text[match.start():position]))
+            exported = any("macro_export" in attribute for attribute, _ in pending)  # for other crates, so nothing runs here
+            macros = macros or not exported and bool(re.search(r"#\s*\[\s*(\w+\s*::\s*)*test\b", text[match.start():position]))
         elif match.group("mod"):
             if match.group("open") == "{":
                 stack.append(match.group("mod"))
             else:
-                paths = [m.group(1) for _, raw in pending for m in [re.search(r'\bpath\s*=\s*"([^"]+)"', raw)] if m]
-                modules.append((match.group("mod"), parents, paths[0] if paths else ""))
+                paths = [(m.group(1), "cfg_attr" in text) for text, raw in pending for m in [re.search(r'\bpath\s*=\s*"([^"]+)"', raw)] if m]
+                # With #[cfg_attr(windows, path = ...)] it may also be the usual file.
+                usual = [] if any(not sometimes for _, sometimes in paths) else [""]
+                modules.append((match.group("mod"), parents, [p for p, _ in paths] + usual))
         elif match.group("fn"):
             if any(marks_test(attribute) for attribute, _ in pending):
-                tests.append((line_at(text, match.start()), "::".join([*parents, match.group("fn")])))
+                tests.append((line_at(text, match.start()), "::".join([*parents, match.group("fn")]), any(MANY.match(a) for a, _ in pending)))
         elif word == "{":
             stack.append("")
         elif word == "}" and stack:
@@ -133,11 +138,18 @@ def walk(root: Path) -> dict:
             continue
         seen[path.resolve()].append(module)
         folder = path.parent if owns_folder else path.parent / path.stem
-        for name, parents, custom in read_source(path.read_text(encoding="utf-8"))["modules"]:
+        source = path.read_text(encoding="utf-8")
+        text = plain(source)
+        for match in re.finditer(r"\binclude!\s*[({\[]", text):  # belongs to the module it is written in
+            named = re.match(r'\s*"([^"]+)"', source[match.end():])
+            if named:
+                todo.append((path.parent / named.group(1), module, True))
+        for name, parents, customs in read_source(source)["modules"]:
             inner = folder.joinpath(*parents)
-            if custom:
-                todo.append(((inner if parents else path.parent) / custom, [*module, *parents, name], True))
-            else:
+            for custom in customs:
+                if custom:
+                    todo.append(((inner if parents else path.parent) / custom, [*module, *parents, name], True))
+                    continue
                 todo += [(inner / f"{name}.rs", [*module, *parents, name], False), (inner / name / "mod.rs", [*module, *parents, name], True)]
     return {path: modules for path, modules in seen.items() if modules}
 
@@ -170,18 +182,20 @@ def judge_ran(folder: Path, files: list, packages: list, output: str) -> list:
                 reached.add(path)
                 shown_path, source = sources.get(path, ("", {"tests": [], "macros": False}))
                 hidden_macros = hidden_macros or source["macros"]
-                for line, name in source["tests"]:
+                for line, name, several in source["tests"]:
                     for module in modules:
                         full = "::".join([*module, name])
                         wanted[shown, full] += 1
-                        times = sum(n for (where, test), n in ran.items() if where == shown and (test == full or test.startswith(full + "::")))
+                        times = sum(n for (where, test), n in ran.items() if where == shown and (test == full or (several and test.startswith(full + "::"))))
                         if times < wanted[shown, full]:
                             errors.append(never_ran(shown_path, line, full))
             if hidden_macros and not any(where == shown for where, _ in ran) and root.resolve() in sources:
                 errors.append(f"{sources[root.resolve()][0]}: no test in it ran")
     for path, (shown_path, source) in sources.items():
         if path not in reached:
-            errors += [never_ran(shown_path, line, name) for line, name in source["tests"]]
+            errors += [never_ran(shown_path, line, name) for line, name, _ in source["tests"]]
+            if re.match(r"(.*/)?(examples|benches)/[^/]+\.rs$", shown_path):
+                errors.append(f"{shown_path}: Cargo never builds this file")
             if source["macros"]:
                 errors.append(f"{shown_path}: no test in it ran")
     return list(dict.fromkeys(errors))
@@ -212,6 +226,8 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
     for path in files:
         source = (folder / path).read_text(encoding="utf-8")
         text = plain(source)
+        errors += [f"{path}:{line_at(text, m.start())}: give #[test] no other name; the gate cannot follow it"
+                   for m in re.finditer(r"\buse\b[^;]*\btest\s+as\s+\w+", text)]
         for match in ATTRIBUTE.finditer(text):
             end = closing(text, match.end() - 1)
             inside = text[match.end():end - 1]
@@ -225,6 +241,8 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
+            if re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bclippy\b(?!\s*::)", inside):
+                errors.append(f"{where}: cfg(clippy) shows Clippy other code than the compiler")
             for kind, names in re.findall(r"\b(allow|expect)\s*\(([^()]*)\)", inside):
                 for name in (re.sub(r"\s", "", n) for n in names.split(",")):
                     if name in groups:
@@ -280,8 +298,13 @@ def lint(run: Run, label: str, folder: Path, files: list, everything: list) -> l
     errors = check_suppressions(folder, files, lints, groups) + run.command(f"{label} lint", argv, folder)
     if any(re.search(r"(^|/)\.?clippy\.toml$", path) for path in repo_files(run.root)):
         empty = run.fresh_dir(f"{label} no clippy settings")
-        (empty / "clippy.toml").write_text("", encoding="utf-8")  # without a file there, Clippy goes back to the project's
-        errors += run.command(f"{label} lint without clippy.toml", argv, folder, {"CLIPPY_CONF_DIR": str(empty)})
+        # Keep what is harmless. Lints outside the default set belong to the project and were judged with its own settings.
+        kept = [row for path in (folder / "clippy.toml", folder / ".clippy.toml") if path.is_file()
+                for row in path.read_text(encoding="utf-8").splitlines() if re.match(r"\s*(msrv|allow-[\w-]+-in-tests)\s*=", row)]
+        (empty / "clippy.toml").write_text("\n".join(kept) + "\n", encoding="utf-8")
+        split = argv.index("--") + 1
+        others = [x for group in ("pedantic", "nursery", "restriction", "cargo") for x in ("-A", f"clippy::{group}")]
+        errors += run.command(f"{label} lint without clippy.toml", [*argv[:split], *others, *argv[split:]], folder, {"CLIPPY_CONF_DIR": str(empty)})
     return errors
 
 
@@ -310,6 +333,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         "cargo", "test", *everything]
     errors = run.command(f"{label} metadata", ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], folder)
     packages = [] if errors else read_metadata(run.output)
+    before = fingerprint(run.root)
     errors += run.command(f"{label} tests", argv, folder)
     output = run.output
     errors += judge_ran(folder, files, packages, output)
@@ -320,6 +344,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     for path in {p for t in libraries if not t["doctest"] for p in walk(Path(t["src_path"]))}:
         if has_doc_tests(path.read_text(encoding="utf-8")):
             errors.append(f"{os.path.relpath(path, folder.resolve())}: doctest = false hides its examples from the tests")
+    errors += rewritten(run.root, before)
     counts = [tuple(map(int, m)) for m in RESULT.findall(output)]
     passed, failed, ignored = (sum(c[i] for c in counts) for i in range(3))
     totals = {"run": passed + failed, "failed": failed, "skipped": ignored}

@@ -1,10 +1,10 @@
 /.harness/ @utkarshmankad
 /.github/ @utkarshmankad
-/.claude/ @utkarshmankad
-/.codex/ @utkarshmankad
-/.agents/ @utkarshmankad
+.claude/ @utkarshmankad
+.codex/ @utkarshmankad
+.agents/ @utkarshmankad
 /verify @utkarshmankad
 /harness.yaml @utkarshmankad
-/AGENTS.md @utkarshmankad
-/AGENTS.override.md @utkarshmankad
+AGENTS.md @utkarshmankad
+AGENTS.override.md @utkarshmankad
 /docs/constitution.md @utkarshmankad

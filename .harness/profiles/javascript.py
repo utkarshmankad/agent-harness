@@ -5,22 +5,24 @@ import json
 import re
 from pathlib import Path
 
-from common import HARNESS, Run, check_dependencies, judge_coverage, judge_tests, line_at, never_ran, owned_files, read_junit
+from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran,
+                    owned_files, read_junit, rewritten)
 
 TYPESCRIPT = (".ts", ".tsx", ".mts", ".cts")
 EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", *TYPESCRIPT)
-TEST = re.compile(r"(^|/)tests/|\.(test|spec)\.[cm]?[jt]sx?$")
+TEST = re.compile(r"(^|/)(tests|__tests__)/|[-_.](test|tests|spec)\.[cm]?[jt]sx?$")
 # Settings that tools expect in the module's top folder, such as vitest.config.ts.
 SETTINGS = re.compile(r"[\w.-]+\.(config|setup)\.[cm]?[jt]s|next-env\.d\.ts")
 
 STRICT = ("noImplicitAny", "noImplicitThis", "strictNullChecks", "strictFunctionTypes", "strictBindCallApply", "strictPropertyInitialization",
           "strictBuiltinIteratorReturn", "useUnknownInCatchVariables", "alwaysStrict")
 STRING = r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`'
-# Comments, calls of test and it, regular expressions and strings, in the order they appear.
-CODE = re.compile(r"//[^\n]*|/\*.*?\*/"
-                  rf"|(?<![\w$.])(?:test|it)(?P<chain>(?:\s*\.\s*\w+)*)\s*\(\s*(?P<title>{STRING})?"
-                  r"|(?<=[=(,:;!&|?{}\[\n])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/"
-                  rf"|{STRING}", re.S)
+# Comments, strings and regular expressions.
+TOKEN = re.compile(r"//[^\n]*|/\*.*?\*/"
+                   r"|(?<=[=(,:;!&|?{}\[\n])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/"
+                   rf"|{STRING}", re.S)
+NAMES = {"test", "it"}
+ALIAS = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*(?::[^=;]+)?=\s*(\w+)\b(?!\s*\()|\b(\w+)\s+as\s+(\w+)")
 STATIC = {"concurrent", "sequential", "only", "skip", "todo", "fails"}
 DYNAMIC = {"each", "for", "skipIf", "runIf"}
 
@@ -35,57 +37,90 @@ def is_test(path: str) -> bool:
     return bool(TEST.search(path))
 
 
-def read_tests(source: str) -> list:
-    """[(line, title or None when it is computed, words after 'test')]"""
-    found = []
-    for match in CODE.finditer(source):
-        if match.group("chain") is None:
+def aliases(text: str, names: set) -> set:
+    """Other names for test and it: 'const mine = test.extend(...)', 'import { test as check }'."""
+    while True:
+        found = {new or renamed for new, old, original, renamed in ALIAS.findall(text) if (old or original) in names} - names
+        if not found:
+            return names
+        names = names | found
+
+
+def read_tests(source: str, names: set = NAMES) -> list:
+    """[(line, column, title, words after 'test', inside brackets?)]. The place is the one Vitest reports for the call.
+
+    The title is None when it is computed. The column is 0 for test.each`table`, where Vitest reports a wrong place.
+    """
+    text, found = blank(source, TOKEN), []
+    calls = re.compile(rf"(?<![\w$.])(?:{'|'.join(sorted(names))})(?P<chain>(?:\s*\.\s*\w+)*)")
+    for match in calls.finditer(text):
+        chain = re.findall(r"\w+", match.group("chain"))
+        start = re.compile(r"\s*(?:<[^;()]*>\s*)?").match(source, match.end()).end()
+        if set(chain) - STATIC - DYNAMIC or source[start:start + 1] not in ("(", "`"):  # test.extend(...) defines nothing
             continue
-        chain, title = set(re.findall(r"\w+", match.group("chain"))), match.group("title")
-        if chain - STATIC - DYNAMIC:  # such as test.extend, which defines nothing
+        place, table, title = match.start(), source[start] == "`", None
+        if set(chain) & DYNAMIC:  # test.each(...)(title): the second bracket is the test
+            end = re.compile(STRING, re.S).match(source, start).end() if table else closing(text, start)
+            place = end + len(text[end:]) - len(text[end:].lstrip())
+            if text[place:place + 1] != "(":  # only a name for later, such as const maybe = test.runIf(x)
+                continue
+        elif table:
             continue
-        if chain & DYNAMIC or not title or (title[0] == "`" and "${" in title):
-            title = None
         else:
-            title = re.sub(r"\\(.)", lambda m: {"n": "\n", "t": "\t"}.get(m.group(1), m.group(1)), title[1:-1])
-        found.append((line_at(source, match.start()), title, chain))
+            place = match.start("chain") + match.group("chain").rindex(chain[-1]) if chain else place
+            quoted = re.compile(rf"\s*({STRING})\s*[,)]", re.S).match(source, start + 1)
+            if quoted and "\\" not in quoted.group(1) and not (quoted.group(1)[0] == "`" and "${" in quoted.group(1)):
+                title = quoted.group(1)[1:-1]
+        column = 0 if table else place - source.rfind("\n", 0, place)
+        depth = sum(text.count(c, 0, match.start()) for c in "({") - sum(text.count(c, 0, match.start()) for c in ")}")
+        found.append((line_at(source, place), column, title, set(chain), depth > 0))
     return found
 
 
 def judge_ran(folder: Path, files: list, report: Path) -> list:
-    """Every test in the source must have run: at its own place in the file or, for a helper, by its title in another file."""
-    titles, places = set(), {}
+    """Every test in the source must have run at its own place. One in a helper must have run where a test file calls it."""
+    places: dict = {}
     if report.exists():
         for suite in json.loads(report.read_text(encoding="utf-8")).get("testResults") or []:
-            path = Path(suite["name"]).resolve()
+            here = places.setdefault(Path(suite["name"]).resolve(), {})
             for case in suite.get("assertionResults") or []:
-                title, place = " ".join(case["title"].split()), case.get("location") or {}
-                titles.add(title)
-                places.setdefault(path, {}).setdefault((place.get("line", 0), place.get("column", 0)), set()).add(title)
-    errors = []
-    for path in files:
-        source = (folder / path).read_text(encoding="utf-8")
-        if not is_test(path) and "import.meta.vitest" not in source:
-            continue
-        here = places.get((folder / path).resolve(), {})
-        helper = not here and not re.search(r"\.(test|spec)\.", path)  # its tests may run in the files that import it
-        free = sorted(here)  # each place belongs to one test in the source, however often it ran
-        for match in re.finditer(r"\bfails\s*:\s*true\b", source):
-            errors.append(f"{path}:{line_at(source, match.start())}: 'fails: true' turns a failing test into a passing one")
-        tests = read_tests(source)
-        ends = [line for line, _, _ in tests[1:]] + [source.count("\n") + 2]
-        for (line, title, chain), end in zip(tests, ends):
+                place = case.get("location") or {}
+                here.setdefault((place.get("line", 0), place.get("column", 0)), set()).add(" ".join(case["title"].split()))
+    errors, tests = [], {}
+    sources = {path: (folder / path).read_text(encoding="utf-8") for path in files}
+    texts = {path: blank(source, TOKEN) for path, source in sources.items()}
+    shared = {name for text in texts.values() for name in re.findall(r"\bexport\s+const\s+(\w+)", text) if name in aliases(text, NAMES)}
+    for path, source in sources.items():
+        imported = {name for names in re.findall(r"\bimport\s*\{([^}]*)\}", texts[path]) for name in re.findall(r"\w+", names)}
+        if is_test(path) or "import.meta.vitest" in source:
+            tests[path] = read_tests(source, aliases(texts[path], NAMES | (shared & imported)))
+    spare = {}  # runs at a place where the file itself has no test, so a helper made them
+    for path in tests:
+        known = {(line, column) for line, column, *_ in tests[path]}
+        spare[path] = {place: titles for place, titles in places.get((folder / path).resolve(), {}).items() if place not in known}
+    for path, found in tests.items():
+        source, here = sources[path], places.get((folder / path).resolve())
+        for match in re.finditer(r"([\"']?)\bfails\b\1\s*:|[{,]\s*fails\s*[,}]", source):
+            errors.append(f"{path}:{line_at(source, match.start())}: 'fails' turns a failing test into a passing one")
+        if here is None and re.search(r"\.(test|spec)\.", path):
+            errors.append(f"{path}: this test file never ran")
+        stem = re.sub(r"(/index)?\.\w+$", "", path).rsplit("/", 1)[-1]
+        used = any(re.search(rf"[\"'/]{re.escape(stem)}(\.\w+)?[\"']", sources[other]) for other in tests if other != path)
+        rows = len(spare[path])
+        for line, column, title, chain, inside in found:
             if "fails" in chain:
                 errors.append(f"{path}:{line}: test.fails turns a failing test into a passing one")
-            wanted = None if title is None else " ".join(title.split())
-            if helper:
-                missing = wanted is not None and wanted not in titles
-            else:  # Vitest names the line of the last bracket, so test.each([...])("title") may end a few lines further down
-                place = next((p for p in free if line <= p[0] < max(end, line + 1) and (wanted is None or wanted in here[p])), None)
-                missing = place is None
-                free = [p for p in free if p != place]
+            if here is None:  # only a function that a test file calls may hold tests here
+                missing = not (inside and used) or (title is not None and not any(
+                    " ".join(title.split()) in titles for runs in spare.values() for titles in runs.values()))
+                missing = missing or bool(re.search(r"^(describe|suite|test|it)\b", texts[path], re.M))
+            elif not column:
+                rows -= 1
+                missing = rows < 0
+            else:
+                missing = (line, column) not in here
             if missing:
-                errors.append(never_ran(path, line, "a test" if wanted is None else json.dumps(wanted, ensure_ascii=False)))
+                errors.append(never_ran(path, line, "a test" if title is None else json.dumps(title, ensure_ascii=False)))
     return errors
 
 
@@ -152,14 +187,17 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
 
     out = run.fresh_dir(f"{label} reports")
     junit, places, summary = out / "junit.xml", out / "tests.json", out / "coverage-summary.json"
+    before = fingerprint(run.root)
     errors = run.command(f"{label} tests", [
         str(tools / "vitest"), "run", "--reporter=default", "--reporter=junit", f"--outputFile.junit={junit}",
-        "--reporter=json", f"--outputFile.json={places}", "--includeTaskLocation",
+        "--reporter=json", f"--outputFile.json={places}", "--includeTaskLocation", "--retry=0",
         "--allowOnly=false", "--dangerouslyIgnoreUnhandledErrors=false", "--coverage.ignoreClassMethods=-", "--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json-summary",
         f"--coverage.reportsDirectory={out}", "--coverage.clean=false", "--coverage.reportOnFailure",
         "--coverage.include=src/**"], folder)
+    errors += [f"{p}: onUnhandledError can hide an error" for p in files if SETTINGS.fullmatch(p)
+               and "onUnhandledError" in (folder / p).read_text(encoding="utf-8")]
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}
-    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + judge_ran(folder, files, places) + errors, f"{totals['run']} ran")
+    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + judge_ran(folder, files, places) + rewritten(run.root, before) + errors, f"{totals['run']} ran")
     if cfg["tier"] == "light":
         return
     if not summary.exists():

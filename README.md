@@ -69,7 +69,8 @@ The gate does not trust a project's settings to say what was checked.
 
 - **Tests:** it reads the tests from the source and compares them with the ones that ran. Whatever hid one (a setting, `conftest.py`, `cfg`, a condition, a wrong file name) does not matter.
 - **Findings:** settings may add rules, never remove the baseline: Ruff's `E4 E7 E9 F`, the lints rustc and Clippy have on by default, ESLint's recommended rules, and SpotBugs without filters.
-- **Exceptions:** accept one named rule on one line or item: `# noqa: F401`, `#[allow(clippy::too_many_arguments)]`, `// eslint-disable-next-line no-empty`, `@SuppressFBWarnings("NP_ALWAYS_NULL")`. In Rust test files, `#![allow(dead_code)]` for a whole file is fine too.
+- **Results:** a test must pass the first time, so retries fail. Running the tests may not change files in the project, such as stored snapshots.
+- **Exceptions:** accept one named rule on one line or item: `# noqa: F401`, `#[allow(clippy::too_many_arguments)]`, `// eslint-disable-next-line no-empty`, `@SuppressFBWarnings("NP_ALWAYS_NULL")` on a method or field. For unused names on purpose, ESLint's ignore patterns may be `^_` or `^[A-Z_]`. In Rust test files, `#![allow(dead_code)]` for a whole file is fine too.
 
 **What the gate cannot catch.** These need a reviewer:
 
@@ -78,6 +79,7 @@ The gate does not trust a project's settings to say what was checked.
 - tests made by a macro or a loop, when some of them are left out: their names are not in the source
 - code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result
 - a named exception on one line that is not justified
+- examples in the documentation of a Rust program: Cargo runs them only for libraries
 
 ## Autopilot
 

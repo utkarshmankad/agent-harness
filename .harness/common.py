@@ -1,6 +1,7 @@
 """Shared by the gate and the profiles. Standard library only, Python 3.9+."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -157,6 +158,17 @@ def line_at(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
 
+def fingerprint(root: Path) -> dict:
+    return {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in repo_files(root)}
+
+
+def rewritten(root: Path, before: dict) -> list:
+    """Tests that update their own expected results always pass."""
+    after = fingerprint(root)
+    return [f"{path}: running the tests changed this file; they may not update what they expect"
+            for path in sorted(before) if after.get(path) != before[path]]
+
+
 def never_ran(path: str, line: int, name: str) -> str:
     return f"{path}:{line}: {name} never ran; a setting, a condition or its place hides it from the test tool"
 
@@ -170,6 +182,8 @@ def read_junit(paths: list) -> dict:
             totals["run"] += tests - skipped
             totals["skipped"] += skipped
             totals["failed"] += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
+        # Surefire can run a failed test again and report it as passed.
+        totals["failed"] += sum(1 for case in node.iter("testcase") if case.find("flakyFailure") is not None or case.find("flakyError") is not None)
     return totals
 
 

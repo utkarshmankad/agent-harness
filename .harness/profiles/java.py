@@ -7,20 +7,21 @@ import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from common import (HARNESS, Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran, owned_files,
-                    read_junit, scanner)
+from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran,
+                    owned_files, read_junit, rewritten, scanner)
 
 EXTENSIONS = (".java",)
 JACOCO = "org.jacoco:jacoco-maven-plugin:0.8.16"
 SPOTBUGS = "com.github.spotbugs:spotbugs-maven-plugin:4.10.5.0"
+CATEGORIES = {"BAD_PRACTICE", "MT_CORRECTNESS", "MALICIOUS_CODE"}  # these silence every pattern of their kind
 PATTERNS = HARNESS / "profiles" / "spotbugs-patterns.txt"  # every bug pattern of that version, from its findbugs.xml
 HELP = "org.apache.maven.plugins:maven-help-plugin:3.5.1"
 # What a project may set for SpotBugs: only what finds more, or changes how it runs. Anything else could hide a finding.
 SPOTBUGS_SETTINGS = {"effort": {"max"}, "threshold": {"low", "medium", "default"}, **dict.fromkeys((
     "plugins", "xmlOutput", "htmlOutput", "sarifOutput", "includeTests", "fork", "maxHeap", "timeout", "debug", "quiet"))}
 TOKEN = re.compile(r'"""(?:\\.|.)*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'|//[^\n]*|/\*.*?\*/', re.S)
-EVENT = re.compile(r"(?<![.\w])(?:class|interface|enum|record)\s+(?P<type>\w+)(?P<head>[^{;]*)|[{}]"
-                   r"|@(?:\w+\s*\.\s*)*(?P<test>Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b")
+TESTS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate"}
+ANNOTATIONS = r"(?:@(?!interface\b)[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*|public\s+)*"
 
 
 def layout(path: str, shown: str) -> list:
@@ -33,14 +34,28 @@ def is_test(path: str) -> bool:
     return "/src/test/" in "/" + path
 
 
-def read_tests(source: str) -> tuple:
+def test_annotations(texts: list) -> set:
+    """JUnit's own, and those a project makes from them: '@Tag("slow") @Test @interface SlowTest'."""
+    made = [(name, set(re.findall(r"@(?:\w+\.)*(\w+)", above))) for text in texts
+            for above, name in re.findall(rf"({ANNOTATIONS})@interface\s+(\w+)", text)]
+    names = set(TESTS)
+    while True:
+        found = {name for name, above in made if above & names} - names
+        if not found:
+            return names
+        names |= found
+
+
+def read_tests(source: str, names: set = TESTS) -> tuple:
     """([(line, class, method)], {class: names it extends or implements}). A nested class is written Outer$Inner."""
     text = blank(source, TOKEN)
+    events = re.compile(r"(?<![.\w])(?:class|interface|enum|record)\s+(?P<type>\w+)(?P<head>[^{;]*)|[{}]"
+                        rf"|@(?:\w+\s*\.\s*)*(?P<test>{'|'.join(sorted(names))})\b")
     package = re.search(r"^\s*package\s+([\w.]+)\s*;", text, re.M)
     prefix = package.group(1) + "." if package else ""
     tests, parents, stack, waiting, position = [], {}, [], "", 0
     while True:
-        match = EVENT.search(text, position)
+        match = events.search(text, position)
         if not match:
             return tests, parents
         position = match.end()
@@ -70,15 +85,20 @@ def read_tests(source: str) -> tuple:
 
 def judge_ran(root: Path, paths: list, reports: list) -> list:
     """Every test method in the source must appear in a report, under its own class or one that inherits it."""
-    ran = set()
+    ran, phrased = set(), {}
     for report in reports:
         for case in ET.parse(report).getroot().iter("testcase"):
-            method = re.match(r"\w+", case.get("name", ""))
-            ran.add((case.get("classname", ""), method.group(0) if method else ""))
+            owner, name = case.get("classname", ""), case.get("name", "")
+            method = re.match(r"\w+(?=$|[({\[])", name)
+            ran.add((owner, method.group(0) if method else ""))
+            if not method:  # Surefire can report display names instead
+                phrased.setdefault(owner, set()).add(name)
     simple = {(re.split(r"[.$]", owner)[-1], method) for owner, method in ran}
     tests, parents = [], {}
+    sources = {path: (root / path).read_text(encoding="utf-8") for path in paths}
+    markers = test_annotations([blank(source, TOKEN) for source in sources.values()])
     for path in paths:
-        found, above = read_tests((root / path).read_text(encoding="utf-8"))
+        found, above = read_tests(sources[path], markers)
         tests += [(path, *test) for test in found]
         for name, names in above.items():
             parents.setdefault(name, set()).update(names)
@@ -90,6 +110,9 @@ def judge_ran(root: Path, paths: list, reports: list) -> list:
             heirs |= {name for name, above in parents.items() if above & heirs}
         heirs.discard(re.split(r"[.$]", owner)[-1])
         if (owner, method) not in ran and not any((heir, method) in simple for heir in heirs):
+            if len(phrased.get(owner, ())) > 0:  # one report entry stands for one method that has no entry of its own
+                phrased[owner].pop()
+                continue
             errors.append(never_ran(path, line, method))
     return errors
 
@@ -101,12 +124,40 @@ def judge_measured(root: Path, paths: list, report: ET.Element) -> list:
     for path in paths:
         folder, _, name = path.partition("src/main/java/")[2].rpartition("/")
         text = blank((root / path).read_text(encoding="utf-8"), TOKEN)
-        hidden = re.search(r"@(?:\w+\s*\.\s*)*\w*Generated\b", text)
+        kept = re.sub(r"@(javax|jakarta)\s*\.\s*annotation\s*\.[\w.\s]*Generated\b", "", text)  # gone after compiling, so harmless
+        if re.search(r"\bimport\s+(javax|jakarta)\s*\.\s*annotation\s*\.[\w.\s]*Generated\s*;", text):
+            kept = re.sub(r"@Generated\b", "", kept)
+        hidden = re.search(r"@(?:\w+\s*\.\s*)*\w*Generated\w*", kept)
         if hidden:
-            errors.append(f"{path}:{line_at(text, hidden.start())}: {hidden.group(0)} hides code from the coverage")
+            errors.append(f"{path}:{line_at(text, text.find(hidden.group(0)))}: {hidden.group(0)} hides code from the coverage")
         has_code = re.search(r"\)\s*(?:throws\s+[\w.,\s]+)?\{", re.sub(r"\bprivate\s+\w+\s*\(\s*\)\s*\{\s*\}", "", text))
         if has_code and (folder, name) not in known:
             errors.append(f"{path}: not in the coverage report; remove it from the JaCoCo excludes")
+    return errors
+
+
+def check_suppressions(root: Path, paths: list) -> list:
+    """@SuppressFBWarnings may accept named bug patterns on one method or field, never a prefix, a category or a whole class."""
+    errors, known = [], set(PATTERNS.read_text(encoding="utf-8").split())
+    for path in paths:
+        source = (root / path).read_text(encoding="utf-8")
+        text = blank(source, TOKEN)
+        old = re.search(r"\bfindbugs\s*\.\s*annotations\s*\.\s*(SuppressWarnings\b|\*)", text)
+        if old and (old.group(1) != "*" or "@SuppressWarnings" in text):
+            errors.append(f"{path}:{line_at(text, old.start())}: use @SuppressFBWarnings with the full bug pattern, not the old SuppressWarnings")
+        for match in re.finditer(r"@(?:\w+\s*\.\s*)*SuppressFBWarnings\b\s*(\()?", text):
+            where, end = f"{path}:{line_at(source, match.start())}", closing(text, match.start(1)) if match.group(1) else match.end()
+            inside = source[match.end():end - 1] if match.group(1) else ""
+            inside = re.sub(r'\bjustification\s*=\s*"(?:\\.|[^"\\])*"(?:\s*\+\s*"(?:\\.|[^"\\])*")*', "", inside)
+            exact = re.search(r"\bmatchType\s*=\s*(?:\w+\s*\.\s*)*EXACT\b", inside)  # for the patterns of a plugin
+            inside = inside.replace(exact.group(0), "") if exact else inside
+            values = re.fullmatch(r'[\s,]*(?:value\s*=\s*)?\{?((?:\s*"\w+"\s*,?)+)\s*\}?[\s,]*', inside)
+            names = set(re.findall(r"\w+", values.group(1))) if values else {""}
+            if not all(n in known or (exact and re.fullmatch(r"[A-Z][A-Z0-9]*(_[A-Z0-9]+)+", n) and n not in CATEGORIES) for n in names):
+                errors.append(f"{where}: @SuppressFBWarnings must name the full bug pattern")
+            rest = re.compile(rf"\s*{ANNOTATIONS}(?:(?:private|protected|static|final|abstract|sealed|strictfp)\s+)*").match(text, end)
+            if re.compile(r"(package|class|@?interface|enum|record)\b").match(text, rest.end()):
+                errors.append(f"{where}: @SuppressFBWarnings may not cover a whole class or package; put it on the method or field")
     return errors
 
 
@@ -126,25 +177,16 @@ def check_bug_settings(run: Run, label: str, folder: Path, maven: str, paths: li
         errors += [f"pom.xml: the property {item.tag} may not be set" for item in settings
                    if str(item.tag).startswith("spotbugs.") and not str(item.tag).endswith("version")]
     for plugin in root.iter("plugin"):
+        if plugin.findtext("artifactId") == "jacoco-maven-plugin":
+            errors += [f"pom.xml: the JaCoCo setting <{item.tag}> could hide code" for settings in plugin.iter("configuration") for item in settings
+                       if item.tag in ("excludes", "includes") and len(item)]
         if plugin.findtext("artifactId") != "spotbugs-maven-plugin":
             continue
         for item in (i for settings in plugin.iter("configuration") for i in settings):
             allowed = SPOTBUGS_SETTINGS.get(item.tag, set())
             if allowed is not None and (item.text or "").strip().lower() not in allowed:
                 errors.append(f"pom.xml: the SpotBugs setting <{item.tag}> could hide a finding")
-    known = set(PATTERNS.read_text(encoding="utf-8").split())
-    for path in paths:
-        source = (run.root / path).read_text(encoding="utf-8")
-        text = blank(source, TOKEN)
-        for match in re.finditer(r"@(?:\w+\s*\.\s*)*SuppressFBWarnings\b\s*(\()?", text):
-            inside = source[match.end():closing(text, match.start(1)) - 1] if match.group(1) else ""
-            inside = re.sub(r'\bjustification\s*=\s*"(?:\\.|[^"\\])*"(?:\s*\+\s*"(?:\\.|[^"\\])*")*', "", inside)
-            exact = re.search(r"\bmatchType\s*=\s*(?:\w+\s*\.\s*)*EXACT\b", inside)  # for the patterns of a plugin
-            inside = inside.replace(exact.group(0), "") if exact else inside
-            values = re.fullmatch(r'[\s,]*(?:value\s*=\s*)?\{?((?:\s*"\w+"\s*,?)+)\s*\}?[\s,]*', inside)
-            if not values or not (exact or set(re.findall(r"\w+", values.group(1))) <= known):
-                errors.append(f"{path}:{line_at(source, match.start())}: @SuppressFBWarnings must name the full bug pattern")
-    return list(dict.fromkeys(errors))
+    return list(dict.fromkeys(errors + check_suppressions(run.root, paths)))
 
 
 def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
@@ -160,6 +202,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     own_jacoco = "jacoco-maven-plugin" in (folder / "pom.xml").read_text(encoding="utf-8")
     goals = ["clean", "verify"] if own_jacoco else [
         "clean", f"{JACOCO}:prepare-agent", "verify", f"{JACOCO}:report"]
+    before = fingerprint(run.root)
     errors = run.command(f"{label} build", [maven, "-B", "-ntp", *goals], folder)
 
     prefix = "" if name == "." else name + "/"
@@ -194,7 +237,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         coverage_errors += [f"{unit}: {e}" for e in bad]
         notes.append(f"{unit}: {note}")
     missing = judge_ran(run.root, [p for p in sources if is_test(p)], reports)
-    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + missing + errors, f"{totals['run']} ran")
+    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + missing + rewritten(run.root, before) + errors, f"{totals['run']} ran")
     if cfg["tier"] != "light":
         run.record(f"{label}: coverage", coverage_errors or ([] if notes else ["no Java code was measured"]),
                    "; ".join(notes))

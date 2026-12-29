@@ -68,8 +68,8 @@ class ReadingTests(unittest.TestCase):
                   "try:\n    pass\nexcept E:\n    def test_d(): pass\n'def test_text(): pass'\n")
         self.assertEqual(python.defined_tests(source), [(5, 8, "test_a"), (11, 11, "test_b"), (14, 14, "T.test_c"), (18, 18, "test_d")])
         hooks = ("def pytest_configure(): pass\npytest_plugins = []\nimport pytest_asyncio\n"
-                 f"from a import pytest_runtest_call\npytest_new_hook = 1\n{AT}hookimpl(specname='pytest_pyfunc_call')\ndef quiet(): pass\n")
-        self.assertEqual(sorted(python.risky_hooks(hooks)), [(4, "pytest_runtest_call"), (5, "pytest_new_hook"), (6, "pytest_pyfunc_call")])
+                 f"from a import pytest_runtest_call\npytest_args = 1\n{AT}hookimpl(specname='pytest_pyfunc_call')\ndef quiet(): pass\n")
+        self.assertEqual(sorted(python.risky_hooks(hooks)), [(4, "pytest_runtest_call"), (6, "pytest_pyfunc_call")])
 
     def test_rust(self):
         rust = gate.PROFILES["rust"]
@@ -85,8 +85,8 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
 #[test] fn r#type() {}
 ''')
         found = rust.read_source(source)
-        self.assertEqual(found["tests"], [(8, "a"), (9, "outer::inner::b"), (10, "c"), (12, "type")])
-        self.assertEqual(found["modules"], [("p", ["outer"], "q.rs")])
+        self.assertEqual(found["tests"], [(8, "a", False), (9, "outer::inner::b", False), (10, "c", False), (12, "type", False)])
+        self.assertEqual(found["modules"], [("p", ["outer"], ["q.rs"])])
         self.assertTrue(found["macros"])
         self.assertEqual(rust.plain(source).count("\n"), source.count("\n"))
         ran = rust.read_ran("     Running unittests src/lib.rs (target/debug/deps/a-1)\ntest a ... ok\ntest b - should panic ... ok\n"
@@ -129,8 +129,36 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
         source = ("// test('no')\nconst a = \"it('no')\", b = /['\"]test\\(/, c = 4 / 2;\ntest('it\\'s', () => {});\nit.only(`plain`, f);\n"
                   "it.each([1])('n %i', f);\ntest(`x ${a}`, f);\nregex.test('no'); const mine = test.extend({}); latest('no');\n"
                   "describe('d', () => { test\n  .concurrent('two', f) })\n")
-        found = [(line, title) for line, title, _ in gate.PROFILES["javascript"].read_tests(source)]
-        self.assertEqual(found, [(3, "it's"), (4, "plain"), (5, None), (6, None), (8, "two")])
+        source += ("test<P>('typed', f); it.each<number>([1])(\n  'g', f);\ntest.each`\n  a\n  ${1}\n`('t', f);\nconst maybe = test.runIf(x);\n"
+                   "test('a ' + b, f); mine('own', f); check('no', f);\n")
+        javascript = gate.PROFILES["javascript"]
+        names = javascript.aliases("const mine: X = test.extend({ a: 1 });\nimport { it as probe } from 'v';\nconst n = test(1);", {"test", "it"})
+        self.assertEqual(names, {"test", "it", "mine", "probe"})
+        found = [test[:3] for test in javascript.read_tests(source, names)]
+        self.assertEqual(found, [(3, 1, None), (4, 4, "plain"), (5, 13, None), (6, 1, None), (9, 4, "two"), (10, 1, "typed"), (10, 42, None),
+                                 (15, 0, None), (17, 1, None), (17, 20, "own")])
+
+    def test_java_suppressions(self):
+        java, folder = gate.PROFILES["java"], Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        exact = ", matchType = SuppressMatchType.EXACT"
+        for inside, fine in (("", False), ('("NP")', False), ('("NP_ALWAYS")', False), ('("NP_ALWAYS_NULL")', True), ("(NAME)", False),
+                             ('(value = "NP"' + exact + ")", False), ('(value = "CORRECTNESS"' + exact + ")", False),
+                             ('(value = "BAD_PRACTICE"' + exact + ")", False), ('(value = "XSS_SERVLET"' + exact + ")", True), ('("XSS_SERVLET")', False),
+                             ('(value = {"NP_ALWAYS_NULL", "NP"}, justification = "a) b")', False),
+                             ('(justification = "null (on purpose)", value = {"NP_ALWAYS_NULL", "EI_EXPOSE_REP"})', True)):
+            for text, wide in ((f"class A {{\n  @SuppressFBWarnings{inside}\n  @Other(1) public static int f() {{}}\n}}\n", False),
+                               (f"@SuppressFBWarnings{inside}\n@Other(1) public final class A {{}}\n", True)):
+                (folder / "A.java").write_text(text)
+                self.assertEqual(not java.check_suppressions(folder, ["A.java"]), fine and not wide, text)
+        for text, fine in (("import edu.umd.cs.findbugs.annotations.SuppressWarnings;\n", False), ("@SuppressWarnings(\"unchecked\") class A {}\n", True)):
+            (folder / "A.java").write_text(text)
+            self.assertEqual(not java.check_suppressions(folder, ["A.java"]), fine, text)
+
+    def test_java_annotations_made_from_test(self):
+        java = gate.PROFILES["java"]
+        self.assertEqual(java.test_annotations(["@Tag(     )\n@Test\npublic @interface Slow {}", "@Slow @Retention(A.B) @interface Slower {}", "@interface No {}"])
+                         - java.TESTS, {"Slow", "Slower"})
 
 
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
@@ -176,7 +204,19 @@ class RealPythonBypasses(Bypasses):
                                   "src/demo/table.py": "".join(f"N{i} = {i}\n" for i in range(20)),
                                   "tests/test_table.py": "from demo import table\n\n\ndef test_table():\n    assert table.N7 == 7\n"},
                                  "src/demo/tests/test_planted.py:1: test_planted never ran"),
+            "django-name": ({"src/demo/tests.py": "def test_planted():\n    assert False\n", "src/demo/table.py": "".join(f"N{i} = {i}\n" for i in range(20)),
+                             "tests/test_table.py": "from demo import table\n\n\ndef test_table():\n    assert table.N7 == 7\n"},
+                            "src/demo/tests.py:1: test_planted never ran"),
+            "fixture-word": ({"tests/test_planted.py": self.PARAMS.replace("'n', [1, 2]", "'n', ['fixture']"),
+                              "pytest.ini": "[pytest]\naddopts = --ignore=tests/test_planted.py\n"}, "test_planted never ran"),
+            "same-name-twice": ({"tests/test_planted.py": "def test_planted():\n    assert False\n\n\ndef test_planted():  # noqa: F811\n    pass\n"}, self.NEVER),
+            "other-name": ({"tests/test_planted.py": "def _planted():\n    assert False\n\n\ntest_planted = _planted\n",
+                            "pytest.ini": "[pytest]\naddopts = --ignore=tests/test_planted.py\n"}, "tests/test_planted.py:5: test_planted never ran"),
+            "upper-case": ({"tests/test_planted.PY": "def test_planted():\n    assert False\n"}, "tests/test_planted.PY: write the extension"),
             # results that are changed
+            "own-results": ({"tests/expected.txt": "old\n", "tests/test_planted.py": "from pathlib import Path\n\n\ndef test_planted():\n"
+                             "    Path(__file__).with_name('expected.txt').write_text('new\\n')\n"}, "tests/expected.txt: running the tests changed this file"),
+            "excluded-comment": ({"src/demo/hidden.py": "def f(a):  # if TYPE_CHECKING:\n" + "".join(f"    a += {i}\n" for i in range(20))}, "line coverage"),
             "report-hook": (self.hook(f"import pytest\n\n\n{AT}pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport():\n"
                                       "    out = yield\n    out.get_result().outcome = 'passed'\n"), "pytest_runtest_makereport"),
             "call-hook": (self.hook("def pytest_pyfunc_call(pyfuncitem):\n    return True if 'planted' in pyfuncitem.name else None\n"), "pytest_pyfunc_call"),
@@ -197,6 +237,9 @@ class RealPythonBypasses(Bypasses):
             "ok-noqa": ({"src/demo/calc.py": "import os  # noqa: F401\n\n\n" + self.CALC,
                          "src/demo/__init__.py": "from demo.calc import sign\n",
                          "ruff.toml": '[lint.per-file-ignores]\n"__init__.py" = ["F401"]\n'}, None),
+            "ok-odd-files": ({"src/demo/bom.py": "\ufeffN = 1\n", "src/demo/lines.py": "import re  # NOQA: F401\nfrom os import (  # noqa: F401\n    getcwd,\n    sep,\n)\n\nTEXT = 'a\u2028b'\nimport json  # noqa: E402, F401\n\nl = 1  # noqa: E741\n",
+                              "tests/test_odd.py": "import demo.bom\nimport demo.lines\n\npytest_args = ['-q']\n\n\ndef test_odd():\n"
+                              "    assert demo.bom.N == demo.lines.l == len(pytest_args)\n"}, None),
             "ok-tests": ({"tests/conftest.py": f"import pytest\n\n\n{AT}pytest.fixture\ndef test_number():\n    return 1\n\n\n"
                           "def pytest_collection_modifyitems(items):\n    items.reverse()\n",
                           "tests/test_more.py": "import functools\nimport unittest\n\nimport pytest\n\n\ndef twice(function):\n"
@@ -247,6 +290,11 @@ class RealRustBypasses(Bypasses):
                             "Cargo.toml": cargo % '[[test]]\nname = "planted"\nharness = false\n'}, "planted never ran"),
             "macro-tests": ({"tests/planted.rs": "#![cfg(any())]\nmacro_rules! t {\n    ($n:ident) => {\n        #[test]\n        fn $n() {\n"
                              "            panic!()\n        }\n    };\n}\nt!(planted);\n"}, "tests/planted.rs: no test in it ran"),
+            "renamed-attribute": ({"tests/planted.rs": "#![cfg(any())]\nuse core::prelude::v1::test as check;\n\n#[check]\nfn planted() {\n    panic!()\n}\n"},
+                                  "give #[test] no other name"),
+            "same-prefix": ({"tests/planted.rs": "#[cfg(any())]\n#[test]\nfn planted() {\n    panic!()\n}\n\nmod planted {\n    #[test]\n    fn inner() {}\n}\n"},
+                            "tests/planted.rs:3: planted never ran"),
+            "example-off": ({"examples/bad.rs": "fn main() {\n    missing();\n}\n", "Cargo.toml": cargo % "autoexamples = false\n"}, "examples/bad.rs: Cargo never builds"),
             "in-examples": ({"examples/planted.rs": "fn main() {}\n\n" + self.BAD}, "examples/planted.rs:4: planted never ran"),
             "not-a-target": ({"tests/more/planted.rs": self.BAD}, "tests/more/planted.rs:2: planted never ran"),
             "doc-test": ({"src/lib.rs": doc}, "1 test(s) failed"),
@@ -262,16 +310,21 @@ class RealRustBypasses(Bypasses):
                             "src/lib.rs:1: expect(clippy::needless_return)"),
             "item-allow-all": ({"src/lib.rs": "#[allow(warnings)]\n" + warn}, "src/lib.rs:1: allow(warnings)"),
             "clippy-toml": ({"src/lib.rs": many + "\n" + used, "clippy.toml": "too-many-arguments-threshold = 50\n"}, "too many arguments"),
+            "cfg-clippy": ({"src/lib.rs": lint.replace("pub fn sign(n: i32)", "#[cfg(clippy)]\npub fn sign(n: i32) -> i32 {\n    n\n}\n\n#[cfg(not(clippy))]\npub fn sign(n: i32)")},
+                           "cfg(clippy)"),
             "rustfmt-off": ({"src/lib.rs": self.LIB.replace("    1\n", "        1\n"), "rustfmt.toml": "disable_all_formatting = true\n"}, "FAIL  rust .: format"),
             "rustfmt-file": ({"src/lib.rs": "#![cfg_attr(rustfmt, rustfmt_skip)]\n" + self.LIB.replace("    1\n", "        1\n")}, "src/lib.rs:1: "),
             # legitimate
             "ok-lints": ({"Cargo.toml": cargo % '[lints.rust]\nunsafe_code = "forbid"\n\n[lints.clippy]\nfloat_arithmetic = "deny" # no floats\n'
-                          'pedantic = { level = "warn", priority = -1 }\nmust_use_candidate = "allow"\n',
-                          "clippy.toml": 'disallowed-methods = ["std::process::exit"]\n', "rustfmt.toml": "max_width = 100\n",
+                          'unwrap_used = "deny"\npedantic = { level = "warn", priority = -1 }\nmust_use_candidate = "allow"\n',
+                          "clippy.toml": 'disallowed-methods = ["std::process::exit"]\nallow-unwrap-in-tests = true\nmsrv = "1.85.0"\n', "rustfmt.toml": "max_width = 100\n",
                           "src/lib.rs": "#[allow(clippy::too_many_arguments, clippy::many_single_char_names)] // one per column\n" + many
                           + "\n" + used.replace("        return -1;\n    }\n    1\n", "        return -1;\n    }\n    1\n")}, None),
-            "ok-tests": ({"src/lib.rs": "//! Signs.\n//!\n//! ```\n//! assert_eq!(demo::sign(5), 1);\n//! ```\n\nmod deep;\n#[cfg(test)]\n#[path = \"extra.rs\"]\n"
-                          "mod renamed;\n\n" + self.LIB,
+            "ok-tests": ({"src/lib.rs": "//! Signs.\n//!\n//! ```\n//! assert_eq!(demo::sign(5), 1);\n//! ```\n\nmod deep;\n#[cfg_attr(windows, path = \"win.rs\")]\nmod place;\n#[cfg(test)]\n#[path = \"extra.rs\"]\n"
+                          "mod renamed;\ninclude!(\"more.in.rs\");\n\n" + self.LIB
+                          + "\n#[macro_export]\nmacro_rules! make_test {\n    ($n:ident) => {\n        #[test]\n        fn $n() {}\n    };\n}\n",
+                          "src/more.in.rs": "#[cfg(test)]\nmod included {\n    #[test]\n    fn there() {}\n}\n",
+                          "src/place.rs": "#[test]\nfn placed() {\n    assert_eq!(\"7\".parse::<i32>().unwrap(), 7);\n}\n",
                           "src/deep.rs": "mod er;\n", "src/deep/er.rs": "#[test]\nfn deeper() {}\n",
                           "src/extra.rs": "/* #[test] fn comment() {} */\n#[test]\n#[should_panic(expected = \"no\")]\nfn panics() {\n    panic!(\"no\");\n}\n",
                           "tests/common/mod.rs": "#![allow(dead_code)] // not every test file needs all of it\npub fn five() -> i32 {\n    5\n}\npub fn six() -> i32 {\n    6\n}\n",
@@ -334,6 +387,13 @@ class RealJavaBypasses(Bypasses):
             "maven-config": ({**planted, ".mvn/maven.config": "-Dtest=CalcTest\n"}, self.NEVER),
             "compiler-excludes": ({**planted, "pom.xml": POM.replace("<build><plugins>", no_tests)}, self.NEVER),
             "class-name": ({"src/test/java/demo/PlantedChecks.java": self.HEAD + self.BODY % ("PlantedChecks", "planted", 9)}, "planted never ran"),
+            "own-annotation": ({"src/test/java/demo/SlowTest.java": "package demo;\n\nimport java.lang.annotation.Retention;\nimport java.lang.annotation.RetentionPolicy;\n"
+                                "import org.junit.jupiter.api.Tag;\nimport org.junit.jupiter.api.Test;\n\n@Tag(\"slow\")\n@Test\n@Retention(RetentionPolicy.RUNTIME)\n@interface SlowTest {}\n",
+                                "src/test/java/demo/PlantedTest.java": (self.HEAD + self.BODY % ("PlantedTest", "planted", 9)).replace("  @Test", "  @SlowTest").replace(
+                                    "import org.junit.jupiter.api.Test;\n", ""),
+                                "pom.xml": self.surefire("<excludedGroups>slow</excludedGroups>")}, "planted never ran"),
+            "flaky": ({"src/test/java/demo/FlakyTest.java": self.HEAD + "\nclass FlakyTest {\n  static int runs = 0;\n\n  @Test\n  void flaky() {\n    assertEquals(2, ++runs);\n  }\n}\n",
+                       "pom.xml": self.surefire("<rerunFailingTestsCount>2</rerunFailingTestsCount>")}, "1 test(s) failed"),
             "failure-ignored": ({**planted, "pom.xml": self.surefire("<testFailureIgnore>true</testFailureIgnore>")}, "1 test(s) failed"),
             # findings that are hidden
             "spotbugs-filter": ({**buggy, "filter.xml": everything, "pom.xml": self.spotbugs("<excludeFilterFile>filter.xml</excludeFilterFile>")},
@@ -351,6 +411,11 @@ class RealJavaBypasses(Bypasses):
             "spotbugs-managed": ({**buggy, "pom.xml": POM.replace("<build><plugins>", managed)}, "maxAllowedViolations"),
             "jacoco-excludes": ({"src/main/java/demo/Hidden.java": big, "pom.xml": POM.replace("<build><plugins>", jacoco % (
                 "<configuration><excludes><exclude>demo/Hidden*</exclude></excludes></configuration>"))}, "Hidden.java: not in the coverage report"),
+            "jacoco-inner": ({"src/main/java/demo/Outer.java": "package demo;\n\npublic class Outer {\n  static class Inner {\n    int f() {\n      return 1;\n    }\n  }\n}\n",
+                              "pom.xml": POM.replace("<build><plugins>", jacoco % "<configuration><excludes><exclude>**/Outer$*</exclude></excludes></configuration>")},
+                             "the JaCoCo setting <excludes>"),
+            "generated-code": ({"src/main/java/demo/Hidden.java": big.replace("  public static", "  @GeneratedCode\n  public static"),
+                                "src/main/java/demo/GeneratedCode.java": generated.replace("MyGenerated", "GeneratedCode")}, "@GeneratedCode hides code"),
             "generated": ({"src/main/java/demo/Hidden.java": big.replace("  public static", "  @MyGenerated\n  public static"),
                            "src/main/java/demo/MyGenerated.java": generated}, "Generated"),
             # legitimate
@@ -359,6 +424,11 @@ class RealJavaBypasses(Bypasses):
                 "src/main/java/demo/Shape.java": "package demo;\n\npublic interface Shape {\n  int area();\n}\n",
                 "src/main/java/demo/Limits.java": "package demo;\n\npublic final class Limits {\n  public static final int MAX = 9;\n\n  private Limits() {}\n}\n"}, None),
             "ok-suppress": ({**buggy, "src/main/java/demo/Calc.java": suppress('"NP_ALWAYS_NULL"'), "pom.xml": annotations}, None),
+            "ok-phrased": ({"src/main/java/demo/Calc.java": self.MAIN.replace("public class", "@javax.annotation.processing.Generated(\"me\")\npublic class"),
+                            "src/test/java/demo/NamedTest.java": self.HEAD.replace("import org.junit.jupiter.api.Test;", "import org.junit.jupiter.api.DisplayName;\nimport org.junit.jupiter.api.Test;")
+                            + "\nclass NamedTest {\n  @Test\n  @DisplayName(\"five is positive\")\n  void five() {\n    assertEquals(1, Calc.sign(5));\n  }\n}\n",
+                            "pom.xml": self.surefire('<statelessTestsetReporter implementation="org.apache.maven.plugin.surefire.extensions.junit5.JUnit5Xml30StatelessReporter">'
+                                                     "<usePhrasedTestCaseMethodName>true</usePhrasedTestCaseMethodName></statelessTestsetReporter>")}, None),
             "ok-own-jacoco": ({"pom.xml": POM.replace("<build><plugins>", jacoco % "")}, None),
             "ok-tests": ({"src/test/java/demo/Base.java": self.HEAD + "\nabstract class Base {\n  abstract int n();\n\n  @Test\n  void shared() {\n"
                           "    assertEquals(1, Calc.sign(n()));\n  }\n}\n",
@@ -446,12 +516,32 @@ class RealJavaScriptBypasses(Bypasses):
                                 "    expect(sign(5)).toBe(9);\n  });\n}\n"}, "tests/planted.test.ts:9: a test never ran"),
             "same-title": ({"tests/planted.test.ts": self.HEAD + good + 'if (sign(5) > 5) {\n  test("ok", () => {\n'
                             "    expect(sign(5)).toBe(9);\n  });\n}\n"}, 'tests/planted.test.ts:8: "ok" never ran'),
+            "renamed-file": ({"tests/planted.ts": self.HEAD + 'test.each([1, 2])("n %i", () => {\n  expect(sign(5)).toBe(9);\n});\n'}, "tests/planted.ts:4: a test never ran"),
+            "borrowed-title": ({"tests/planted.tests.ts": self.BAD.replace("planted", "sign")}, 'tests/planted.tests.ts:4: "sign" never ran'),
+            "in-describe": ({"tests/planted.ts": 'import { describe } from "vitest";\n' + self.HEAD + 'describe("d", () => {\n  test(sign.name, () => {\n    expect(sign(5)).toBe(9);\n  });\n});\n'},
+                            "tests/planted.ts:6: a test never ran"),
+            "tests-folder": ({"src/__tests__/planted.ts": self.BAD.replace("../src/", "../")}, '"planted" never ran'),
+            "dash-name": ({"src/planted-test.ts": self.BAD.replace("../src/", "./")}, '"planted" never ran'),
+            "extended": ({"tests/planted.test.ts": self.HEAD + "const mine = test.extend({ n: 1 });\n" + 'mine("planted", ({ n }) => {\n  expect(sign(n)).toBe(9);\n});\n',
+                          "vitest.config.ts": self.vitest('exclude: ["**/node_modules/**", "tests/planted*"]')}, "tests/planted.test.ts: this test file never ran"),
+            "fails-option": ({"tests/planted.test.ts": self.BAD.replace("() =>", '{ "fails": true }, () =>')}, "'fails' turns"),
+            "fails-short": ({"tests/planted.test.ts": self.BAD.replace("test(", "const fails = true;\ntest(").replace("() =>", "{ fails }, () =>")}, "'fails' turns"),
+            "retry": ({"tests/planted.test.ts": self.HEAD + 'let runs = 0;\ntest("flaky", () => {\n  runs += 1;\n  expect(sign(runs - 1.5)).toBe(1);\n});\n',
+                       "vitest.config.ts": self.vitest("retry: 2")}, "1 test(s) failed"),
+            "own-snapshot": ({"tests/planted.test.ts": self.HEAD + 'test("snap", () => {\n  expect(sign(5)).toMatchInlineSnapshot(`9`);\n});\n',
+                              "vitest.config.ts": self.vitest("update: true")}, "running the tests changed this file"),
+            "lost-error": ({"tests/planted.test.ts": self.HEAD + good.replace("{\n", '{\n  void Promise.reject(new Error("lost"));\n', 1),
+                            "vitest.config.ts": self.vitest("onUnhandledError: () => false")}, "onUnhandledError"),
             "same-line": ({"tests/planted.test.ts": self.HEAD + 'test("ok", () => expect(sign(5)).toBe(1)); if (sign(5) > 5) test("planted", () => '
                            "expect(sign(5)).toBe(9));\n"}, 'tests/planted.test.ts:4: "planted" never ran'),
             "nested": ({"tests/planted.test.ts": self.HEAD + 'if (sign(5) > 5)\n  test("planted", () => expect(sign(5)).toBe(9));\n[1].forEach((n) => {\n'
                         "  const run = test;\n  run(`t${n}`, () => expect(sign(5)).toBe(1));\n});\n"}, 'tests/planted.test.ts:5: "planted" never ran'),
+            "stand-in": ({"tests/planted.test.ts": self.HEAD + 'const run = test;\nconst title = "x" + 1;\nif (sign(5) > 5) test(title, () => '
+                          "expect(sign(5)).toBe(9)); run(title, () => expect(sign(5)).toBe(1));\n"}, "tests/planted.test.ts:6: a test never ran"),
+            "table": ({"tests/planted.test.ts": self.HEAD + good + 'if (sign(5) > 5) {\n  test.each`\n    a\n    ${1}\n  `("planted $a", () => {\n'
+                       "    expect(sign(5)).toBe(9);\n  });\n}\n"}, "a test never ran"),
             "eslint-pattern-some": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
-                ', { rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "^[a-z]" }] } }')}, "varsIgnorePattern"),
+                ', { rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "^[a-m,o-z]" }] } }')}, "varsIgnorePattern"),
             "eslint-pattern": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
                 ', { rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "." }] } }')}, "varsIgnorePattern"),
             "eslint-processor": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
@@ -465,9 +555,12 @@ class RealJavaScriptBypasses(Bypasses):
             "ok-tests": ({"tests/shared.ts": 'import { expect, test } from "vitest";\nimport { sign } from "../src/calc.js";\n\n'
                           'export function shared(n: number): void {\n  test("shared behaviour", () => {\n    expect(sign(n)).toBe(1);\n  });\n}\n',
                           "tests/more.test.ts": 'import { describe, expect, it, test } from "vitest";\nimport { sign } from "../src/calc.js";\n'
-                          'import { shared } from "./shared.js";\n\n// test("comment", () => {});\nconst text = "test(\'text\')";\n\ndescribe("outer", () => {\n'
+                          'import { shared } from "./shared.js";\n\n// test("comment", () => {});\nconst text = "test(\'text\')";\nconst mine = test.extend({ n: 1 });\n\ndescribe("outer", () => {\n'
                           '  shared(4);\n  it("has it\'s \\"quotes\\"", () => {\n    expect(text.replace(/[\'"`]/g, "")).toBe("test(text)");\n  });\n'
                           '  test.each([1, 2])("number %i", (n) => {\n    expect(sign(n)).toBe(1);\n  });\n'
+                          '  test.each`\n    a\n    ${1}\n  `("table $a", ({ a }) => {\n    expect(sign(a)).toBe(1);\n  });\n'
+                          '  test("caf\\u00e9 " +\n    "joined", () => {\n    expect(sign(3)).toBe(1);\n  });\n'
+                          '  mine("extended", ({ n }) => {\n    expect(sign(n)).toBe(1);\n  });\n  test<{ n: number }>("typed", () => {\n    expect(sign(9)).toBe(1);\n  });\n'
                           '  test(`template ${1 + 1}`, () => {\n    expect(sign(2)).toBe(1);\n  });\n});\n'}, None),
         })
 

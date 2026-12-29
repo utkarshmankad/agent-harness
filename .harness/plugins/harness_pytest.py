@@ -6,6 +6,7 @@ from pathlib import Path
 
 found: dict = {}
 ran: set = set()
+again: set = set()
 
 
 def pytest_itemcollected(item):
@@ -18,10 +19,12 @@ def pytest_itemcollected(item):
 
 
 def pytest_runtest_logreport(report):
+    if report.outcome == "rerun":  # pytest-rerunfailures
+        again.add(report.nodeid)
     if report.when == "call" or report.outcome != "passed":  # a test that fails or skips in its setup has had its turn
         ran.add(report.nodeid)
 
 
 def pytest_sessionfinish():
     out = Path(os.environ["HARNESS_PYTEST"]) / f"ran-{os.getpid()}.json"  # pytest-xdist runs several of us
-    out.write_text(json.dumps({"found": found, "ran": sorted(ran)}), encoding="utf-8")
+    out.write_text(json.dumps({"found": found, "ran": sorted(ran), "again": sorted(again)}), encoding="utf-8")

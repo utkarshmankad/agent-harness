@@ -20,6 +20,9 @@ const BY_SETTING = new Set(["no-undef", "no-unused-vars", "no-redeclare"]);
 const recommended = [...builtinRules].filter(([name, rule]) => rule.meta.docs?.recommended && !BY_SETTING.has(name)).map(([name]) => name);
 if (recommended.length < 20) throw new Error("cannot tell which rules ESLint recommends");
 
+// Names that say "unused on purpose". Any other pattern could accept ordinary names.
+const NARROW = new Set(["^_", "^_+", "^_+$", "^_$", "^__", "^_.*", "^_.*$", "^_.+", "^_.+$", "^[A-Z_]", "^[_A-Z]", "^[A-Z]", "^ignored", "^(_|ignore)"]);
+
 const isTyped = (file) => /\.[cm]?tsx?$/.test(file);
 const isOn = (entry) => ![0, "off", undefined].includes(Array.isArray(entry) ? entry[0] : entry);
 
@@ -36,8 +39,8 @@ for (const file of files) {
   for (const [name, entry] of Object.entries(config.rules ?? {})) {
     if (!recommended.includes(name) && !name.endsWith("no-unused-vars")) continue;
     for (const [option, value] of Object.entries((Array.isArray(entry) && entry[1]) || {})) {
-      if (/pattern/i.test(option) && typeof value === "string" && ["total", "value", "unused", "index", "x1", "n"].some((word) => new RegExp(value, "u").test(word)))
-        found.push(`${file}: ${name}: ${option} accepts ordinary names, which switches the rule off`);
+      if (/pattern/i.test(option) && typeof value === "string" && !NARROW.has(value))
+        found.push(`${file}: ${name}: ${option} may only be one of ${[...NARROW].join("  ")}`);
     }
   }
   for (const rule of isTyped(file) ? ["no-unused-vars"] : ["no-unused-vars", "no-undef"]) {
