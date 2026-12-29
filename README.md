@@ -142,6 +142,12 @@ To hold any other pull request, make it a draft.
 
 Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
 
+## Releases
+
+Push a tag such as `v1.2.3`. `release.yml` checks it, runs the whole gate again, builds what ships for each module, starts exactly those files on Linux x86_64 and macOS arm64, and creates a **draft** release with checksums and the notes from `CHANGELOG.md`. You publish it by hand; that is the approval. Started by hand, it is a dry run without the draft.
+
+[docs/releasing.md](docs/releasing.md) explains how to cut a release, what each stack ships and how to roll back.
+
 ## Protecting `main`
 
 `/new-project` applies `.harness/ruleset.json`: pull request required, **Harness gate** green, squash only, no force push, no bypass.
@@ -151,7 +157,7 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
-To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific. Copy `AGENTS.md` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
+To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones, and add `.github/workflows/release.yml` and `docs/releasing.md`. Nothing in them is project-specific. Copy `AGENTS.md` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
 
 From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 

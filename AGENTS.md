@@ -23,13 +23,16 @@ If something is unclear, or a rule and the code disagree, write it down and stop
 If the same problem beats you twice, set the milestone to `BLOCKED` with the reason and stop.
 
 ## Never
-- Merge a PR, push to `main`, or change repository settings.
+- Merge a PR, push to `main`, push a version tag, publish or change a release, or change repository settings.
 - Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.codex/`, `.agents/`, `AGENTS.override.md`, `.mcp.json`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
 - Create a `harness/*` branch unless the owner asked for that change.
 - Skip, delete, hide or loosen a test to get a pass.
 - Silence a finding for a whole file, module or project. Fix it, or accept one named rule on one line or item and say why.
 - Read or commit `.env` files, keys, or real personal data.
 - Reword an approved milestone. Propose scope changes in a `docs/` PR.
+
+## Releases
+Only when the owner or the milestone asks for one: set the version, add its section to `CHANGELOG.md`, keep `smoke-test.sh` in each module working, and run `python3 .harness/release.py try v1.2.3`. The owner pushes the tag. `docs/releasing.md` has the details.
 
 ## Superpowers
 These lines take priority over the skills:

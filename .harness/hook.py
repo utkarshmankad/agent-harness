@@ -53,6 +53,9 @@ def check_bash(command: str, root: str, on: str) -> str:
         return "You never merge. Open the PR and stop; the owner or the autopilot merges it."
     if re.search(r"\bgh\s+(ruleset|repo\s+(edit|delete))\b|\bgh\s+api\b.*\b(rulesets|protection)\b", command):
         return "Repository settings belong to the owner."
+    if re.search(r"\bgh\s+release\s+(create|edit|delete|upload)", command) or (
+            re.search(r"\bgh\s+api\b.*/(releases|git/refs|git/tags)\b", command) and re.search(r"\s(-X|--method|-f|-F|--field|--raw-field|--input)\b", command)):
+        return "Releases belong to the owner. Prepare the version and CHANGELOG.md in a PR; docs/releasing.md says how."
     for segment in re.split(r"&&|\|\||[;|\n&()`]", command):
         tokens = words(segment)
         while tokens and (re.fullmatch(r"\w+=.*", tokens[0]) or tokens[0] in ("sudo", "env", "command", "time", "$")):
@@ -75,6 +78,8 @@ def check_bash(command: str, root: str, on: str) -> str:
                            for t in rest if not t.startswith("-")][1:]
                 if any(t in MAIN for t in targets) or (on in MAIN and (not targets or "HEAD" in targets)):
                     return "Never push to main. Create a branch and open a PR."
+                if any(f in ("--tags", "--follow-tags") for f in flags) or any(re.match(r"v\d|refs/tags/", t) for t in targets) or "tag" in rest:
+                    return "A version tag starts a release, so only the owner pushes one."
                 if any(f in ("--all", "--mirror") for f in flags):
                     return "Push one branch at a time."
                 if any(f in ("-f", "--force") for f in flags) or any(t.startswith("+") for t in rest):

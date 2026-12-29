@@ -24,7 +24,8 @@ sys.path.insert(0, str(HARNESS_REPO / ".harness"))
 import gate  # noqa: E402
 
 # Belongs to the template itself, not to projects made from it.
-LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py", ".github/workflows/harness-e2e.yml", "README.md")
+LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py", ".github/workflows/harness-e2e.yml",
+            "README.md", "CHANGELOG.md", "smoke-test.sh")
 README = """# {name}
 
 NEEDS CLARIFICATION: what this is and who it is for.

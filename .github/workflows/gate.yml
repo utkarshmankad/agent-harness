@@ -12,10 +12,11 @@ on:
     branches: [main]
   schedule:
     - cron: "17 4 * * *" # a new vulnerability can appear without any change to the code
+  workflow_call: # release.yml runs the whole gate again
 permissions:
   contents: read
 concurrency:
-  group: gate-${{ github.ref }}
+  group: gate-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   BASE_SHA: ${{ github.event.pull_request.base.sha }}

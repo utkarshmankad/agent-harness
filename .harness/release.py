@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""Builds and tests a release. Standard library only, Python 3.9+. docs/releasing.md explains how to cut one.
+
+  release.py try TAG            on your machine: build and test what would ship for this system; changes nothing on GitHub
+  release.py check TAG          may this commit be released? (CI; writes the jobs to GITHUB_OUTPUT)
+  release.py build TAG FOLDER OUT       build one module for this system
+  release.py smoke TAG FOLDER FILES     install the built files in an empty folder and run the module's smoke-test.sh
+  release.py assemble TAG FILES OUT     collect everything, with checksums and notes
+
+Design rule: anything it does not understand stops the release. It never publishes anything.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate  # noqa: E402
+from common import HARNESS, Run, git, repo_files  # noqa: E402
+
+TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))")
+RUNNERS = {"linux-x86_64": "ubuntu-latest", "macos-arm64": "macos-latest"}
+SMOKE = "smoke-test.sh"
+
+
+class Refuse(Exception):
+    pass
+
+
+def must(errors: list) -> None:
+    if errors:
+        raise Refuse("\n".join(map(str, errors)))
+
+
+def version_in(tag: str) -> str:
+    match = TAG.fullmatch(tag)
+    if not match:
+        raise Refuse(f"{tag!r} is not a release tag; use v and three numbers, such as v1.2.3")
+    return match.group(1)
+
+
+def this_system() -> str:
+    found = {("Linux", "x86_64"): "linux-x86_64", ("Darwin", "arm64"): "macos-arm64"}.get((platform.system(), platform.machine()))
+    if not found:
+        raise Refuse(f"releases are built on {' and '.join(RUNNERS)}, not on {platform.system()} {platform.machine()}")
+    return found
+
+
+def release_notes(root: Path, version: str) -> str:
+    path = root / "CHANGELOG.md"
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    parts = re.findall(rf"^## \[?v?{re.escape(version)}\]?(?:[ \t]+[^\n]*)?\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if len(parts) != 1 or not parts[0].strip():
+        raise Refuse(f"CHANGELOG.md needs exactly one section '## {version}' that says what changed")
+    return parts[0].strip() + "\n"
+
+
+def modules(root: Path) -> dict:
+    """{folder: profile} of what ships. The template lists no modules: it ships its own source."""
+    cfg = gate.load_config(root)
+    if not cfg["modules"]:
+        return {".": "source"}
+    ready = gate.modules_with_code(cfg, repo_files(root))
+    if not ready:
+        raise Refuse("no module has code yet, so there is nothing to release")
+    return {name: cfg["modules"][name] for name in ready}
+
+
+def stem(root: Path, folder: str) -> str:
+    """The first part of a file name: the project, and the module when there are several."""
+    project, several = gate.load_config(root)["project"], len(modules(root)) > 1
+    name = project if not several or folder == "." else f"{project}-{folder}"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
+
+
+def plan(root: Path) -> tuple:
+    """(build jobs, smoke-test jobs). Rust is built on each system; the other files run on both, so they are built once."""
+    builds, tests = [], []
+    for number, (folder, profile) in enumerate(modules(root).items()):
+        if profile not in BUILD:
+            raise Refuse(f"release.py cannot build the profile {profile!r} yet")
+        if not (root / folder / SMOKE).is_file():
+            raise Refuse(f"{(Path(folder) / SMOKE).as_posix()} is missing: a small script that starts the product and checks one real result")
+        for system in RUNNERS if profile == "rust" else ["linux-x86_64"]:
+            job = {"folder": folder, "profile": profile, "artifact": f"release-{number}-{profile}-{system}"}
+            builds.append({**job, "name": f"{profile} ({folder}) on {system}", "runner": RUNNERS[system]})
+            tests += [{**job, "name": f"{profile} ({folder}) on {target}", "runner": RUNNERS[target]}
+                      for target in ([system] if profile == "rust" else RUNNERS)]
+    return builds, tests
+
+
+# --------------------------------------------------------------------------- may it be released?
+
+def judge_runs(runs: list, commit: str) -> list:
+    """The newest gate run on main for this commit must have passed."""
+    mine = [r for r in runs if r["head_sha"] == commit and r["head_branch"] == "main" and r["event"] in ("push", "schedule")]
+    if not mine:
+        return ["the gate never ran on main for this commit"]
+    newest = max(mine, key=lambda r: r["run_number"])
+    if newest["status"] != "completed":
+        return ["the gate is still running on main for this commit; try again when it is done"]
+    return [] if newest["conclusion"] == "success" else [f"the gate on main ended with {newest['conclusion']!r} for this commit"]
+
+
+def check_commit(root: Path, tag: str, tagged: bool) -> str:
+    head = git(root, "rev-parse", "HEAD").strip()
+    found = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"], cwd=root, capture_output=True, text=True).stdout.strip()
+    if tagged and not found:
+        raise Refuse(f"the tag {tag} does not exist")
+    if found and found != head:
+        raise Refuse(f"the tag {tag} exists already and names another commit")
+    if subprocess.run(["git", "merge-base", "--is-ancestor", head, "refs/remotes/origin/main"], cwd=root, capture_output=True).returncode:
+        raise Refuse("this commit is not on main")
+    return head
+
+
+def cmd_check(root: Path, tag: str) -> None:
+    version, tagged = version_in(tag), os.environ.get("GITHUB_EVENT_NAME") == "push"
+    commit = check_commit(root, tag, tagged)
+    asked = subprocess.run(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/workflows/gate.yml/runs?head_sha={commit}&per_page=100"],
+                           capture_output=True, text=True)
+    if asked.returncode:
+        raise Refuse(f"cannot ask GitHub for the gate runs: {asked.stderr.strip()}")
+    must(judge_runs(json.loads(asked.stdout)["workflow_runs"], commit))
+    release_notes(root, version)
+    builds, tests = plan(root)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"commit={commit}\nbuilds={json.dumps(builds)}\ntests={json.dumps(tests)}\n")
+    print(f"{tag} may be released from {commit[:7]}: {len(builds)} build(s), {len(tests)} smoke test(s)")
+
+
+# --------------------------------------------------------------------------- build
+
+def same_version(what: str, found: str, version: str) -> None:
+    if found != version:
+        raise Refuse(f"{what} says version {found!r}, but the tag says {version!r}")
+
+
+def pack(target: Path, top: str, files: list) -> None:
+    """A .tar.gz with one folder in it. The same input always gives the same bytes."""
+    with open(target, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as zipped, \
+            tarfile.open(fileobj=zipped, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for path in files:
+            info = tarfile.TarInfo(f"{top}/{path.name}")
+            info.size, info.mode = path.stat().st_size, 0o755 if os.access(path, os.X_OK) else 0o644
+            with open(path, "rb") as content:
+                tar.addfile(info, content)
+
+
+def build_source(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
+    same_version(".harness/VERSION", (HARNESS / "VERSION").read_text(encoding="utf-8").strip(), version)
+    top = f"{name}-{version}"
+    must(run.command("release source", ["git", "archive", "--format=tar.gz", f"--prefix={top}/", "-o", str(out / f"{top}.tar.gz"), "HEAD"], folder))
+
+
+def build_rust(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
+    must(run.command("release metadata", ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], folder))
+    packages = gate.PROFILES["rust"].read_metadata(run.output)
+    target = Path(json.loads(next(r for r in run.output.splitlines() if r.startswith("{")))["target_directory"])
+    programs = [p for p in packages if any("bin" in t["kind"] for t in p["targets"])]
+    for package in programs or packages:
+        same_version(f"Cargo.toml of {package['name']}", package["version"], version)
+    if not programs:  # a library ships as the file crates.io takes
+        must(run.command("release package", ["cargo", "package", "--workspace", "--locked"], folder))
+        for package in packages:
+            shutil.copy(target / "package" / f"{package['name']}-{version}.crate", out)
+        return
+    must(run.command("release build", ["cargo", "build", "--release", "--locked", "--workspace", "--message-format", "json-render-diagnostics"], folder))
+    ours, made = {p["id"] for p in packages}, []
+    for row in run.output.splitlines():
+        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else {}
+        if part.get("executable") and part["package_id"] in ours and "bin" in part["target"]["kind"]:
+            made.append(Path(part["executable"]))
+    wanted = {t["name"] for p in programs for t in p["targets"] if "bin" in t["kind"]}
+    if {p.name for p in made} != wanted:
+        raise Refuse(f"Cargo built {sorted(p.name for p in made)}, not {sorted(wanted)}")
+    top = f"{name}-{version}-{this_system()}"
+    pack(out / f"{top}.tar.gz", top, sorted(made) + texts(run.root))
+
+
+def texts(root: Path) -> list:
+    return [root / p for p in repo_files(root) if re.fullmatch(r"(LICEN[SC]E|NOTICE)([.-][\w.-]+)?|README\.md", p)]
+
+
+def locked_python(run: Run, folder: Path) -> tuple:
+    lock = run.fresh_dir("release lock") / "requirements.txt"
+    python, _, errors = gate.PROFILES["python"].prepare(run, "release", folder, lock)
+    must(errors)
+    return python, lock
+
+
+def build_python(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
+    python, _ = locked_python(run, folder)
+    must(run.command("release wheel", [str(python), "-m", "pip", "wheel", "-q", "--no-deps", "--no-index", "--no-build-isolation", "-w", str(out), "."], folder))
+    wheels = [p.name for p in out.iterdir()]
+    parts = wheels[0][:-len(".whl")].split("-") if len(wheels) == 1 and wheels[0].endswith(".whl") else []
+    if len(parts) != 5:
+        raise Refuse(f"expected one wheel, got {wheels}")
+    same_version("the wheel", parts[1], version)
+    if parts[3:] != ["none", "any"]:
+        raise Refuse(f"{wheels[0]} holds compiled code for one system; only pure Python can be released")
+
+
+def build_java(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
+    maven = str(folder / "mvnw") if (folder / "mvnw").exists() else "mvn"
+    must(run.command("release version", [maven, "-B", "-ntp", "-q", "help:evaluate", "-Dexpression=project.version", "-DforceStdout"], folder))
+    same_version("pom.xml", (run.output.strip().splitlines() or [""])[-1], version)
+    must(run.command("release jar", [maven, "-B", "-ntp", "clean", "package", "-DskipTests"], folder))  # the gate job runs the tests
+    jars = [p for p in sorted(folder.glob("**/target/*.jar")) if not re.search(r"^original-|-(sources|javadoc|tests|test-sources)\.jar$", p.name)]
+    if not jars or len({p.name for p in jars}) != len(jars):
+        raise Refuse(f"expected .jar files with different names in target/, got {[p.name for p in jars]}")
+    for jar in jars:
+        shutil.copy(jar, out)
+
+
+def build_javascript(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
+    same_version("package.json", json.loads((folder / "package.json").read_text(encoding="utf-8")).get("version", ""), version)
+    must(run.command("release install", ["npm", "ci", "--no-audit", "--no-fund"], folder))
+    must(run.command("release build", ["npm", "run", "build", "--if-present"], folder))
+    must(run.command("release pack", ["npm", "pack", "--pack-destination", str(out)], folder))
+
+
+BUILD = {"source": build_source, "rust": build_rust, "python": build_python, "java": build_java, "javascript": build_javascript}
+
+
+def cmd_build(root: Path, tag: str, folder: str, out: Path) -> None:
+    version, profile = version_in(tag), modules(root)[folder]
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise Refuse(f"{out} is not empty")
+    this_system()
+    BUILD[profile](Run(root), root / folder, version, stem(root, folder), out)
+    made = sorted(out.iterdir())
+    if not made:
+        raise Refuse("the build made no file")
+    for path in made:
+        print(f"built   {digest(path)}  {path.name}  ({path.stat().st_size} bytes)")
+
+
+# --------------------------------------------------------------------------- smoke test
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def unpack(path: Path, app: Path) -> None:
+    """The content of the one folder in a .tar.gz."""
+    with tarfile.open(path) as tar:
+        for member in tar.getmembers():
+            inside = Path(*Path(member.name).parts[1:])
+            if member.issym() or member.islnk() or ".." in inside.parts or inside.is_absolute():
+                raise Refuse(f"{path.name} holds a link or an odd path: {member.name}")
+            if member.isfile():
+                target = app / inside
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(tar.extractfile(member).read())
+                target.chmod(member.mode & 0o777)
+
+
+def install_files(run: Run, folder: Path, files: list, app: Path) -> None:
+    for path in files:
+        unpack(path, app) if path.name.endswith((".tar.gz", ".crate")) else shutil.copy(path, app)
+
+
+def before_python(run: Run, folder: Path, app: Path) -> None:
+    """What the product needs, from the lock file, but not the product."""
+    _, lock = locked_python(run, folder)
+    must(run.command("release venv", [sys.executable, "-m", "venv", str(app)], folder))
+    must(run.command("release packages", [str(app / "bin/python"), "-m", "pip", "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(lock)], app))
+
+
+def install_python(run: Run, folder: Path, files: list, app: Path) -> None:
+    must(run.command("release install", [str(app / "bin/python"), "-m", "pip", "install", "-q", "--no-index", "--no-deps", *map(str, files)], app))
+
+
+def install_javascript(run: Run, folder: Path, files: list, app: Path) -> None:
+    (app / "package.json").write_text('{"private": true}\n', encoding="utf-8")
+    must(run.command("release install", ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", *map(str, files)], app))
+
+
+INSTALL = {"python": install_python, "javascript": install_javascript}
+
+
+def run_smoke(script: Path, root: Path, app: Path) -> tuple:
+    path = os.pathsep.join([str(app), str(app / "bin"), str(app / "node_modules/.bin"), os.environ["PATH"]])
+    env = {k: v for k, v in os.environ.items() if not re.match(r"(GITHUB|GH|ACTIONS|RUNNER)_|(PYTHONPATH|NODE_PATH|CLASSPATH)$", k)}
+    try:
+        done = subprocess.run(["bash", "-eu", "-o", "pipefail", str(script), str(root)], cwd=app, env={**env, "PATH": path}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=600)
+    except subprocess.TimeoutExpired:
+        return False, "it did not end within 10 minutes"
+    return done.returncode == 0, done.stdout
+
+
+def cmd_smoke(root: Path, tag: str, folder: str, built: Path) -> None:
+    version_in(tag)
+    files, script, profile = sorted(p.resolve() for p in built.iterdir()), (root / folder / SMOKE).resolve(), modules(root)[folder]
+    if not files or not script.is_file():
+        raise Refuse(f"nothing to test, or {SMOKE} is missing")
+    run, sums = Run(root), {p: digest(p) for p in files}
+    with tempfile.TemporaryDirectory() as place:
+        app = Path(place).resolve() / "app"
+        app.mkdir()
+        if profile == "python":
+            before_python(run, root / folder, app)
+        if run_smoke(script, root, app)[0]:
+            raise Refuse(f"{SMOKE} passes without the product, so it proves nothing. Start the product from the current folder, as in ./my-program")
+        INSTALL.get(profile, install_files)(run, root / folder, files, app)
+        ok, output = run_smoke(script, root, app)
+    print(output.rstrip())
+    if not ok:
+        raise Refuse(f"{SMOKE} failed on {this_system()}")
+    for path in files:
+        if digest(path) != sums[path]:
+            raise Refuse(f"the smoke test changed {path.name}")
+        print(f"tested  {sums[path]}  {path.name}  on {this_system()}")
+
+
+# --------------------------------------------------------------------------- collect
+
+def cmd_assemble(root: Path, tag: str, built: Path, out: Path) -> None:
+    version = version_in(tag)
+    wanted, found = {b["artifact"] for b in plan(root)[0]}, {p.name for p in built.iterdir()}
+    if wanted != found:
+        raise Refuse(f"expected the builds {sorted(wanted)}, got {sorted(found)}")
+    target, rows = out / "files", []
+    target.mkdir(parents=True)
+    for path in sorted(p for name in wanted for p in (built / name).iterdir()):
+        if not path.is_file() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]*", path.name) or (target / path.name).exists() or path.name == "SHA256SUMS":
+            raise Refuse(f"cannot ship {path.name!r}: not a plain file, an odd name, or a name that is used twice")
+        shutil.copy(path, target)
+        rows.append(f"{digest(path)}  {path.name}")
+    if len({name for name in wanted if any((built / name).iterdir())}) != len(wanted):
+        raise Refuse("a build made no file")
+    (target / "SHA256SUMS").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    notes = release_notes(root, version)
+    (out / "notes.md").write_text(notes, encoding="utf-8")
+    text = f"## {tag}\n\n" + notes + "\n```text\n" + "\n".join(rows) + "\n```\n"
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
+            page.write(text)
+
+
+def cmd_try(root: Path, tag: str) -> None:
+    print(release_notes(root, version_in(tag)))
+    plan(root)
+    for folder in modules(root):
+        with tempfile.TemporaryDirectory() as place:
+            cmd_build(root, tag, folder, Path(place))
+            cmd_smoke(root, tag, folder, Path(place))
+    print(f"\n{tag} can be built and started on {this_system()}. Nothing was released.")
+
+
+def main(argv: list) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--root", type=Path, default=Path("."))
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files")), ("assemble", ("files", "out"))):
+        command = commands.add_parser(name)
+        for word in ("tag", *more):
+            command.add_argument(word, type=str if word in ("tag", "folder") else Path)
+    args = vars(parser.parse_args(argv))
+    root, command = args.pop("root").resolve(), args.pop("command")
+    try:
+        {"try": cmd_try, "check": cmd_check, "build": cmd_build, "smoke": cmd_smoke, "assemble": cmd_assemble}[command](root, *args.values())
+    except (Refuse, gate.ConfigError) as exc:
+        print(f"REFUSED  {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
