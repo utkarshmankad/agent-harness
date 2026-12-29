@@ -6,7 +6,7 @@
   release.py build TAG FOLDER OUT       build one module for this system
   release.py smoke TAG FOLDER FILES TESTED   install the built files in an empty folder, run the module's smoke-test.sh
                                         and write the checksums of what was tested
-  release.py assemble TAG FILES TESTED OUT   collect everything that was tested, with checksums and notes
+  release.py assemble TAG FOUND OUT     collect everything that was tested, with checksums and notes
 
 Design rule: anything it does not understand stops the release. It never publishes anything.
 """
@@ -431,14 +431,15 @@ def cmd_smoke(root: Path, tag: str, folder: str, built: Path, tested: Path) -> N
 
 # --------------------------------------------------------------------------- collect
 
-def cmd_assemble(root: Path, tag: str, built: Path, tested: Path, out: Path) -> None:
+def cmd_assemble(root: Path, tag: str, built: Path, out: Path) -> None:
     version = version_in(tag)
     builds, tests = plan(root)
     wanted, found = {b["artifact"] for b in builds}, {p.name for p in built.iterdir()}
-    if wanted != found:
-        raise Refuse(f"expected the builds {sorted(wanted)}, got {sorted(found)}")
+    everything = wanted | {t["tested"] for t in tests}
+    if everything != found:
+        raise Refuse(f"expected the builds and test records {sorted(everything)}, got {sorted(found)}")
     for test in tests:  # what ships must be exactly what was started, on every system
-        proof = tested / test["tested"]
+        proof = built / test["tested"] / test["tested"]
         files = {p.name: digest(p) for p in (built / test["artifact"]).iterdir() if p.is_file()}
         if not proof.is_file() or json.loads(proof.read_text(encoding="utf-8")) != files:
             raise Refuse(f"the files of {test['name']} are not the ones its smoke test started")
@@ -475,7 +476,7 @@ def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path("."))
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files", "tested")), ("assemble", ("files", "tested", "out"))):
+    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files", "tested")), ("assemble", ("found", "out"))):
         command = commands.add_parser(name)
         for word in ("tag", *more):
             command.add_argument(word, type=str if word in ("tag", "folder") else Path)

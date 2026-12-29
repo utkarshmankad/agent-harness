@@ -128,11 +128,11 @@ class Files(test_gate.Project):
         for job in release.plan(self.dir)[1]:
             file = self.dir / f"built/{job['artifact']}/{job['artifact']}.tar.gz"
             self.write(str(file.relative_to(self.dir)), job["name"])
-            self.write(f"tested/{job['tested']}", json.dumps({file.name: release.digest(file)}))
+            self.write(f"built/{job['tested']}/{job['tested']}", json.dumps({file.name: release.digest(file)}))
 
     def assemble(self):
         shutil.rmtree(self.dir / "out", ignore_errors=True)
-        release.cmd_assemble(self.dir, "v1.2.3", self.dir / "built", self.dir / "tested", self.dir / "out")
+        release.cmd_assemble(self.dir, "v1.2.3", self.dir / "built", self.dir / "out")
 
     def test_ships_only_what_was_tested(self):
         name = "release-0-rust-macos-arm64"
@@ -140,8 +140,12 @@ class Files(test_gate.Project):
         with self.assertRaisesRegex(release.Refuse, "not the ones its smoke test started"):
             self.assemble()
         self.setUp()
-        (self.dir / "tested" / release.tested_name(name, "macos-arm64")).unlink()
+        tested = release.tested_name(name, "macos-arm64")
+        (self.dir / "built" / tested / tested).unlink()
         with self.assertRaisesRegex(release.Refuse, "not the ones its smoke test started"):
+            self.assemble()
+        (self.dir / "built" / tested).rmdir()
+        with self.assertRaisesRegex(release.Refuse, "expected the builds"):
             self.assemble()
 
     def test_several_archives_do_not_overwrite_each_other(self):
@@ -176,7 +180,7 @@ class Files(test_gate.Project):
         for path in (f"built/{name}/-draft=false", "built/release-9-extra/x", f"built/{name}/SHA256SUMS", f"built/{name}/a b",
                      f"built/{name}/release-0-rust-linux-x86_64.tar.gz"):
             self.write(path, "")
-            proof = self.dir / "tested" / release.tested_name(name, "macos-arm64")
+            proof = self.dir / "built" / release.tested_name(name, "macos-arm64") / release.tested_name(name, "macos-arm64")
             good = proof.read_text()
             if "extra" not in path:  # tested, and still refused
                 proof.write_text(json.dumps({**json.loads(good), Path(path).name: release.digest(self.dir / path)}))
@@ -234,13 +238,12 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs: [check, assemble]", self.jobs["draft"])
         self.assertNotRegex(self.text, r"always\(\)|!cancelled|continue-on-error")
 
-    def test_downloads_have_one_layout(self):
-        """Without this, a pattern that matches one artifact gives no folder for it."""
-        for step in re.split(r"\n {6}- ", self.text):
-            if "download-artifact@" in step:
-                self.assertEqual("pattern:" in step, "merge-multiple: true" in step, step)
-        self.assertIn('"$RUNNER_TEMP/out/$ARTIFACT"', self.text)
-        self.assertIn('"$RUNNER_TEMP/files/$ARTIFACT"', self.text)
+    def test_downloads_keep_artifacts_apart(self):
+        """Merged, one could overwrite another. Builds alone may be a single match, which gets no folder."""
+        self.assertNotIn("merge-multiple", self.text)
+        steps = [s for s in re.split(r"\n {6}- ", self.text) if "download-artifact@" in s]
+        self.assertEqual([s for s in steps if "pattern:" in s], [s for s in steps if 'pattern: "*release-*"\n' in s])
+        self.assertEqual(len([s for s in steps if "pattern:" in s]), 1)
 
     def test_input_reaches_the_shell_only_as_a_variable(self):
         for script in re.findall(r"run: (?:\|\n((?: {10}.*\n|\n)+)|(.*))", self.text):
