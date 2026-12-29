@@ -40,13 +40,23 @@ def never_ships(path: str) -> bool:
     return "/tests/" in "/" + path and "/src/" not in "/" + path
 
 
-def test_lines(source: str) -> set:
-    """Line numbers of '#[cfg(test)] mod' blocks. Test code is always 'covered' and would flatter the result."""
-    found, text = set(), plain(source)
-    for match in re.finditer(r"^[ \t]*#\[cfg\(test\)\]\n\s*(?:pub )?mod \w+ \{", text, re.M):
+def test_blocks(text: str) -> list:
+    """(start, end) of each '#[cfg(test)] mod' block in text without comments and strings."""
+    found = []
+    for match in re.finditer(r"#\[cfg\(test\)\]\s*(?:pub )?mod \w+ \{", text):
         end = closing(text, match.end() - 1)
         if text[end - 1] == "}":
-            found.update(range(line_at(text, match.start()), line_at(text, end - 1) + 1))
+            found.append((match.start(), end))
+    return found
+
+
+def test_lines(source: str) -> set:
+    """Lines that hold nothing but test code. It is always 'covered' and would flatter the result."""
+    found, text = set(), plain(source)
+    for start, end in test_blocks(text):
+        first, last = line_at(text, start), line_at(text, end - 1)
+        alone = [not text[text.rfind("\n", 0, start) + 1:start].strip(), not text[end:].split("\n", 1)[0].strip()]
+        found.update(range(first + (not alone[0]), last + alone[1]))
     return found
 
 
@@ -189,8 +199,6 @@ def judge_ran(folder: Path, files: list, packages: list, ran: Counter, build: st
             hidden_macros = False
             for path, modules in walk(root).items():
                 reached.add(path)
-                if path in sources and never_ships(sources[path][0]) and not {"test", "bench", "example"} & set(target["kind"]):
-                    errors.append(f"{sources[path][0]}: the product uses this file, so it belongs in src/")
                 shown_path, source = sources.get(path, ("", {"tests": [], "macros": False}))
                 hidden_macros = hidden_macros or source["macros"]
                 for line, name, several, one_build in source["tests"]:
@@ -231,6 +239,9 @@ def read_lints(text: str) -> tuple:
     return sorted(n for n in on if "::" not in n), {n.replace("-", "_") for n in on}, {n.replace("-", "_") for n in groups}
 
 
+RUST_FILE = r'"(?!(?:[^"]*/)?build\.rs")[^"\\]*\.rs"'
+
+
 def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> list:
     """An attribute may accept one named lint on one item. A whole file or module, or a whole group, may not be silenced."""
     errors = []
@@ -239,6 +250,11 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
         text = plain(source)
         errors += [f"{path}:{line_at(text, m.start())}: give #[test] no other name; the gate cannot follow it"
                    for m in re.finditer(r"\buse\b[^;]*\btest\s+as\s+\w+", text)]
+        blocks = test_blocks(text)
+        for match in re.finditer(r"\binclude!\s*[({\[]", text):
+            named = source[match.end():closing(text, match.end() - 1) - 1]
+            if not re.fullmatch(rf"\s*{RUST_FILE}\s*,?\s*", named) and not re.search(r'\benv!\s*\(\s*"OUT_DIR"', named):
+                errors.append(f"{path}:{line_at(text, match.start())}: include! needs the plain name of a .rs file")
         for match in ATTRIBUTE.finditer(text):
             end = closing(text, match.end() - 1)
             inside = text[match.end():end - 1]
@@ -252,8 +268,10 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
+            if re.match(r"\s*(cfg_attr\b.*,\s*)?path\s*=", inside, re.S) and not re.search(rf"\bpath\s*=\s*{RUST_FILE}", source[match.end():end - 1]):
+                errors.append(f"{where}: #[path] needs the plain name of a .rs file")
             if not never_ships(path) and re.match(r"\s*cfg(_attr\b|\b.*\bnot\b)", inside, re.S) and "debug_assertions" in inside \
-                    and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and line_at(text, match.start()) not in test_lines(source):
+                    and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and not any(a <= match.start() < b for a, b in blocks):
                 errors.append(f"{where}: the release build gets other code here, which nothing checks; use if cfg!(debug_assertions) instead")
             if re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bclippy\b(?!\s*::)", inside):
                 errors.append(f"{where}: cfg(clippy) shows Clippy other code than the compiler")
@@ -311,6 +329,29 @@ def built_with(run: Run, label: str, argv: list, folder: Path, packages: list, w
     if not parts and any(not compile_time & set(t["kind"]) for p in packages for t in p["targets"]):
         errors.append("Cargo did not say how it built this module")
     return list(dict.fromkeys(errors))
+
+
+def product_files(run: Run, label: str, folder: Path, everything: list, packages: list) -> tuple:
+    """(files, errors). Cargo writes beside each finished library and program from which files it was made."""
+    errors = run.command(f"{label} product", ["cargo", "build", "--release", "--lib", "--bins", *everything, "--message-format", "json-render-diagnostics"], folder)
+    if errors and "no library targets found" in run.output:
+        errors = run.command(f"{label} product", ["cargo", "build", "--release", "--bins", *everything, "--message-format", "json-render-diagnostics"], folder)
+    if errors:
+        return set(), [e for e in errors if not e.startswith("{")]
+    ours, found = {p["id"] for p in packages}, set()
+    for row in run.output.splitlines():
+        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else None
+        if not part or part["package_id"] not in ours or "custom-build" in part["target"]["kind"]:
+            continue
+        lists = {Path(re.sub(r"\.(rlib|rmeta|so|dylib|dll|a|lib|exe|wasm)$", "", name) + ".d") for name in part["filenames"]}
+        # Of a proc-macro crate Cargo keeps only the compiler's own list: libmac-1a2b.so belongs to mac-1a2b.d.
+        lists = [p for p in lists if p.is_file()] or [p for p in (q.with_name(re.sub("^lib", "", q.name)) for q in lists) if p.is_file()]
+        if not lists:
+            errors.append(f"Cargo did not say which files {part['target']['name']} is made of")
+        for path in lists:
+            text = path.read_text(encoding="utf-8").replace("\\ ", "\0")
+            found |= {(folder / name.replace("\0", " ")).resolve() for row in text.splitlines() for name in row.partition(": ")[2].split()}
+    return found, errors
 
 
 def test_release(run: Run, label: str, folder: Path, everything: list, packages: list) -> list:
@@ -382,6 +423,9 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     output = run.output
     errors += test_release(run, label, folder, everything, packages)
     shipped = run.output
+    product, problems = product_files(run, label, folder, everything, packages)
+    errors += problems + [f"{path}: the product uses this file, so it belongs in src/" for path in files
+                          if "/src/" not in "/" + path and path.rsplit("/", 1)[-1] != "build.rs" and (folder / path).resolve() in product]
     errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))
     if not errors:  # and in each of the two builds, unless the test itself says #[cfg(debug_assertions)]
         errors += judge_ran(folder, files, packages, read_ran(output), " in the test build")

@@ -152,6 +152,10 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
                            ("#[cfg_attr(debug_assertions, cfg(any()))]\n" + code, False), ('#[cfg_attr(debug_assertions, path = "good.rs")]\nmod a;\n', False),
                            ("/*\n#[cfg(test)]\nmod tests {\n*/\n#[cfg(not(debug_assertions))]\n" + code, False),
                            ("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\n#[cfg(not(debug_assertions))]\n" + code, False),
+                           ("#[cfg(test)]\nmod tests {\n} #[cfg(not(debug_assertions))] fn f() {}\n", False),
+                           ('#[path = "\\u{2e}./x.rs"]\nmod a;\n', False), ('#[path = "x.txt"]\nmod a;\n', False), ('#[path = "../build.rs"]\nmod a;\n', False),
+                           ('#[path = "b/x.rs"]\nmod a;\n', True), ('include!("x.txt");\n', False), ('include!(concat!("a", ".rs"));\n', False), ('include!("a.rs");\n', True),
+                           ('include!(concat!(env!("OUT_DIR"), "/a.rs"));\n', True), ('const A: &str = include_str!("x.txt");\n', True),
                            ("#[cfg(debug_assertions)]\n" + code, True), ("#[cfg(not(windows))]\n" + code, True), ("fn g() -> bool {\n    !cfg!(debug_assertions)\n}\n", True),
                            ("#[cfg(test)]\nmod tests {\n    #[cfg(not(debug_assertions))]\n    #[test]\n    fn t() {}\n}\n", True)):
             (folder / "src/lib.rs").write_text(text)
@@ -316,6 +320,8 @@ class RealRustBypasses(Bypasses):
                                  "    #[cfg(not(any()))]\n    #[test]\n")}, "tests::negative never ran"),
             "product-in-tests": ({"src/lib.rs": '#[path = "../tests/common/hidden.rs"]\npub mod hidden;\n' + self.LIB,
                                   "tests/common/hidden.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n"}, "tests/common/hidden.rs: the product uses this file"),
+            "product-in-examples": ({"src/lib.rs": 'macro_rules! hide {\n    () => {\n        #[path = "../examples/shown.rs"]\n        pub mod hidden;\n    };\n}\nhide!();\n' + self.LIB,
+                                     "examples/shown.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n\nfn main() {}\n"}, "examples/shown.rs: the product uses this file"),
             "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),
             "release-wraps-here": ({"Cargo.toml": cargo % "[profile.release.package.demo]\noverflow-checks = false\n"}, "overflow-checks = true"),
             "tests-wrap": ({"Cargo.toml": cargo % "[profile.test]\noverflow-checks = false\n"}, "overflow-checks must stay on"),
@@ -324,6 +330,14 @@ class RealRustBypasses(Bypasses):
             "same-names-in-two-crates": ({"Cargo.toml": cargo % '[lib]\ntest = false\n[workspace]\nmembers = ["two"]\n',
                                           "Cargo.lock": "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"two\"\nversion = \"0.1.0\"\n",
                                           "two/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "two"), "two/src/lib.rs": self.LIB}, "tests::negative never ran"),
+            "ok-workspace": ({"Cargo.toml": cargo % '[dependencies]\nmac = { path = "mac" }\n[workspace]\nmembers = ["mac", "app"]\n',
+                              "Cargo.lock": 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\ndependencies = [\n "mac",\n]\n\n'
+                                            '[[package]]\nname = "mac"\nversion = "0.1.0"\n',
+                              "mac/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "mac") + "[lib]\nproc-macro = true\n",
+                              "mac/src/lib.rs": "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn same(input: TokenStream) -> TokenStream {\n    input\n}\n",
+                              "app/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "app"),
+                              "app/src/main.rs": 'fn main() {\n    println!("hi");\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::main();\n    }\n}\n',
+                              "src/lib.rs": self.LIB.replace("    1\n", "    mac::same!(1)\n")}, None),
             "ok-only-in-release": ({"tests/only.rs": "#[cfg(not(debug_assertions))]\n#[test]\nfn fast() {\n    assert_eq!(demo::sign(5), 1);\n}\n\n"
                                     "#[cfg(debug_assertions)]\n#[test]\n#[should_panic]\nfn slow() {\n    debug_assert!(demo::sign(5) == 2);\n}\n",
                                     "Cargo.toml": cargo % '[profile.release.package."*"]\noverflow-checks = false\n'}, None),
@@ -373,6 +387,7 @@ class RealRustBypasses(Bypasses):
             "ok-tests": ({"src/lib.rs": "//! Signs.\n//!\n//! ```\n//! assert_eq!(demo::sign(5), 1);\n//! ```\n\nmod deep;\n#[cfg_attr(windows, path = \"win.rs\")]\nmod place;\n#[cfg(test)]\n#[path = \"extra.rs\"]\n"
                           "mod renamed;\ninclude!(\"more.in.rs\");\n\n" + self.LIB
                           + "\n#[macro_export]\nmacro_rules! make_test {\n    ($n:ident) => {\n        #[test]\n        fn $n() {}\n    };\n}\n",
+                          "build.rs": 'fn main() {\n    println!("cargo::rerun-if-changed=build.rs");\n}\n',
                           "src/more.in.rs": "#[cfg(test)]\nmod included {\n    #[test]\n    fn there() {}\n}\n",
                           "src/place.rs": "#[test]\nfn placed() {\n    assert_eq!(\"7\".parse::<i32>().unwrap(), 7);\n}\n",
                           "src/deep.rs": "mod er;\n", "src/deep/er.rs": "#[test]\nfn deeper() {}\n",
