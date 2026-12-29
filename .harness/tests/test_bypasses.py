@@ -168,6 +168,13 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
             (folder / path).write_text("#![allow(dead_code)]\n#[cfg(not(debug_assertions))]\n" + code)
             self.assertEqual(len(rust.check_suppressions(folder, [path], {"dead_code"}, set())), 0 if fine else 2, path)
 
+    def test_rust_follows_files_past_comments(self):
+        rust, folder = gate.PROFILES["rust"], Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, folder)
+        for name, text in (("lib.rs", 'include!(/* why */ "a.rs");\n#[path = /* path = "decoy.rs" */ "b.rs"]\nmod b;\n'), ("a.rs", ""), ("b.rs", ""), ("decoy.rs", "")):
+            (folder / name).write_text(text)
+        self.assertEqual({p.name for p in rust.walk(folder / "lib.rs")}, {"lib.rs", "a.rs", "b.rs"})
+
     def test_java_suppressions(self):
         java, folder = gate.PROFILES["java"], Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
@@ -325,6 +332,8 @@ class RealRustBypasses(Bypasses):
                                   "tests/common/hidden.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n"}, "tests/common/hidden.rs: the product uses this file"),
             "product-in-build-script": ({"Cargo.toml": cargo % 'build = false\n[[bin]]\nname = "tool"\npath = "build.rs"\n', "build.rs": "fn main() {}\n"},
                                         "build.rs: the product uses this file"),
+            "product-in-other-script": ({"Cargo.toml": cargo % 'build = "tests/common/hidden.rs"\n', "tests/common/hidden.rs": "pub fn main() {}\n",
+                                         "src/lib.rs": '#[path = "../tests/common/hidden.rs"]\npub mod hidden;\n' + self.LIB}, "tests/common/hidden.rs: the product uses this file"),
             "product-in-examples": ({"src/lib.rs": 'macro_rules! hide {\n    () => {\n        #[path = "../examples/shown.rs"]\n        pub mod hidden;\n    };\n}\nhide!();\n' + self.LIB,
                                      "examples/shown.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n\nfn main() {}\n"}, "examples/shown.rs: the product uses this file"),
             "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),

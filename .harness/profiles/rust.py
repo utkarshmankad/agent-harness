@@ -116,7 +116,7 @@ ONE_BUILD = re.compile(r"\s*cfg\s*\(\s*(not\s*\(\s*)?debug_assertions\b")
 
 def read_source(source: str) -> dict:
     """What the file declares: tests as (line, name, several?, for one build only?), modules as (name, parents, paths), and whether macros hold tests."""
-    text = plain(source)
+    text, source = plain(source), plain(source, strings=True)
     tests, modules, macros, stack, pending, position = [], [], False, [], [], 0
     while True:
         match = ITEM.search(text, position)
@@ -162,9 +162,9 @@ def walk(root: Path) -> dict:
         seen[path.resolve()].append(module)
         folder = path.parent if owns_folder else path.parent / path.stem
         source = path.read_text(encoding="utf-8")
-        text = plain(source)
+        text, code = plain(source), plain(source, strings=True)
         for match in re.finditer(r"\binclude!\s*[({\[]", text):  # belongs to the module it is written in
-            named = re.match(r'\s*"([^"]+)"', source[match.end():])
+            named = re.match(r'\s*"([^"]+)"', code[match.end():])
             if named:
                 todo.append((path.parent / named.group(1), module, True))
         for name, parents, customs in read_source(source)["modules"]:
@@ -432,7 +432,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     shipped = run.output
     product, problems = product_files(run, label, folder, everything, packages)
     targets = [(Path(t["src_path"]).resolve(), "custom-build" in t["kind"]) for p in packages for t in p["targets"]]
-    scripts = {path for path, script in targets if script} - {path for path, script in targets if not script}
+    scripts = {path for path, script in targets if script and path.name == "build.rs"} - {path for path, script in targets if not script}
     errors += problems + [f"{path}: the product uses this file, so it belongs in src/" for path in files
                           if "/src/" not in "/" + path and (folder / path).resolve() in product - scripts]
     errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))
