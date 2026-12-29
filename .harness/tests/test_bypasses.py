@@ -37,6 +37,8 @@ class Bypasses(Project):
     def judge(self, case):
         name, (files, _) = case
         folder = self.copy(name)
+        if (folder / ".venv").is_symlink() and {"pyproject.toml", "requirements-dev.txt"} & set(files):
+            (folder / ".venv").unlink()
         for path, text in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_text(text, encoding="utf-8")
@@ -177,7 +179,8 @@ class RealPythonBypasses(Bypasses):
     def test_cases(self):
         self.configure("  .: python\n")
         self.write("pyproject.toml", self.PROJECT)
-        self.write("requirements-dev.txt", (ROOT / ".harness/tests/python-lock.txt").read_text())
+        lock = (ROOT / ".harness/tests/python-lock.txt").read_text()
+        self.write("requirements-dev.txt", lock)
         self.write("src/demo/__init__.py", "")
         self.write("src/demo/calc.py", self.CALC)
         self.write("tests/test_calc.py", "from demo.calc import sign\n\n\ndef test_sign():\n    assert sign(-5) == -1\n    assert sign(5) == 1\n")
@@ -214,6 +217,10 @@ class RealPythonBypasses(Bypasses):
             "other-name": ({"tests/test_planted.py": "def _planted():\n    assert False\n\n\ntest_planted = _planted\n",
                             "pytest.ini": "[pytest]\naddopts = --ignore=tests/test_planted.py\n"}, "tests/test_planted.py:5: test_planted never ran"),
             "upper-case": ({"tests/test_planted.PY": "def test_planted():\n    assert False\n"}, "tests/test_planted.PY: write the extension"),
+            # packages the lock file does not name
+            "lock-comment": ({"requirements-dev.txt": lock + "# x \\\n--index-url https://example.invalid/simple\n"}, None),  # never reaches pip
+            "direct-url": ({"pyproject.toml": self.PROJECT.replace('"ruff"', '"ruff", "pip @ https://example.invalid/pip-99-py3-none-any.whl"')},
+                           "pip @ https://example.invalid/pip-99-py3-none-any.whl: a package from an address"),
             # results that are changed
             "own-results": ({"tests/expected.txt": "old\n", "tests/test_planted.py": "from pathlib import Path\n\n\ndef test_planted():\n"
                              "    Path(__file__).with_name('expected.txt').write_text('new\\n')\n"}, "tests/expected.txt: running the tests changed this file"),
@@ -283,6 +290,11 @@ class RealRustBypasses(Bypasses):
             "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),
             "release-wraps-here": ({"Cargo.toml": cargo % "[profile.release.package.demo]\noverflow-checks = false\n"}, "overflow-checks = true"),
             "tests-wrap": ({"Cargo.toml": cargo % "[profile.test]\noverflow-checks = false\n"}, "overflow-checks must stay on"),
+            "tests-wrap-disguised": ({"Cargo.toml": cargo % '[profile.dev]\n"overflow\\u002dchecks" = false # "\n'}, "overflow-checks must stay on"),
+            "asserts-off": ({"Cargo.toml": cargo % "[profile.dev]\ndebug-assertions = false\n"}, "debug-assertions must stay on"),
+            "same-names-in-two-crates": ({"Cargo.toml": cargo % '[lib]\ntest = false\n[workspace]\nmembers = ["two"]\n',
+                                          "Cargo.lock": "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"two\"\nversion = \"0.1.0\"\n",
+                                          "two/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "two"), "two/src/lib.rs": self.LIB}, "tests::negative never ran"),
             "ok-only-in-release": ({"tests/only.rs": "#[cfg(not(debug_assertions))]\n#[test]\nfn fast() {\n    assert_eq!(demo::sign(5), 1);\n}\n\n"
                                     "#[cfg(debug_assertions)]\n#[test]\nfn slow() {\n    assert_eq!(demo::sign(5), 1);\n}\n"}, None),
             # tests that exist and never run

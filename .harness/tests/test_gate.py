@@ -431,17 +431,6 @@ class PythonLock(unittest.TestCase):
         self.assertIn("setuptools is not in it", self.found(self.LOCK.replace("\nsetuptools==", "\nother=="), "[project]\nname = 'x'\n"))
 
 
-class RustProfiles(unittest.TestCase):
-    def test_checks_stay_on(self):
-        rust = gate.PROFILES["rust"]
-        for text, fine in (("[profile.release]\noverflow-checks = true\nlto = true\n", True), ("[profile.release]\ndebug-assertions = false\n", True),
-                           ("# overflow-checks = false\n", True), ('[lints.rust]\ndebug-assertions-like = "x"\n', True),
-                           ("[profile.test]\noverflow-checks = false\n", False), ("[profile.dev]\ndebug-assertions=false\n", False),
-                           ('[profile.dev]\n"overflow-checks" = false\n', False), ("[profile]\ntest = { overflow-checks = false }\n", False),
-                           ("profile.dev.overflow-checks = false\n", False), ("[profile.release]\nlto = true\n[profile.dev]\ndebug-assertions = false\n", False)):
-            self.assertEqual(not rust.check_profiles(text), fine, text)
-
-
 class Hook(Project):
     def ask(self, tool, on="feat/m01-x", **data):
         self.sh("git", "symbolic-ref", "HEAD", "refs/heads/" + on)

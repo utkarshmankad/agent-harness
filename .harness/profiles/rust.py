@@ -169,9 +169,9 @@ def read_ran(output: str) -> Counter:
     return ran
 
 
-def judge_ran(folder: Path, files: list, packages: list, output: str) -> list:
+def judge_ran(folder: Path, files: list, packages: list, ran: Counter) -> list:
     """Compare the tests in the source with the tests that ran."""
-    ran, errors, reached = read_ran(output), [], set()
+    errors, reached = [], set()
     sources = {(folder / path).resolve(): (path, read_source((folder / path).read_text(encoding="utf-8"))) for path in files}
     wanted: Counter = Counter()
     for package in packages:
@@ -285,36 +285,28 @@ def check_settings(root: Path, folder: Path) -> list:
             for place in places for name, why in reasons.items() if os.path.lexists(place / name)]
 
 
-def check_profiles(text: str) -> list:
-    """Cargo.toml may not switch off what makes a wrong sum or a broken debug_assert! fail a test."""
-    errors, table = [], ""
-    for number, row in enumerate(text.splitlines(), 1):
-        row = re.sub(r"(^|\s)#.*", "", row)
-        table = row.strip() if re.match(r"\s*\[", row) else table
-        for name, value in re.findall(r"\b(overflow-checks|debug-assertions)[\"']?\s*=\s*([^\s,}]+)", row):
-            shipped = name == "debug-assertions" and re.match(r"\[profile\.(release|bench)\b", table)  # off there by default
-            if value != "true" and not shipped:
-                errors.append(f"Cargo.toml:{number}: {name} must stay on")
-    return errors
+def built_with(run: Run, label: str, argv: list, folder: Path, packages: list, wanted: dict) -> list:
+    """Cargo itself says which settings it used for each part. Reading Cargo.toml here could miss a way to write one."""
+    errors = run.command(label, [*argv, "--message-format", "json-render-diagnostics"], folder)
+    if errors:
+        return [e for e in errors if not e.startswith("{")]
+    ours, compile_time, parts = {p["id"] for p in packages}, {"custom-build", "proc-macro"}, 0
+    for row in run.output.splitlines():
+        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else None
+        if part and part["package_id"] in ours and not compile_time & set(part["target"]["kind"]):  # those run only while compiling
+            parts += 1
+            errors += [f"{part['target']['name']}: {hint}" for setting, hint in wanted.items() if part["profile"].get(setting) is not True]
+    if not parts and any(not compile_time & set(t["kind"]) for p in packages for t in p["targets"]):
+        errors.append("Cargo did not say how it built this module")
+    return list(dict.fromkeys(errors))
 
 
 def test_release(run: Run, label: str, folder: Path, everything: list, packages: list) -> list:
-    """The release build is what ships, so it must pass the same tests. Cargo itself says how it built each part."""
+    """The release build is what ships, so it must pass the same tests."""
     argv = ["cargo", "test", "--release", *everything]
-    errors = run.command(f"{label} release build", [*argv, "--no-run", "--message-format", "json-render-diagnostics"], folder)
-    if errors:
-        return errors
-    ours, built = {p["id"] for p in packages}, 0
-    for row in run.output.splitlines():
-        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else None
-        if part and part["package_id"] in ours and not {"custom-build", "proc-macro"} & set(part["target"]["kind"]):  # those run only while compiling
-            built += 1
-            if not part["profile"]["overflow_checks"]:
-                errors.append(f"{part['target']['name']}: the release build would wrap around on overflow; "
-                              "put 'overflow-checks = true' under [profile.release] in Cargo.toml")
-    if not built and not all({"custom-build", "proc-macro"} & set(t["kind"]) for p in packages for t in p["targets"]):
-        errors.append("Cargo did not say how it built the release")
-    return list(dict.fromkeys(errors)) + run.command(f"{label} release tests", argv, folder)
+    return built_with(run, f"{label} release build", [*argv, "--no-run"], folder, packages, {
+        "overflow_checks": "the release build would wrap around on overflow; put 'overflow-checks = true' under [profile.release] in Cargo.toml",
+    }) + run.command(f"{label} release tests", argv, folder)
 
 
 def read_metadata(output: str) -> list:
@@ -367,15 +359,15 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         "cargo", "test", *everything]
     errors = run.command(f"{label} metadata", ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], folder)
     packages = [] if errors else read_metadata(run.output)
-    top = re.search(r'"workspace_root":"((?:[^"\\]|\\.)*)"', run.output)  # Cargo reads profiles only there
-    if top:
-        errors += check_profiles((Path(json.loads(f'"{top.group(1)}"')) / "Cargo.toml").read_text(encoding="utf-8"))
+    errors = errors or built_with(run, f"{label} test settings", ["cargo", "check", "--profile", "test", "--all-targets", *everything], folder, packages, {
+        "overflow_checks": "overflow-checks must stay on in [profile.dev] and [profile.test]",
+        "debug_assertions": "debug-assertions must stay on in [profile.dev] and [profile.test]"})
     before = fingerprint(run.root)
     errors += run.command(f"{label} tests", argv, folder)
     output = run.output
     errors += test_release(run, label, folder, everything, packages)
     shipped = run.output
-    errors += judge_ran(folder, files, packages, output + "\n" + shipped)  # a test may be for one of the two builds only
+    errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))  # a test may be for one of the two builds only
     libraries = [t for p in packages for t in p["targets"] if LIBRARY & set(t["kind"])]
     if tool and any(t["doctest"] for t in libraries):  # cargo llvm-cov leaves the examples in the documentation out
         errors += run.command(f"{label} doc tests", ["cargo", "test", "--doc", *everything], folder)

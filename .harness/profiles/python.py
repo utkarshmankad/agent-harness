@@ -148,8 +148,24 @@ LOCK_COMMAND = f"uv pip compile --universal --extra dev --generate-hashes -o {LO
 PINNED = re.compile(r"([A-Za-z0-9][\w.-]*)(?:\[[\w.,\s-]*\])?==([\w.!+-]+)(?:\s*;(?:(?!\s--?\w).)+?)?(?:\s+--hash=sha(?:256|384|512):[0-9a-f]{64,128})+")
 
 
+INSTALLED = re.compile(r"^([\w.-]+)(==| @ )(\S+)", re.M)
+# Prints what the project itself asks for, also when setup.py or a plugin decides it.
+REQUIREMENTS = """
+import importlib.metadata as m, json
+for d in m.distributions():
+    if json.loads(d.read_text("direct_url.json") or "{}").get("dir_info", {}).get("editable"):
+        print(*(d.requires or []), sep="\\n")
+"""
+
+
 def plain_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def read_lines(text: str) -> list:
+    """The entries of a requirements file, each on one line, without comments."""
+    rows = re.sub(r"\\\r?\n", " ", text).splitlines()
+    return [row for row in (re.sub(r"(^|\s)#.*", "", row).strip() for row in rows) if row]
 
 
 def check_lock(folder: Path) -> tuple:
@@ -158,12 +174,11 @@ def check_lock(folder: Path) -> tuple:
     if not path.is_file():
         return {}, [f"{LOCK} is missing. It locks every package, also the ones for tests, to an exact version and hash.",
                     f"put pytest, pytest-cov, ruff and the build tool (such as setuptools) into the 'dev' extra, then run: {LOCK_COMMAND}"]
-    text = re.sub(r"\\\r?\n", " ", path.read_text(encoding="utf-8"))
-    for line in (re.sub(r"(^|\s)#.*", "", row).strip() for row in text.splitlines()):
+    for line in read_lines(path.read_text(encoding="utf-8")):
         match = PINNED.fullmatch(line)
         if match:
             locked.setdefault(plain_name(match.group(1)), set()).add(match.group(2))
-        elif line:
+        else:
             errors.append(f"{LOCK}: every line needs an exact version and hash, not {line[:80]!r}")
     build = re.search(r"^\[build-system\][^\[]*?^requires\s*=\s*\[((?:[^\]\"']|\"[^\"]*\"|'[^']*')*)\]", (folder / "pyproject.toml").read_text(encoding="utf-8"), re.M)
     tools = re.findall(r"[\"']\s*([A-Za-z0-9][\w.-]*)", build.group(1)) if build else ["setuptools"]  # what pip uses when nothing is said
@@ -176,15 +191,25 @@ def check_lock(folder: Path) -> tuple:
 def install(run: Run, label: str, folder: Path, python: Path, locked: dict) -> list:
     """Install the locked packages and nothing else. Wheels only: building one would fetch tools that no lock file names."""
     pip, quiet = [str(python), "-m", "pip"], {"PIP_DISABLE_PIP_VERSION_CHECK": "1"}
-    errors = run.command(f"{label} install", [*pip, "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", LOCK], folder, quiet)
+    freeze = [*pip, "freeze", "--all", "--exclude-editable"]
+    if run.command(f"{label} virtualenv", freeze, folder, quiet):
+        return ["pip does not work in the new virtualenv"]
+    own = set(INSTALLED.findall(run.output))  # pip, and before Python 3.12 setuptools
+    checked = run.fresh_dir(f"{label} lock") / LOCK  # pip gets the lines that were checked, so it cannot read the file in another way
+    checked.write_text("\n".join(read_lines((folder / LOCK).read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
+    errors = run.command(f"{label} install", [*pip, "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(checked)], folder, quiet)
+    project = [*pip, "install", "-q", "--no-index", "--no-build-isolation"]
+    errors = errors or run.command(f"{label} install code", [*project, "--no-deps", "-e", "."], folder, quiet)
+    errors = errors or run.command(f"{label} requirements", [str(python), "-I", "-c", REQUIREMENTS], folder)
+    if not errors:
+        errors = [f"{row.partition(';')[0].strip()}: a package from an address cannot be locked" for row in run.output.splitlines() if "@" in row.partition(";")[0]]
     # --no-index: whatever pyproject.toml asks for must be there already, so a package missing from the lock file fails.
-    errors = errors or run.command(f"{label} install project", [*pip, "install", "-q", "--no-index", "--no-build-isolation", "-e", ".[dev]"], folder, quiet)
+    errors = errors or run.command(f"{label} install project", [*project, "-e", ".[dev]"], folder, quiet)
     if errors:
         return [*errors, f"if pyproject.toml changed, renew the lock file: {LOCK_COMMAND}"]
-    errors = run.command(f"{label} packages", [*pip, "freeze", "--all", "--exclude-editable"], folder, quiet)
-    for name, sign, version in re.findall(r"^([\w.-]+)(==| @ )(\S+)", run.output, re.M):
-        own = plain_name(name) in ("pip", "setuptools") and plain_name(name) not in locked  # they come with the virtualenv
-        if not own and (sign != "==" or version not in locked.get(plain_name(name), ())):
+    errors = run.command(f"{label} packages", freeze, folder, quiet)
+    for name, sign, version in INSTALLED.findall(run.output):
+        if (name, sign, version) not in own and (sign != "==" or version not in locked.get(plain_name(name), ())):
             errors.append(f"{name} {version} is installed but not in {LOCK}")
     return errors
 
