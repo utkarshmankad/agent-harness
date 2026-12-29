@@ -667,6 +667,9 @@ class RustSettings(unittest.TestCase):
             (self.root / name).symlink_to(target)
             self.assertIn(f"{name}: ", self.found())
             (self.root / name).unlink()
+        (self.root / "tools/app/src").rename(self.root / "tools/app/code")
+        (self.root / "tools/app/src").symlink_to("code")
+        self.assertIn("tools/app/src: ", self.found())
 
     def test_other_folders_and_the_pinned_toolchain_are_fine(self):
         (self.root / "tools/app/rust-toolchain.toml").write_text("")

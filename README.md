@@ -97,7 +97,7 @@ The gate does not trust a project's settings to say what was checked.
 - a test rewritten to assert nothing, or to expect the wrong result
 - a test deleted together with its code, or a check that was never written
 - tests made by a macro or a loop, when some of them are left out: their names are not in the source
-- code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result
+- code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result. Unusual spellings that hide code from the gate belong here too; the known ones are refused
 - a named exception on one line that is not justified
 - a weak reason after `Behaviour unchanged because:`, or a test change that has nothing to do with the code change
 - Rust code that only one of the two builds contains, when a build script decides it

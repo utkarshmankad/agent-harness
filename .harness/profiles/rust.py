@@ -274,10 +274,12 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
+            if re.search(r"\br#(path|cfg|cfg_attr|allow|expect|test|ignore|should_panic|coverage|rustfmt|clippy|not|any|all|debug_assertions)\b", inside):
+                errors.append(f"{where}: write this attribute without r#")
             named = [m.end() for m in re.finditer(r"(?:^|,)\s*path\s*=", inside)]
             if any(not re.compile(rf"\s*{RUST_FILE}\s*[,)\]]").match(code, match.end() + at) for at in named):
                 errors.append(f"{where}: #[path] needs the plain name of a .rs file")
-            if named and re.compile(r"\s*(pub\s*(\([^)]*\)\s*)?)?mod\s+(r#)?\w+\s*\{").match(text, rest):
+            if named and match.group(1) or named and re.compile(r"\s*(pub\s*(\([^)]*\)\s*)?)?mod\s+(r#)?\w+\s*\{").match(text, rest):
                 errors.append(f"{where}: #[path] on a module with a body moves the files inside it; put it on 'mod name;'")
             if not never_ships(path) and re.match(r"\s*cfg(_attr\b|\b.*\bnot\b)", inside, re.S) and "debug_assertions" in inside \
                     and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and not any(a <= match.start() < b for a, b in blocks):
@@ -321,7 +323,7 @@ def check_settings(root: Path, folder: Path) -> list:
                "rust-toolchain": "it silently overrides the version pinned in rust-toolchain.toml"}
     places = [p for p in (folder, *folder.parents) if p == root or root in p.parents]
     listed = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
-    links = [p for p in listed if (root / p).is_symlink() and folder in (root / p).parents and (p.endswith(".rs") or ("/src/" in "/" + p and (root / p).is_dir()))]
+    links = [p for p in listed if (root / p).is_symlink() and folder in (root / p).parents and (p.endswith(".rs") or ("/src/" in f"/{p}/" and (root / p).is_dir()))]
     return [f"{(place / name).relative_to(root).as_posix()}: not allowed, because {why}"
             for place in places for name, why in reasons.items() if os.path.lexists(place / name)] + [
                 f"{p}: code behind a link is not allowed, because it hides where the code really is" for p in links]
