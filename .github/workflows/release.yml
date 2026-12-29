@@ -1,0 +1,177 @@
+# Turns a tag such as v1.2.3 into a DRAFT release. The owner publishes it by hand; that is the approval.
+# Started by hand, it is a dry run: everything happens except the draft. docs/releasing.md explains both.
+#   Check    -> the commit is on main, its gate passed, the changelog has a section
+#   Gate     -> the whole gate again
+#   Build    -> the files that would ship
+#   Smoke    -> installs exactly those files on another, clean machine and starts them
+#   Assemble -> checksums and notes
+#   Draft    -> the only job that may write. It runs nothing from this repository.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry run for this tag, such as v1.2.3. It need not exist yet."
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to ask whether the gate passed
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+      jobs: ${{ steps.check.outputs.jobs }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: May this commit be released?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .harness/release.py check "$TAG"
+
+  gate:
+    name: Gate
+    needs: check
+    uses: ./.github/workflows/gate.yml
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.jobs) }}
+    env: &module
+      FOLDER: ${{ matrix.folder }}
+    steps:
+      - *checkout
+      - &python
+        name: Set up Python
+        if: ${{ matrix.profile == 'python' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - &java
+        name: Set up Java
+        if: ${{ matrix.profile == 'java' }}
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+      - &node
+        name: Set up Node
+        if: ${{ matrix.profile == 'javascript' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Build
+        run: python3 -I .harness/release.py build "$TAG" "$FOLDER" "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 7
+
+  smoke:
+    name: Smoke test ${{ matrix.name }}
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.jobs) }}
+    env: *module
+    steps:
+      - *checkout
+      - *python
+      - *java
+      - *node
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/files
+      - name: Start the files that will ship
+        run: python3 -I .harness/release.py smoke "$TAG" "$FOLDER" "$RUNNER_TEMP/files" "$RUNNER_TEMP/tested/$TESTED"
+        env:
+          TESTED: ${{ matrix.tested }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.tested }}
+          path: ${{ runner.temp }}/tested/
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    name: Assemble
+    needs: [check, gate, build, smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # Builds and test records in one step, each in a folder with its own name, so none can write into another.
+          # In two steps, a pattern that matches one artifact would give no folder.
+          pattern: "*release-*"
+          path: ${{ runner.temp }}/found
+      - name: Checksums and notes
+        run: python3 -I .harness/release.py assemble "$TAG" "$RUNNER_TEMP/found" "$RUNNER_TEMP/bundle"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: ${{ runner.temp }}/bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft:
+    name: Draft release
+    needs: [check, assemble]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # only here. No checkout, so nothing from the repository can run.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+          path: bundle
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          cd bundle/files
+          sha256sum --check --strict SHA256SUMS
+          if [[ "$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)" != "$COMMIT" ]]; then
+            echo "The tag moved while the release was built. Nothing was created." >&2
+            exit 1
+          fi
+          if answer="$(gh release view "$TAG" 2>&1)"; then
+            echo "A release or draft for $TAG exists already. Delete the draft first, or use a new version." >&2
+            exit 1
+          elif [[ "$answer" != *"release not found"* ]]; then
+            echo "Cannot tell whether $TAG has a release already: $answer" >&2
+            exit 1
+          fi
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file ../notes.md ./*
