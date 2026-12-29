@@ -32,6 +32,14 @@ for (const file of files) {
     continue;
   }
   judged.push(file);
+  if (config.processor) found.push(`${file}: ESLint's settings run a processor, which can drop findings`);
+  for (const [name, entry] of Object.entries(config.rules ?? {})) {
+    if (!recommended.includes(name) && !name.endsWith("no-unused-vars")) continue;
+    for (const [option, value] of Object.entries((Array.isArray(entry) && entry[1]) || {})) {
+      if (/pattern/i.test(option) && typeof value === "string" && ["total", "Item", "x1"].every((word) => new RegExp(value, "u").test(word)))
+        found.push(`${file}: ${name}: ${option} accepts every name, which switches the rule off`);
+    }
+  }
   for (const rule of isTyped(file) ? ["no-unused-vars"] : ["no-unused-vars", "no-undef"]) {
     if (!Object.entries(config.rules ?? {}).some(([name, entry]) => (name === rule || name.endsWith(`/${rule}`)) && isOn(entry)))
       found.push(`${file}: ESLint's settings switch off ${rule}`);

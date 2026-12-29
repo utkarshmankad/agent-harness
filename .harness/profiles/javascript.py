@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import re
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from common import HARNESS, Run, check_dependencies, judge_coverage, judge_tests, line_at, never_ran, owned_files, read_junit
@@ -53,30 +52,37 @@ def read_tests(source: str) -> list:
     return found
 
 
-def judge_ran(folder: Path, files: list, junit: Path) -> list:
-    """Every test in the source must appear in the report, under its own file."""
-    ran: dict = {}
-    if junit.exists():
-        for suite in ET.parse(junit).getroot().iter("testsuite"):
-            ran.setdefault(suite.get("name", ""), []).extend(" ".join(c.get("name", "").split()) for c in suite.iter("testcase"))
+def judge_ran(folder: Path, files: list, report: Path) -> list:
+    """Every test in the source must have run: at its own place in the file or, for a helper, by its title in another file."""
+    ran, places = {}, {}
+    if report.exists():
+        for suite in json.loads(report.read_text(encoding="utf-8")).get("testResults") or []:
+            path = Path(suite["name"]).resolve()
+            for case in suite.get("assertionResults") or []:
+                ran.setdefault(path, []).append(" ".join(case["title"].split()))
+                places.setdefault(path, set()).add((case.get("location") or {}).get("line", 0))
     errors = []
     for path in files:
         source = (folder / path).read_text(encoding="utf-8")
         if not is_test(path) and "import.meta.vitest" not in source:
             continue
-        own = [name for suite, names in ran.items() if ("/" + suite).endswith("/" + path) for name in names]
-        helper = not own and not re.search(r"\.(test|spec)\.", path)  # its tests may run in the files that import it
-        names = [name for suite in ran.values() for name in suite] if helper else own
+        here = places.get((folder / path).resolve(), set())
+        helper = not here and not re.search(r"\.(test|spec)\.", path)  # its tests may run in the files that import it
+        titles = {name for suite in ran.values() for name in suite}
         for match in re.finditer(r"\bfails\s*:\s*true\b", source):
             errors.append(f"{path}:{line_at(source, match.start())}: 'fails: true' turns a failing test into a passing one")
-        for line, title, chain in read_tests(source):
+        tests = read_tests(source)
+        ends = [line for line, _, _ in tests[1:]] + [source.count("\n") + 2]
+        for (line, title, chain), end in zip(tests, ends):
             if "fails" in chain:
                 errors.append(f"{path}:{line}: test.fails turns a failing test into a passing one")
             wanted = None if title is None else " ".join(title.split())
-            if wanted is None and not own and not helper:
-                errors.append(never_ran(path, line, "a test"))
-            elif wanted is not None and not any(name == wanted or name.endswith(" > " + wanted) for name in names):
-                errors.append(never_ran(path, line, json.dumps(wanted, ensure_ascii=False)))
+            if helper:
+                missing = wanted is not None and wanted not in titles
+            else:  # Vitest names the line of the last bracket, so test.each([...])("title") may end a few lines further down
+                missing = not any(line <= place < max(end, line + 1) for place in here)
+            if missing:
+                errors.append(never_ran(path, line, "a test" if wanted is None else json.dumps(wanted, ensure_ascii=False)))
     return errors
 
 
@@ -116,7 +122,7 @@ def check_types(run: Run, label: str, folder: Path, typed: list) -> list:
         errors.append('tsconfig.json must set "strict": true')
     errors += [f"tsconfig.json: {name} may not be false; it is part of strict" for name in STRICT if re.search(rf'"{name}":\s*false', shown)]
     errors += [f"{p}:{line_at(text, m.start())}: @ts-nocheck switches the type check off for the whole file" for p in typed
-               for text in [(folder / p).read_text(encoding="utf-8")] for m in re.finditer(r"(//|/\*)\s*@ts-nocheck\b", text)]
+               for text in [(folder / p).read_text(encoding="utf-8")] for m in re.finditer(r"@ts-nocheck\b", text, re.I)]
     errors += run.command(f"{label} types files", [tsc, "--listFilesOnly"], folder)
     seen = {Path(line.strip()).resolve() for line in run.log_path(f"{label} types files").read_text(encoding="utf-8").splitlines()}
     errors += [f"{p}: tsconfig.json leaves it out, so its types are never checked"
@@ -142,14 +148,15 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
             run.record(f"{label}: types", check_types(run, label, folder, typed), "tsc, strict")
 
     out = run.fresh_dir(f"{label} reports")
-    junit, summary = out / "junit.xml", out / "coverage-summary.json"
+    junit, places, summary = out / "junit.xml", out / "tests.json", out / "coverage-summary.json"
     errors = run.command(f"{label} tests", [
         str(tools / "vitest"), "run", "--reporter=default", "--reporter=junit", f"--outputFile.junit={junit}",
+        "--reporter=json", f"--outputFile.json={places}", "--includeTaskLocation",
         "--allowOnly=false", "--dangerouslyIgnoreUnhandledErrors=false", "--coverage.ignoreClassMethods=-", "--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json-summary",
         f"--coverage.reportsDirectory={out}", "--coverage.clean=false", "--coverage.reportOnFailure",
         "--coverage.include=src/**"], folder)
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}
-    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + judge_ran(folder, files, junit) + errors, f"{totals['run']} ran")
+    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + judge_ran(folder, files, places) + errors, f"{totals['run']} ran")
     if cfg["tier"] == "light":
         return
     if not summary.exists():

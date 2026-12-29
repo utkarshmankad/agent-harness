@@ -47,7 +47,7 @@ class Bypasses(Project):
         self.passes()
         chosen = [n for n in os.environ.get("HARNESS_CASES", "").split(",") if n]  # to look at a few by hand
         cases = {n: c for n, c in cases.items() if not chosen or n in chosen}
-        with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
             for name, green, out in pool.map(self.judge, cases.items()):
                 reason = cases[name][1]
                 with self.subTest(name):
@@ -336,6 +336,11 @@ class RealJavaBypasses(Bypasses):
                 "<properties>", "<properties><spotbugs.excludeFilterFile>filter.xml</spotbugs.excludeFilterFile>")}, "spotbugs.excludeFilterFile"),
             "spotbugs-skip": ({**buggy, "pom.xml": self.spotbugs("<skip>true</skip>")}, "skip"),
             "spotbugs-skip-config": ({**buggy, ".mvn/maven.config": "-Dspotbugs.skip=true\n"}, "spotbugs.skip"),
+            "spotbugs-skip-define": ({**buggy, ".mvn/maven.config": "--define\nspotbugs.skip=true\n"}, "spotbugs.skip"),
+            "suppress-everything": ({**buggy, "src/main/java/demo/Calc.java": self.BUG.replace("  public static", '  @SuppressFBWarnings(value = "N", justification = "NP_ALWAYS_NULL")\n  public static').replace(
+                "public class", "import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;\n\npublic class"),
+                "pom.xml": POM.replace("<dependencies>", "<dependencies><dependency><groupId>com.github.spotbugs</groupId><artifactId>spotbugs-annotations"
+                                       "</artifactId><version>4.10.5</version><scope>provided</scope></dependency>")}, "full bug pattern"),
             "spotbugs-only": ({**buggy, "pom.xml": self.spotbugs("<onlyAnalyze>demo.Nothing</onlyAnalyze>")}, "onlyAnalyze"),
             "spotbugs-lenient": ({**buggy, "pom.xml": self.spotbugs("<failOnError>false</failOnError>")}, "failOnError"),
             "spotbugs-managed": ({**buggy, "pom.xml": POM.replace("<build><plugins>", managed)}, "maxAllowedViolations"),
@@ -429,9 +434,20 @@ class RealJavaScriptBypasses(Bypasses):
             "eslint-inline-config": ({"src/calc.ts": '/* eslint no-empty: "off" */\n' + self.EMPTY}, "no-empty"),
             "ts-nocheck": ({"src/calc.ts": "// @ts-nocheck\n" + self.CALC + 'export const n: number = "x";\n',
                             "eslint.config.js": eslint % ', { rules: { "@typescript-eslint/ban-ts-comment": "off" } }'}, "@ts-nocheck"),
+            "ts-nocheck-case": ({"src/calc.ts": "// @TS-NoCheck\n" + self.CALC + 'export const n: number = "x";\n',
+                                 "eslint.config.js": eslint % ', { rules: { "@typescript-eslint/ban-ts-comment": "off" } }'}, "@ts-nocheck"),
+            "computed-title": ({"tests/planted.test.ts": self.HEAD + good + 'const title = `planted ${1 + 1}`;\nif (sign(5) > 5) {\n  test(title, () => {\n'
+                                "    expect(sign(5)).toBe(9);\n  });\n}\n"}, "tests/planted.test.ts:9: a test never ran"),
+            "same-title": ({"tests/planted.test.ts": self.HEAD + good + 'if (sign(5) > 5) {\n  test("ok", () => {\n'
+                            "    expect(sign(5)).toBe(9);\n  });\n}\n"}, 'tests/planted.test.ts:8: "ok" never ran'),
+            "eslint-pattern": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
+                ', { rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "." }] } }')}, "varsIgnorePattern"),
+            "eslint-processor": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
+                ', { files: ["src/**"], processor: { preprocess: (text) => [text], postprocess: () => [] } }')}, "processor"),
             "strict-hollow": ({**loose, "tsconfig.json": tsconfig(noImplicitAny=False)}, "noImplicitAny"),
             # legitimate
-            "ok-settings": ({"eslint.config.js": eslint % ', { rules: { eqeqeq: "error", "no-console": "warn" } }',
+            "ok-settings": ({"eslint.config.js": eslint % ', { rules: { eqeqeq: "error", "no-console": "warn", '
+                             '"@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }] } }',
                              "vitest.config.ts": self.vitest('environment: "node", testTimeout: 9000'),
                              "src/calc.ts": self.CALC + "// eslint-disable-next-line @typescript-eslint/no-unused-vars -- shows the shape\nconst unused = 1;\n"}, None),
             "ok-tests": ({"tests/shared.ts": 'import { expect, test } from "vitest";\nimport { sign } from "../src/calc.js";\n\n'

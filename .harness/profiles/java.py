@@ -112,10 +112,10 @@ def judge_measured(root: Path, paths: list, report: ET.Element) -> list:
 def check_bug_settings(run: Run, label: str, folder: Path, maven: str, paths: list) -> list:
     """Read the settings as Maven sees them, with parents and profiles applied."""
     errors = []
-    for name in ("maven.config", "jvm.config"):
-        path = folder / ".mvn" / name
-        for word in re.findall(r"-D\s*((?:spotbugs|jacoco)\.[\w.]+)", path.read_text(encoding="utf-8")) if path.is_file() else []:
-            errors.append(f".mvn/{name}: {word} may not be set")
+    for place in (p for p in (folder, *folder.parents) if p == run.root or run.root in p.parents):  # Maven looks upwards too
+        for path in (place / ".mvn" / "maven.config", place / ".mvn" / "jvm.config"):
+            for word in re.findall(r"(?:spotbugs|jacoco)\.[\w.]+", path.read_text(encoding="utf-8")) if path.is_file() else []:
+                errors.append(f"{path.relative_to(run.root).as_posix()}: {word} may not be set")
     out = run.fresh_dir(f"{label} settings") / "pom.xml"
     failed = run.command(f"{label} settings", [maven, "-B", "-ntp", f"{HELP}:effective-pom", f"-Doutput={out}"], folder)
     if failed or not out.exists():
@@ -133,8 +133,11 @@ def check_bug_settings(run: Run, label: str, folder: Path, maven: str, paths: li
                 errors.append(f"pom.xml: the SpotBugs setting <{item.tag}> could hide a finding")
     for path in paths:
         source = (run.root / path).read_text(encoding="utf-8")
-        for match in re.finditer(r"@(?:\w+\s*\.\s*)*SuppressFBWarnings\b(\s*\([^)]*\))?", source):
-            if not re.search(r'"[A-Z][A-Z0-9]*(_[A-Z0-9]+)+"', match.group(1) or ""):
+        text = blank(source, TOKEN)
+        for match in re.finditer(r"@(?:\w+\s*\.\s*)*SuppressFBWarnings\b\s*(\()?", text):
+            inside = source[match.end():closing(text, match.start(1)) - 1] if match.group(1) else ""
+            inside = re.sub(r'\bjustification\s*=\s*"(?:\\.|[^"\\])*"(?:\s*\+\s*"(?:\\.|[^"\\])*")*', "", inside)
+            if not re.fullmatch(r'[\s,]*(?:value\s*=\s*)?\{?(?:\s*"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"\s*,?)+\s*\}?[\s,]*', inside):
                 errors.append(f"{path}:{line_at(source, match.start())}: @SuppressFBWarnings must name the full bug pattern")
     return list(dict.fromkeys(errors))
 
@@ -199,7 +202,8 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         run.record(f"{label}: format", errors, note or "google-java-format")
         hidden = check_bug_settings(run, label, folder, maven, sources)
         run.record(f"{label}: bugs", hidden + run.command(f"{label} spotbugs", [
-            maven, "-B", "-ntp", "compile", f"{SPOTBUGS}:check", "-Dspotbugs.threshold=Medium", "-Dspotbugs.effort=Max"],
+            maven, "-B", "-ntp", "compile", f"{SPOTBUGS}:check", "-Dspotbugs.threshold=Medium", "-Dspotbugs.effort=Max",
+            "-Dspotbugs.skip=false"],
             folder), "SpotBugs")
     # After the build, so Maven has already resolved every version. A project may have no runtime dependencies.
     check_dependencies(run, label, ["fs", "--skip-dirs", "**/target", str(folder)], False)
