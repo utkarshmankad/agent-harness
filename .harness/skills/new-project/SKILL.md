@@ -58,6 +58,7 @@ Reply with:
 - the milestones, one line each
 - your assumptions, and the one you are least sure of
 - whether `main` is protected, exactly as the tool reported it
-- when `harness.yaml` says `merge: auto`: the command that starts the autopilot, for the owner to run after merging: `python3 "${CLAUDE_SKILL_DIR}/../autopilot/autopilot.py" start <folder>`. Never run it yourself.
+- whether `auto_merge` in `harness.yaml` is `on` or `off`, and what that means
+- the command that starts the autopilot, for the owner to run after merging: `python3 "${CLAUDE_SKILL_DIR}/../autopilot/autopilot.py" start <folder>`. Never run it yourself.
 
 Finish with: "Merging this pull request approves the plan." Never merge it yourself, and do not start M01.

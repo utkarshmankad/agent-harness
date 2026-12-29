@@ -8,7 +8,8 @@
   autopilot.py clean FOLDER    only delete branches whose pull request was merged
   autopilot.py tick KEY        one round; launchd calls this every two minutes
 
-The agent never merges. This script does, and only what `held` and `gate_run` below allow.
+The agent never merges. This script does when harness.yaml on main says `auto_merge: on`, and only
+what `held` and `gate_run` below allow. With `auto_merge: off` it does everything else and the owner merges.
 The agent works in the clone 'repo', so it never touches files you are editing. Every decision about merging is read from
 a second clone, 'control', where the agent does not work. Git and state.json hold everything it needs
 to continue after a crash. Python 3.9+, needs git, gh and claude.
@@ -42,7 +43,7 @@ ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
-Never merge. When the gate is green, the autopilot merges your pull request and deletes the branch.
+Never merge. When the gate is green, the autopilot or the owner merges your pull request, and the branch is deleted.
 If CI, a scanner or a security review reports a security finding in this project's code or dependencies, confirm it and
 fix it before anything else. If it is in the gate files, describe it under "Decisions" in the pull request instead.
 A leaked secret always needs the owner. Never weaken a check or a test.
@@ -168,18 +169,19 @@ class Autopilot:
         """Do the most urgent thing. True means: look again at once."""
         self.git("fetch", "-q", "--prune", "origin")
         try:
-            merge = gate.parse_config(self.show("origin/main", "harness.yaml")).get("merge", "owner")
+            auto_merge = gate.parse_config(self.show("origin/main", "harness.yaml"))["auto_merge"]
         except gate.ConfigError as exc:
             raise Blocked(str(exc)) from exc
-        if merge != "auto":
-            raise Blocked("harness.yaml on main does not say 'merge: auto'")
         self.clean()
 
         task = self.state.get("task")
+        if task and not task["interrupted"] and self.newest_pull(task).get("state") == "MERGED":
+            self.save(task=None)  # the owner merged it
+            task = None
         if task and task["interrupted"]:
             return self.work(task, "You were interrupted, for example by a usage limit. Unfinished changes are still here, "
                                    "perhaps in a commit named 'wip'. Check git status and git log, then finish the task.")
-        busy = self.pull_requests()
+        busy = self.pull_requests(auto_merge)
         if busy is not None:
             return busy
 
@@ -221,7 +223,7 @@ class Autopilot:
             return "pending", newest["id"]
         return {"success": "passed", "cancelled": "cancelled"}.get(newest["conclusion"], "failed"), newest["id"]
 
-    def pull_requests(self) -> bool | None:
+    def pull_requests(self, auto_merge: bool) -> bool | None:
         """Move open pull requests along. None when there is nothing left to wait for."""
         me = self.state["login"]
         fields = "number,title,body,headRefName,headRefOid,author,isDraft,isCrossRepository"
@@ -263,6 +265,10 @@ class Autopilot:
                 if errors:
                     return self.work(self.task_for(f"PR #{number}", branch), (
                         f"Your PR #{number} (branch {branch}) breaks the pull request rules. Fix them:\n- " + "\n- ".join(errors)))
+                if not auto_merge:
+                    self.leave_to_owner(number, branch, sha, "the gate is green and auto_merge is off")
+                    waiting = True  # the next milestone builds on this one
+                    continue
                 run(["gh", "pr", "merge", number, "-R", self.repo, "--squash", "--match-head-commit", sha])
                 self.log(f"PR #{number}: gate green, merged ({branch})")
                 self.save(task=None)
@@ -308,9 +314,9 @@ class Autopilot:
     def work(self, task: dict, request: str) -> bool:
         if task["attempts"] >= MAX_ATTEMPTS:
             raise Blocked(f"{task['name']} is not solved after {MAX_ATTEMPTS} attempts")
-        pull = self.closed_by_owner(task)
-        if pull:
-            raise Blocked(f"PR #{pull} for {task['name']} was closed without merging")
+        pull = self.newest_pull(task)
+        if pull.get("state") == "CLOSED":
+            raise Blocked(f"PR #{pull['number']} for {task['name']} was closed without merging")
         if not task["interrupted"]:
             self.prepare(task)
         task["interrupted"] = True  # until the agent ends normally; survives a crash or a power cut
@@ -340,13 +346,12 @@ class Autopilot:
         self.log(f"{task['name']}: the agent finished (attempt {task['attempts']})")
         return True
 
-    def closed_by_owner(self, task: dict) -> int | None:
+    def newest_pull(self, task: dict) -> dict:
         if not task.get("branch"):
-            return None
+            return {}
         pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "all", "--head", task["branch"],
                                 "--json", "number,state"]).stdout)
-        newest = max(pulls, key=lambda p: p["number"], default=None)
-        return newest["number"] if newest and newest["state"] == "CLOSED" else None
+        return max(pulls, key=lambda p: p["number"], default={})
 
     def prepare(self, task: dict) -> None:
         """Put the clone on the task's branch, or on the newest main for new work."""

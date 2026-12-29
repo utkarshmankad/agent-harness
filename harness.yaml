@@ -9,10 +9,12 @@ tier: standard
 # Minimum line coverage and branch coverage, in percent, for every module.
 coverage: 80
 
-# auto  = the autopilot merges a pull request when the gate is green, then starts the next milestone.
-# owner = you merge every pull request. This is also the meaning when the line is missing.
-# Changes to the gate or to the approved plan always wait for you.
-merge: auto
+# Who merges a pull request when the gate is green?
+# on  = the autopilot does, then starts the next milestone.
+# off = you do. The autopilot still repairs and cleans up, and starts the next milestone after you merge.
+#       This is also the meaning when the line is missing.
+# Changes to the gate (this file too) or to the approved plan always wait for you.
+auto_merge: on
 
 # The stack of each code folder. This decides which jobs CI runs.
 # folder: profile      (profiles: python, java, javascript, rust; TypeScript uses javascript)

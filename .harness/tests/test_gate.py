@@ -234,13 +234,16 @@ class Config(unittest.TestCase):
     def test_reads(self):
         cfg = gate.parse_config(CONFIG.format(tier="light", modules="  .: python # note\n  api/v1: java\n"))
         self.assertEqual(cfg["modules"], {".": "python", "api/v1": "java"})
-        self.assertEqual(cfg["merge"], "owner")  # nothing merges by itself unless the project says so
+        self.assertIs(cfg["auto_merge"], False)  # nothing merges by itself unless the project says so
+        for value, expected in (("on", True), ("off", False)):
+            text = CONFIG.format(tier="light", modules="") + f"auto_merge: {value}\n"
+            self.assertIs(gate.parse_config(text)["auto_merge"], expected)
 
     def test_rejects(self):
         good = CONFIG.format(tier="standard", modules="")
         for bad in ("project: x\n", good + "  a: cobol\n", good + "  ../a: python\n", good + "skip_tests: true\n",
                     good.replace("80", "10"), good + "  a: python\n  a: java\n", good + "- list\n",
-                    good + "coverage: 60\n", good + "merge: always\n"):
+                    good + "coverage: 60\n", good + "auto_merge: maybe\n", good + "auto_merge:\n"):
             with self.assertRaises(gate.ConfigError, msg=bad):
                 gate.parse_config(bad)
 

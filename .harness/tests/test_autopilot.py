@@ -41,7 +41,7 @@ elif a[:2] == ["pr", "merge"]:
 elif a[:3] == ["api", "-X", "PUT"]:
     if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)")
     p = next(p for p in db["pulls"] if "/%d/" % p["number"] in a[3]); b = p["headRefName"]
-    git("update-ref", "refs/heads/" + b, git("commit-tree", tip(b) + "^{tree}", "-p", tip(b), "-p", tip("main"), "-m", "update"))
+    git("update-ref", "refs/heads/" + b, git("commit-tree", git("merge-tree", "--write-tree", tip(b), tip("main")), "-p", tip(b), "-p", tip("main"), "-m", "update"))
 elif a[0] == "api" and "runs?head_sha=" in a[1]:
     sha = a[1].split("head_sha=")[1].split("&")[0]
     event = "push" if sha == tip("main") else "pull_request"
@@ -79,7 +79,7 @@ if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exi
 say(type="result", is_error=False, result=do.get("says", "ok"))
 """
 MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR:** PR of {0}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
-CONFIG = "project: demo\ntier: standard\ncoverage: 80\nmerge: {}\nmodules:\n  .: python\n"
+CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nmodules:\n  .: python\n"
 
 
 class AutopilotTest(unittest.TestCase):
@@ -97,7 +97,7 @@ class AutopilotTest(unittest.TestCase):
         self.git("init", "-q", "--bare", "-b", "main", str(self.dir / "remote"), cwd=self.dir)
         self.git("clone", "-q", str(self.dir / "remote"), str(self.mine), cwd=self.dir)
         self.git("switch", "-q", "-c", "main")
-        self.push_main({"harness.yaml": CONFIG.format("auto"), "a.txt": "a\n",
+        self.push_main({"harness.yaml": CONFIG.format("on"), "a.txt": "a\n",
                         "plan.md": "# Plan\n\n" + MILESTONE.format("M01", "—") + MILESTONE.format("M02", "M01")})
         self.github(pulls=[], runs={}, main="success", gate="success")
         self.script()
@@ -338,11 +338,66 @@ class AutopilotTest(unittest.TestCase):
         self.assertIn("closed without merging", self.tick())
         self.assertEqual(len(self.claude), 1)
 
-    def test_needs_permission_in_harness_yaml(self):
-        self.pull("fix/x", {"b.txt": "1"})
-        self.push_main({"harness.yaml": CONFIG.format("owner")})
-        self.assertIn("merge: auto", self.tick())
+    # ------------------------------------------------------------------ auto_merge: off
+
+    def owner_merges(self):
+        """What GitHub does when the owner presses the button: a squash on main."""
+        pull = json.loads((self.dir / "github.json").read_text())["pulls"][-1]
+        self.git("fetch", "-q", "origin")
+        self.git("merge", "-q", "--squash", f"origin/{pull['headRefName']}")
+        self.git("commit", "-q", "-m", "squash")
+        self.git("push", "-q", "origin", "main")
+        sha = self.git("rev-parse", f"origin/{pull['headRefName']}")
+        self.github(pulls=[{**pull, "headRefOid": sha, "state": "MERGED"}])
+
+    def test_switched_off_it_works_on_but_the_owner_merges(self):
+        self.push_main({"harness.yaml": CONFIG.format("off")})
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "push": True},
+                    {"branch": "feat/m02-x", "files": {"b.txt": "2"}, "done": "M02", "push": True})
+        self.assertIn("PR #1 waits for you: the gate is green and auto_merge is off", self.tick())
+        self.assertNotIn("waits for you", self.tick())  # said once
+        self.assertEqual((self.merged(), len(self.claude), self.state["blocked"]), ([], 1, None))
+        self.owner_merges()
+        self.tick()
+        self.assertIn("Do milestone M02", self.claude[1]["prompt"])
+        self.assertNotIn("feat/m01-x", self.remote_branches())
+
+    def test_switched_off_no_milestone_starts_while_any_green_pull_request_waits(self):
+        self.push_main({"harness.yaml": CONFIG.format("off")})
+        self.pull("fix/x", {"b.txt": "1"})  # not the current task
+        self.assertIn("PR #1 waits for you", self.tick())
         self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_switched_off_a_red_gate_is_still_repaired(self):
+        self.push_main({"harness.yaml": CONFIG.format("off")})
+        sha = self.pull("fix/x", {"b.txt": "1"})
+        self.github(runs={sha: "failure"})
+        self.script({"branch": "fix/x", "files": {"b.txt": "2"}, "push": True})
+        self.assertIn("PR #1 waits for you", self.tick())
+        self.assertIn("gate failed on your PR #1", self.claude[0]["prompt"])
+        self.assertEqual(self.merged(), [])
+
+    def test_switching_on_merges_what_was_waiting(self):
+        self.push_main({"harness.yaml": CONFIG.format("off")})
+        self.pull("fix/x", {"b.txt": "1"})
+        self.tick()
+        self.push_main({"harness.yaml": CONFIG.format("on")})
+        self.github(main="pending")
+        self.tick()  # brings the branch up to date
+        self.tick()
+        self.assertEqual(self.merged(), [1])
+
+    def test_a_task_ends_when_the_owner_merges_it(self):
+        self.push_main({"harness.yaml": CONFIG.format("off")})
+        self.github(main="failure")
+        self.script({"branch": "fix/dep", "files": {"b.txt": "1"}, "push": True})
+        self.tick()
+        self.owner_merges()  # main breaks again later: new work, on a new branch
+        self.script({"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertEqual(len(self.claude), 2)
+        self.assertNotEqual(self.claude[0]["session"], self.claude[1]["session"])
+        self.assertEqual((self.state["task"]["branch"], self.state["task"]["attempts"]), ("", 1))
 
     def test_network_trouble_is_retried(self):
         self.tick(OFFLINE="1")
