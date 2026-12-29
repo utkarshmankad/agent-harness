@@ -67,15 +67,21 @@ On pull requests CI also checks the branch, title, one-milestone scope and that 
 
 - **Evidence:** `## Verification` must hold the last line of a passing `./verify`, and no failed one. It is a pasted text, so CI's own run is the proof.
 - **Code without a test:** refused on `feat/` and `fix/`. On other branches, such as `refactor/`, the description needs a line `Behaviour unchanged because: ...`.
-- **Dependabot** may change only dependency files, lock files and workflows.
+- **Dependabot** may change only dependency files, lock files and, in workflows, the version of an action.
 
 ### Python lock file
 
 The gate installs exactly what `requirements-dev.txt` names, checked by hash, and only as wheels. `pytest`, `pytest-cov`, `ruff` and the build tool must be in it, so put them into the `dev` extra. Create it, and renew it after each change to `pyproject.toml`, with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-uv pip compile --universal --extra dev --generate-hashes -o requirements-dev.txt pyproject.toml
+uv pip compile --universal --python-version 3.12 --all-extras --generate-hashes -o requirements-dev.txt pyproject.toml
 ```
+
+Use the lowest Python version you support; without `requires-python`, take 3.12, which CI uses. With hatchling as the build tool, `dev` also needs `editables`.
+
+- The gate owns `.venv` and builds it again when it differs from the lock file, so packages you installed there by hand disappear.
+- A package without a ready-made wheel, one from a web address, and another module of the same repository cannot be locked. The gate refuses them.
+- The vulnerability scan reads the whole lock file, also packages for other systems.
 
 ### Hidden tests and findings
 
@@ -93,6 +99,8 @@ The gate does not trust a project's settings to say what was checked.
 - tests made by a macro or a loop, when some of them are left out: their names are not in the source
 - code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result
 - a named exception on one line that is not justified
+- a weak reason after `Behaviour unchanged because:`, or a test change that has nothing to do with the code change
+- Rust code that only one of the two builds contains, when it is hidden in a more complicated `cfg`
 - examples in the documentation of a Rust program: Cargo runs them only for libraries
 
 ## Autopilot

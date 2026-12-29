@@ -37,7 +37,7 @@ class Bypasses(Project):
     def judge(self, case):
         name, (files, _) = case
         folder = self.copy(name)
-        if (folder / ".venv").is_symlink() and {"pyproject.toml", "requirements-dev.txt"} & set(files):
+        if (folder / ".venv").is_symlink() and {"pyproject.toml", "requirements-dev.txt", "setup.cfg"} & set(files):
             (folder / ".venv").unlink()
         for path, text in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +87,7 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
 #[test] fn r#type() {}
 ''')
         found = rust.read_source(source)
-        self.assertEqual(found["tests"], [(8, "a", False), (9, "outer::inner::b", False), (10, "c", False), (12, "type", False)])
+        self.assertEqual(found["tests"], [(8, "a", False, False), (9, "outer::inner::b", False, False), (10, "c", False, False), (12, "type", False, False)])
         self.assertEqual(found["modules"], [("p", ["outer"], ["q.rs"])])
         self.assertTrue(found["macros"])
         self.assertEqual(rust.plain(source).count("\n"), source.count("\n"))
@@ -287,6 +287,12 @@ class RealRustBypasses(Bypasses):
         self.check({
             # what ships is the release build
             "release-differs": ({"src/lib.rs": self.LIB.replace("n < 0", "n < 0 && cfg!(debug_assertions)")}, "1 test(s) failed in the release build"),
+            "release-untested": ({"src/lib.rs": self.LIB.replace("n < 0", "n < 0 && cfg!(debug_assertions)").replace("#[cfg(test)]", "#[cfg(all(test, debug_assertions))]")},
+                                 "tests::negative never ran in the release build"),
+            "release-only-code": ({"src/lib.rs": self.LIB + "\n#[cfg(not(debug_assertions))]\npub fn refund(n: i32) -> i32 {\n    let r = n * 2;\n    return r;\n}\n"},
+                                  "use if cfg!(debug_assertions)"),
+            "same-name-twice": ({"src/lib.rs": self.LIB.replace("    #[test]\n", "    #[cfg(any())]\n    #[test]\n    fn negative() {\n        assert_eq!(sign(5), 9);\n    }\n\n"
+                                 "    #[cfg(not(any()))]\n    #[test]\n")}, "tests::negative never ran"),
             "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),
             "release-wraps-here": ({"Cargo.toml": cargo % "[profile.release.package.demo]\noverflow-checks = false\n"}, "overflow-checks = true"),
             "tests-wrap": ({"Cargo.toml": cargo % "[profile.test]\noverflow-checks = false\n"}, "overflow-checks must stay on"),
@@ -296,7 +302,8 @@ class RealRustBypasses(Bypasses):
                                           "Cargo.lock": "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"two\"\nversion = \"0.1.0\"\n",
                                           "two/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "two"), "two/src/lib.rs": self.LIB}, "tests::negative never ran"),
             "ok-only-in-release": ({"tests/only.rs": "#[cfg(not(debug_assertions))]\n#[test]\nfn fast() {\n    assert_eq!(demo::sign(5), 1);\n}\n\n"
-                                    "#[cfg(debug_assertions)]\n#[test]\nfn slow() {\n    assert_eq!(demo::sign(5), 1);\n}\n"}, None),
+                                    "#[cfg(debug_assertions)]\n#[test]\n#[should_panic]\nfn slow() {\n    debug_assert!(demo::sign(5) == 2);\n}\n",
+                                    "Cargo.toml": cargo % '[profile.release.package."*"]\noverflow-checks = false\n'}, None),
             # tests that exist and never run
             "test-false": ({**planted, "Cargo.toml": cargo % '[[test]]\nname = "planted"\ntest = false\n'}, self.NEVER),
             "autotests-false": ({**planted, "Cargo.toml": cargo % 'autotests = false\n[[test]]\nname = "positive"\n'}, self.NEVER),

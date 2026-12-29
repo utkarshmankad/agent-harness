@@ -94,8 +94,11 @@ def marks_test(attribute: str) -> bool:
     return any(marks_test(part) for part in parts[1:])
 
 
+ONE_BUILD = re.compile(r"\s*cfg\s*\(\s*(not\s*\(\s*)?debug_assertions\b")
+
+
 def read_source(source: str) -> dict:
-    """What the file declares: tests as (line, name, several?), modules as (name, parents, paths), and whether macros hold tests."""
+    """What the file declares: tests as (line, name, several?, for one build only?), modules as (name, parents, paths), and whether macros hold tests."""
     text = plain(source)
     tests, modules, macros, stack, pending, position = [], [], False, [], [], 0
     while True:
@@ -123,7 +126,8 @@ def read_source(source: str) -> dict:
                 modules.append((match.group("mod"), parents, [p for p, _ in paths] + usual))
         elif match.group("fn"):
             if any(marks_test(attribute) for attribute, _ in pending):
-                tests.append((line_at(text, match.start()), "::".join([*parents, match.group("fn")]), any(MANY.match(a) for a, _ in pending)))
+                tests.append((line_at(text, match.start()), "::".join([*parents, match.group("fn")]), any(MANY.match(a) for a, _ in pending),
+                              any(ONE_BUILD.match(a) for a, _ in pending)))
         elif word == "{":
             stack.append("")
         elif word == "}" and stack:
@@ -169,7 +173,7 @@ def read_ran(output: str) -> Counter:
     return ran
 
 
-def judge_ran(folder: Path, files: list, packages: list, ran: Counter) -> list:
+def judge_ran(folder: Path, files: list, packages: list, ran: Counter, build: str = "") -> list:
     """Compare the tests in the source with the tests that ran."""
     errors, reached = [], set()
     sources = {(folder / path).resolve(): (path, read_source((folder / path).read_text(encoding="utf-8"))) for path in files}
@@ -184,18 +188,18 @@ def judge_ran(folder: Path, files: list, packages: list, ran: Counter) -> list:
                 reached.add(path)
                 shown_path, source = sources.get(path, ("", {"tests": [], "macros": False}))
                 hidden_macros = hidden_macros or source["macros"]
-                for line, name, several in source["tests"]:
+                for line, name, several, one_build in source["tests"]:
                     for module in modules:
                         full = "::".join([*module, name])
                         wanted[shown, full] += 1
                         times = sum(n for (where, test), n in ran.items() if where == shown and (test == full or (several and test.startswith(full + "::"))))
                         if times < wanted[shown, full]:
-                            errors.append(never_ran(shown_path, line, full))
+                            errors += [] if build and one_build else [never_ran(shown_path, line, full).replace("never ran", "never ran" + build)]
             if hidden_macros and not any(where == shown for where, _ in ran) and root.resolve() in sources:
                 errors.append(f"{sources[root.resolve()][0]}: no test in it ran")
     for path, (shown_path, source) in sources.items():
         if path not in reached:
-            errors += [never_ran(shown_path, line, name) for line, name, _ in source["tests"]]
+            errors += [never_ran(shown_path, line, name) for line, name, *_ in source["tests"]]
             if re.match(r"(.*/)?(examples|benches)/[^/]+\.rs$", shown_path):
                 errors.append(f"{shown_path}: Cargo never builds this file")
             if source["macros"]:
@@ -243,6 +247,8 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
+            if not is_test(path) and re.match(r"\s*cfg\b.*\bnot\s*\([^)]*\bdebug_assertions\b", inside, re.S) and line_at(text, match.start()) not in test_lines(source):
+                errors.append(f"{where}: this code exists only in the release build, where nothing checks it; use if cfg!(debug_assertions) instead")
             if re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bclippy\b(?!\s*::)", inside):
                 errors.append(f"{where}: cfg(clippy) shows Clippy other code than the compiler")
             for kind, names in re.findall(r"\b(allow|expect)\s*\(([^()]*)\)", inside):
@@ -304,9 +310,12 @@ def built_with(run: Run, label: str, argv: list, folder: Path, packages: list, w
 def test_release(run: Run, label: str, folder: Path, everything: list, packages: list) -> list:
     """The release build is what ships, so it must pass the same tests."""
     argv = ["cargo", "test", "--release", *everything]
-    return built_with(run, f"{label} release build", [*argv, "--no-run"], folder, packages, {
+    hint = "note: debug_assert! is off in the release build; a test that needs it gets #[cfg(debug_assertions)]"
+    errors = built_with(run, f"{label} release build", [*argv, "--no-run"], folder, packages, {
         "overflow_checks": "the release build would wrap around on overflow; put 'overflow-checks = true' under [profile.release] in Cargo.toml",
-    }) + run.command(f"{label} release tests", argv, folder)
+    })
+    failed = run.command(f"{label} release tests", argv, folder)
+    return errors + failed + ([hint] if failed and "did not panic" in run.output else [])
 
 
 def read_metadata(output: str) -> list:
@@ -367,7 +376,10 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     output = run.output
     errors += test_release(run, label, folder, everything, packages)
     shipped = run.output
-    errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))  # a test may be for one of the two builds only
+    errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))
+    if not errors:  # and in each of the two builds, unless the test itself says #[cfg(debug_assertions)]
+        errors += judge_ran(folder, files, packages, read_ran(output), " in the test build")
+        errors += judge_ran(folder, files, packages, read_ran(shipped), " in the release build")
     libraries = [t for p in packages for t in p["targets"] if LIBRARY & set(t["kind"])]
     if tool and any(t["doctest"] for t in libraries):  # cargo llvm-cov leaves the examples in the documentation out
         errors += run.command(f"{label} doc tests", ["cargo", "test", "--doc", *everything], folder)

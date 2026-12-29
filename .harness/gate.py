@@ -8,6 +8,7 @@
   gate.py combine               the final verdict over all CI jobs (reads RESULTS)
   gate.py pr      [--root DIR]  pull-request rules (CI only, reads PR_* and *_SHA variables)
   gate.py plan    [--root DIR]  checks plan.md on its own
+  gate.py dependabot            prints a .github/dependabot.yml that covers every module in harness.yaml
 
 Design rule: anything the gate does not understand is a failure, never a skip.
 """
@@ -350,11 +351,30 @@ def check_constitution(root: Path, has_code: bool) -> list:
 
 TITLE = re.compile(r"^(feat|fix|test|refactor|docs|ci|chore|harness)(\([a-z0-9-]+\))?: \S.*")
 BRANCH = re.compile(r"^(?:feat/m(?P<num>\d{2})-[a-z0-9-]+|(?P<kind>fix|test|refactor|docs|ci|chore|harness)/[a-z0-9-]+)$")
-COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.S)
-# The last line of ./verify when everything passed. "VERIFIED (only web)" is not the whole project.
-VERIFIED = re.compile(r"\bVERIFIED: ([1-9]\d*)/\1 checks passed\b")
-UNCHANGED = re.compile(r"^[\s>*_-]*Behaviou?r unchanged because:[\s*_]*\w[^\n]{9,}", re.M | re.I)
-VERIFICATION = re.compile(r"^#{1,6}\s*Verification\b[^\n]*\n(.*?)(?=^#{1,6}\s|\Z)", re.M | re.S | re.I)
+COMMENT = re.compile(r"<!--.*?(?:-->|\Z)|~~.*?~~|^\[[^\]\n]*\]:[^\n]*", re.S | re.M)  # hidden or crossed out on GitHub
+# The last line of ./verify when everything passed, at the start of a line. "VERIFIED (only web)" is not the whole project.
+VERIFIED = re.compile(r"^[\s>-]*(?:\./verify:\s*)?VERIFIED: ([1-9]\d*)/\1 checks passed\b", re.M)
+FAILED = re.compile(r"\bNOT[\W_]+VERIFIED\b|^[\s>-]*FAIL\b", re.M | re.I)
+UNCHANGED = re.compile(r"^[\s>*_\d.)-]*Behaviou?r unchanged because:[^\w\n]*\w[^\n]{9,}", re.M | re.I)
+HEADING = re.compile(r"\s{0,3}(#{1,6})\s+[^\w\s]*\s*(?:\d+[.)]?\s+)?(\w*)")
+
+
+def evidence_in(body: str) -> str:
+    """Everything under a 'Verification' heading. A line such as '# comment' inside a code block is no heading."""
+    found, inside, fence = [], 0, ""
+    for line in body.splitlines():
+        mark, heading = re.match(r"\s*(```|~~~)", line), HEADING.match(line)
+        if mark and fence in ("", mark.group(1)):
+            fence = "" if fence else mark.group(1)
+        elif heading and not fence:
+            level = len(heading.group(1))
+            if heading.group(2).lower() == "verification":
+                inside = inside or level
+            elif level <= inside:
+                inside = 0
+        elif inside:
+            found.append(re.sub(r"[*`]", "", line))
+    return "\n".join(found)
 
 
 def is_source(path: str) -> bool:
@@ -374,7 +394,8 @@ def may_update(path: str) -> bool:
 
 
 def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
-             old_plan: str, new_plan: str, bot: bool = False, inline_tests: bool = False) -> list:
+             old_plan: str, new_plan: str, bot: bool = False, inline_tests: bool = False,
+             deleted: list | None = None) -> list:
     errors = []
     branch = BRANCH.match(ref)
     harness_pr = bool(branch and branch.group("kind") == "harness")
@@ -392,15 +413,14 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
         errors.append(f"branch name {ref!r} is not allowed; use feat/m01-slug, fix/slug, docs/slug, harness/slug ...")
         return errors
     body = COMMENT.sub("", body or "")
-    section = VERIFICATION.search(body)
-    evidence = section.group(1) if section else ""
-    if re.search(r"\bNOT\W+VERIFIED\b", evidence, re.I):
-        errors.append("'## Verification' shows a failed ./verify; fix the cause and paste the new result")
+    evidence = evidence_in(body)
+    if FAILED.search(evidence) or any(have != all_ for have, all_ in re.findall(r"\b(\d+)/(\d+) checks passed", evidence)):
+        errors.append("'## Verification' shows a failed ./verify; fix the cause and paste only the new result there")
     elif not VERIFIED.search(evidence):
         errors.append("the PR body needs a '## Verification' section with the last line of a passing ./verify, "
                       "such as 'VERIFIED: 9/9 checks passed at 1a2b3c4'")
     product = [p for p in code if not is_test(p)]
-    if product and not inline_tests and not any(is_test(p) for p in code):
+    if product and not inline_tests and not any(is_test(p) for p in code if p not in (deleted or ())):
         if branch.group("num") or branch.group("kind") == "fix":
             errors.append("product code changed but no test changed")
         elif not harness_pr and not UNCHANGED.search(body):
@@ -466,15 +486,22 @@ def dependabot_text(modules: dict) -> str:
         f"    commit-message:\n      prefix: {'ci' if ecosystem == 'github-actions' else 'chore'}\n" for ecosystem, folder in dependabot_needs(modules))
 
 
+DEPENDABOT_KEYS = re.compile(r"(package-ecosystem|directory|schedule|commit-message|groups|labels|assignees|reviewers|milestone|ignore|cooldown|"
+                             r"versioning-strategy|open-pull-requests-limit):(?: +[\"']?([^\s\"']+)[\"']?)?")
+
+
 def check_dependabot(root: Path, modules: dict) -> list:
     """Every module gets its updates. Only this simple layout is read; an entry written in another way does not count."""
     path = root / ".github" / "dependabot.yml"
-    text = path.read_text(encoding="utf-8") if path.is_file() else ""
-    found = set()
-    for entry in re.split(r"^\s*-\s+(?=package-ecosystem:)", re.sub(r"(^|\s)#.*", "", text), flags=re.M)[1:]:
-        values = dict(re.findall(r"^\s*(package-ecosystem|directory|open-pull-requests-limit):\s*[\"']?([^\s\"']+)", entry, re.M))
-        if values.get("open-pull-requests-limit") != "0":
-            found.add((values["package-ecosystem"], "/" + values.get("directory", "").strip("/")) if "directory" in values else ())
+    rows = [r for r in (re.sub(r"(^|\s)#.*", "", r).rstrip() for r in (path.read_text(encoding="utf-8") if path.is_file() else "").splitlines()) if r]
+    found, top = set(), [r for r in rows if not r.startswith(" ")]
+    text = "\n".join(rows) if top == ["version: 2", "updates:"] else ""
+    for entry in re.split(r"^  - (?=package-ecosystem:)", text, flags=re.M)[1:]:
+        keys = [DEPENDABOT_KEYS.fullmatch(r.strip()) for r in ("    " + entry).splitlines() if not r.startswith("     ")]
+        values = {} if None in keys else {k.group(1): k.group(2) for k in keys}
+        everything = re.search(r"dependency-name:\s*[\"']?\*[\"']?\s*$", entry, re.M)
+        if {"directory", "schedule"} <= set(values) and re.fullmatch(r"[1-9]\d*", values.get("open-pull-requests-limit", "1") or "") and not everything:
+            found.add((values["package-ecosystem"], "/" + (values["directory"] or "").strip("/")))
     missing = [f"no update of {ecosystem} in {folder}" for ecosystem, folder in dependabot_needs(modules) if (ecosystem, folder) not in found]
     return missing and [*missing, "write .github/dependabot.yml with: python3 .harness/gate.py dependabot > .github/dependabot.yml"]
 
@@ -563,7 +590,7 @@ def finish(run: Run, cfg: dict, scope: str = "") -> int:
                 f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['note'].replace('|', '/')} |\n" for c in run.checks))
             warnings = [f"- {c['name']}: {w}\n" for c in run.checks for w in c["warnings"]]
             if warnings:
-                page.write("\n**Known vulnerabilities that do not fail the gate**\n\n" + "".join(warnings) + "\n")
+                page.write("\n**Warnings: these do not fail the gate**\n\n" + "".join(warnings) + "\n")
     print(f"\n{'VERIFIED' if ok else 'NOT VERIFIED'}{' (' + scope + ')' if scope else ''}: {len(run.checks) - failed}/{len(run.checks)} checks passed"
           f" at {commit[:7] if commit else 'no commit yet'}"
           f"{' plus uncommitted changes' if result['uncommitted_changes'] else ''}")
@@ -585,14 +612,30 @@ def has_inline_tests(root: Path, base: str, head: str, changed: list) -> bool:
     return False
 
 
+def other_workflow_edits(root: Path, base: str, head: str, changed: list) -> list:
+    """Dependabot moves an action to a new version. Any other change to a workflow is not its own."""
+    line = re.compile(r"\s*(?:- )?uses: *([\w./-]+)@[0-9a-f]{40}(?: +#.*)?")
+    errors = []
+    for path in (p for p in changed if p.startswith(".github/workflows/")):
+        rows = git(root, "diff", "-U0", "--no-renames", "--no-ext-diff", base, head, "--", path).split("\n@@", 1)[-1].splitlines()[1:]
+        sides = [[line.fullmatch(row[1:]) for row in rows if row.startswith(sign)] for sign in "-+"]
+        if not sides[0] or None in sides[0] + sides[1] or [m.group(1) for m in sides[0]] != [m.group(1) for m in sides[1]]:
+            errors.append(f"{path}: Dependabot may only change the version of an action here")
+    return errors
+
+
 def cmd_pr(root: Path) -> int:
     env = os.environ
     base = git(root, "merge-base", env["BASE_SHA"], env["HEAD_SHA"]).strip()
-    changed = git(root, "diff", "--name-only", "--no-renames", "-z", base, env["HEAD_SHA"]).split("\0")
+    names = ("diff", "--name-only", "--no-renames", "-z")
+    changed = git(root, *names, base, env["HEAD_SHA"]).split("\0")
+    bot = env.get("PR_AUTHOR") == "dependabot[bot]"
     errors = judge_pr(env.get("PR_TITLE", ""), env.get("PR_BODY", ""), env.get("HEAD_REF", ""), env.get("PR_NUMBER", ""),
                       [p for p in changed if p], show(root, base, "plan.md"), show(root, env["HEAD_SHA"], "plan.md"),
-                      env.get("PR_AUTHOR") == "dependabot[bot]",
-                      has_inline_tests(root, base, env["HEAD_SHA"], [p for p in changed if p]))
+                      bot, has_inline_tests(root, base, env["HEAD_SHA"], [p for p in changed if p]),
+                      git(root, *names, "--diff-filter=D", base, env["HEAD_SHA"]).split("\0"))
+    if bot:
+        errors += other_workflow_edits(root, base, env["HEAD_SHA"], changed)
     print("PASS  pull request rules" if not errors else "FAIL  pull request rules")
     for error in errors:
         print(f"      - {error}")

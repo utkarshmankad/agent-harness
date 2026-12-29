@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from common import (HARNESS, Run, check_dependencies, fingerprint, judge_coverage, judge_tests, never_ran, owned_files, read_junit,
+from common import (HARNESS, Run, check_dependencies, fingerprint, git, judge_coverage, judge_tests, never_ran, owned_files, read_junit,
                     rewritten)
 
 EXTENSIONS = (".py",)
@@ -144,22 +144,43 @@ def judge_ruff(folder: Path, findings: list) -> list:
 
 
 LOCK = "requirements-dev.txt"
-LOCK_COMMAND = f"uv pip compile --universal --extra dev --generate-hashes -o {LOCK} pyproject.toml"
 PINNED = re.compile(r"([A-Za-z0-9][\w.-]*)(?:\[[\w.,\s-]*\])?==([\w.!+-]+)(?:\s*;(?:(?!\s--?\w).)+?)?(?:\s+--hash=sha(?:256|384|512):[0-9a-f]{64,128})+")
 
 
+QUIET = {"PIP_DISABLE_PIP_VERSION_CHECK": "1"}
 INSTALLED = re.compile(r"^([\w.-]+)(==| @ )(\S+)", re.M)
 # Prints what the project itself asks for, also when setup.py or a plugin decides it.
 REQUIREMENTS = """
 import importlib.metadata as m, json
 for d in m.distributions():
     if json.loads(d.read_text("direct_url.json") or "{}").get("dir_info", {}).get("editable"):
-        print(*(d.requires or []), sep="\\n")
+        own = d.metadata["Name"]
+        print(*(r for r in d.requires or [] if not r.startswith(own + "[")), sep="\\n")
 """
 
 
 def plain_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def lock_command(project: str) -> str:
+    lowest = re.search(r"^requires-python\s*=\s*[\"'][^\"'\n]*>=\s*(3\.\d+)", project, re.M)
+    version = lowest.group(1) if lowest else "3.12"  # what CI uses
+    return f"uv pip compile --universal --python-version {version} --all-extras --generate-hashes -o {LOCK} pyproject.toml"
+
+
+STRINGS = r"""(?:[\s,]|#[^\n]*|"[^"\n]*"|'[^'\n]*')*"""
+BUILD = re.compile(rf"(?:^\s*\[build-system\]\s*(?:#.*)?\n(?:(?!\s*\[|\s*requires\b).*\n)*\s*requires|^\s*build-system\.requires)\s*=\s*\[({STRINGS})\]", re.M)
+
+
+def build_tools(project: str) -> list:
+    """What [build-system] asks for. None when it cannot be read."""
+    found = BUILD.search(project)
+    if not found:
+        return None if re.search(r"^[^#\n]*build-system", project, re.M) else ["setuptools"]  # what pip uses when nothing is said
+    values = [one or two for one, two in re.findall(r"""#[^\n]*|"([^"\n]*)"|'([^'\n]*)'""", found.group(1)) if one or two]
+    names = [match.group(0) for match in (re.match(r"[A-Za-z0-9][\w.-]*", v.strip()) for v in values) if match]
+    return names + (["editables"] if "hatchling" in names else [])  # hatchling asks for it only while installing
 
 
 def read_lines(text: str) -> list:
@@ -171,47 +192,86 @@ def read_lines(text: str) -> list:
 def check_lock(folder: Path) -> tuple:
     """({package: versions}, errors). The lock file names every package with its exact version and hashes."""
     path, locked, errors = folder / LOCK, {}, []
+    project = (folder / "pyproject.toml").read_text(encoding="utf-8")
+    renew = lock_command(project)
     if not path.is_file():
         return {}, [f"{LOCK} is missing. It locks every package, also the ones for tests, to an exact version and hash.",
-                    f"put pytest, pytest-cov, ruff and the build tool (such as setuptools) into the 'dev' extra, then run: {LOCK_COMMAND}"]
+                    f"put pytest, pytest-cov, ruff and the build tool (such as setuptools) into the 'dev' extra, then run: {renew}"]
     for line in read_lines(path.read_text(encoding="utf-8")):
         match = PINNED.fullmatch(line)
         if match:
             locked.setdefault(plain_name(match.group(1)), set()).add(match.group(2))
         else:
             errors.append(f"{LOCK}: every line needs an exact version and hash, not {line[:80]!r}")
-    build = re.search(r"^\[build-system\][^\[]*?^requires\s*=\s*\[((?:[^\]\"']|\"[^\"]*\"|'[^']*')*)\]", (folder / "pyproject.toml").read_text(encoding="utf-8"), re.M)
-    tools = re.findall(r"[\"']\s*([A-Za-z0-9][\w.-]*)", build.group(1)) if build else ["setuptools"]  # what pip uses when nothing is said
+    tools = build_tools(project)
+    if tools is None:
+        return locked, [*errors, "pyproject.toml: the gate cannot read [build-system]; write requires = [\"...\"] directly below it"]
     for tool in ("pytest", "pytest-cov", "ruff", *tools):
         if plain_name(tool) not in locked:
-            errors.append(f"{LOCK}: {tool} is not in it; add {tool} to the 'dev' extra and run: {LOCK_COMMAND}")
+            errors.append(f"{LOCK}: {tool} is not in it; add {tool} to the 'dev' extra and run: {renew}")
     return locked, errors
 
 
-def install(run: Run, label: str, folder: Path, python: Path, locked: dict) -> list:
+def foreign(run: Run, label: str, folder: Path, python: Path, locked: dict, own: set) -> list:
+    """Installed packages that the lock file does not name."""
+    errors = run.command(f"{label} packages", [str(python), "-m", "pip", "freeze", "--all", "--exclude-editable"], folder, QUIET)
+    return errors + [f"{name} {version} is installed but not in {LOCK}" for name, sign, version in INSTALLED.findall(run.output)
+                     if (name, sign, version) not in own and (sign != "==" or version not in locked.get(plain_name(name), ()))]
+
+
+def install(run: Run, label: str, folder: Path, python: Path, locked: dict, lock: Path) -> tuple:
     """Install the locked packages and nothing else. Wheels only: building one would fetch tools that no lock file names."""
-    pip, quiet = [str(python), "-m", "pip"], {"PIP_DISABLE_PIP_VERSION_CHECK": "1"}
-    freeze = [*pip, "freeze", "--all", "--exclude-editable"]
-    if run.command(f"{label} virtualenv", freeze, folder, quiet):
-        return ["pip does not work in the new virtualenv"]
+    pip, renew = [str(python), "-m", "pip"], lock_command((folder / "pyproject.toml").read_text(encoding="utf-8"))
+    errors = run.command(f"{label} virtualenv", [*pip, "freeze", "--all"], folder, QUIET)
     own = set(INSTALLED.findall(run.output))  # pip, and before Python 3.12 setuptools
-    checked = run.fresh_dir(f"{label} lock") / LOCK  # pip gets the lines that were checked, so it cannot read the file in another way
-    checked.write_text("\n".join(read_lines((folder / LOCK).read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
-    errors = run.command(f"{label} install", [*pip, "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(checked)], folder, quiet)
-    project = [*pip, "install", "-q", "--no-index", "--no-build-isolation"]
-    errors = errors or run.command(f"{label} install code", [*project, "--no-deps", "-e", "."], folder, quiet)
-    errors = errors or run.command(f"{label} requirements", [str(python), "-I", "-c", REQUIREMENTS], folder)
-    if not errors:
-        errors = [f"{row.partition(';')[0].strip()}: a package from an address cannot be locked" for row in run.output.splitlines() if "@" in row.partition(";")[0]]
-    # --no-index: whatever pyproject.toml asks for must be there already, so a package missing from the lock file fails.
-    errors = errors or run.command(f"{label} install project", [*project, "-e", ".[dev]"], folder, quiet)
+    old = re.search(r"^pip==(\d+)\.(\d+)", run.output, re.M)
+    if errors or not old or (int(old.group(1)), int(old.group(2))) < (21, 3):
+        return own, errors or ["the pip of this Python is too old to install from a pyproject.toml; run ./verify with Python 3.10 or newer"]
+    errors = run.command(f"{label} install", [*pip, "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(lock)], folder, QUIET)
     if errors:
-        return [*errors, f"if pyproject.toml changed, renew the lock file: {LOCK_COMMAND}"]
-    errors = run.command(f"{label} packages", freeze, folder, quiet)
-    for name, sign, version in INSTALLED.findall(run.output):
-        if (name, sign, version) not in own and (sign != "==" or version not in locked.get(plain_name(name), ())):
-            errors.append(f"{name} {version} is installed but not in {LOCK}")
-    return errors
+        return own, [*errors, f"every package must have a ready-made wheel for this Python and system. If one was left out or is outdated, renew the lock file: {renew}"]
+    project = [*pip, "install", "-q", "--no-index", "--no-build-isolation"]
+    errors = run.command(f"{label} install code", [*project, "--no-deps", "-e", "."], folder, QUIET)
+    if errors:
+        return own, [*errors, "if the build tool needs another package, add it to the 'dev' extra"]
+    errors = run.command(f"{label} requirements", [str(python), "-I", "-c", REQUIREMENTS], folder)
+    for row in [] if errors else filter(None, run.output.splitlines()):
+        wanted = row.partition(";")[0].strip()
+        name = re.match(r"[\w.-]*", wanted).group(0)
+        if "@" in wanted:
+            errors.append(f"{wanted}: a package from an address cannot be locked")
+        elif plain_name(name) not in locked:
+            errors.append(f"{LOCK}: {name} is not in it; run: {renew}")
+    # --no-index: everything pyproject.toml asks for must be there by now, in a version it accepts.
+    errors = errors or run.command(f"{label} install project", [*project, "-e", ".[dev]"], folder, QUIET)
+    return own, errors and [*errors, f"if pyproject.toml changed, renew the lock file: {renew}"] or foreign(run, label, folder, python, locked, own)
+
+
+def prepare(run: Run, label: str, folder: Path, lock: Path) -> tuple:
+    """(python, locked packages, errors). Builds .venv again whenever it may differ from the lock file."""
+    venv, stamp = folder / ".venv", folder / ".venv" / ".harness-stamp"
+    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if git(folder, "ls-files", "--", ".venv").strip():
+        return python, {}, [".venv must not be committed"]
+    locked, errors = check_lock(folder)
+    if errors:
+        return python, locked, errors
+    lock.write_text("\n".join(read_lines((folder / LOCK).read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
+    # Files that may say what the project needs.
+    wanted = {p.name: p.read_text(encoding="utf-8") for g in ("pyproject.toml", "setup.*", "*.txt", "*.in") for p in sorted(folder.glob(g))}
+    if python.exists() and stamp.exists() and not os.environ.get("CI"):
+        try:
+            old = json.loads(stamp.read_text(encoding="utf-8"))
+        except ValueError:
+            old = {}
+        if old.get("files") == wanted and not foreign(run, label, folder, python, locked, {tuple(o) for o in old["own"]}):
+            return python, locked, []
+    errors = run.command(f"{label} venv", [sys.executable, "-m", "venv", "--clear", ".venv"], folder)
+    if not errors:
+        own, errors = install(run, label, folder, python, locked, lock)
+    if not errors:
+        stamp.write_text(json.dumps({"files": wanted, "own": sorted(own)}), encoding="utf-8")
+    return python, locked, errors
 
 
 def lint(run: Run, label: str, folder: Path, python: Path, files: list) -> list:
@@ -256,20 +316,12 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     if not project.is_file():
         run.record(f"{label}: setup", ["pyproject.toml is missing"])
         return
-    venv, stamp = folder / ".venv", folder / ".venv" / ".harness-stamp"
-    python = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    locked, errors = check_lock(folder)
-    wanted = "" if errors else project.read_text(encoding="utf-8") + (folder / LOCK).read_text(encoding="utf-8")
-    if not errors and not (python.exists() and stamp.exists() and stamp.read_text(encoding="utf-8") == wanted):
-        # Start empty, so no package stays behind that the lock file no longer names.
-        errors = run.command(f"{label} venv", [sys.executable, "-m", "venv", "--clear", ".venv"], folder)
-        errors = errors or install(run, label, folder, python, locked)
-        if not errors:
-            stamp.write_text(wanted, encoding="utf-8")
-    if not run.record(f"{label}: setup", errors, f"{len(locked)} packages locked"):
+    # pip and trivy get the lines that were checked, so they cannot read the file in another way. trivy knows only this name.
+    lock = run.fresh_dir(f"{label} lock") / "requirements.txt"
+    python, locked, errors = prepare(run, label, folder, lock)
+    if not run.record(f"{label}: setup", errors, f"{len(locked)} packages locked" if locked else ""):
         return
-    # Scan what is installed: trivy finds nothing in a pyproject.toml. pip only installs; it does not ship.
-    check_dependencies(run, label, ["rootfs", "--skip-dirs", "**/pip", "--skip-dirs", "**/pip-*.dist-info", str(venv)], True)
+    check_dependencies(run, label, ["fs", str(lock.parent)], True)
     files = owned_files(run.root, name, cfg, EXTENSIONS)
     if cfg["tier"] != "light":
         run.record(f"{label}: lint", lint(run, label, folder, python, files), "Ruff")

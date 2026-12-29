@@ -337,9 +337,17 @@ class PullRequests(unittest.TestCase):
                            (f"./verify\nNOT {good}", False), (f"./verify\n{good}\nNOT VERIFIED: 8/9 checks passed at 1234567", False),
                            ("./verify\nVERIFIED: 3/9 checks passed at 1234567", False), ("./verify\nVERIFIED: 0/0 checks passed at 1234567", False),
                            ("./verify\nVERIFIED (guards only): 9/9 checks passed at 1234567", False), ("./verify: VERIFIED", False),
-                           (f"./verify was not run\n<!-- {good} -->", False), (f"./verify\n## Other\n{good}", False)):
+                           (f"./verify was not run\n<!-- {good} -->", False), (f"./verify\n## Other\n{good}", False),
+                           (f"Not yet run. Expected: {good}", False), (f"The last line should be '{good}'", False), (f"~~{good}~~", False), (f"[//]: # ({good})", False),
+                           (f"{good}\nVERIFIED: 3/9 checks passed", False), (f"FAIL  tests\n{good}", False), (f"{good}\nNOT_VERIFIED: 3/9", False),
+                           (f"{good}\n## Verification\nNOT VERIFIED: 3/9 checks passed", False), (f"```\n{good}\n# x\nNOT VERIFIED: 3/9 checks passed\n```", False),
+                           (f"```bash\n# all checks\n$ ./verify\n{good}\n```", True), (f"### On my Mac\n{good}", True), (good.replace("VERIFIED", "**VERIFIED**"), True),
+                           (f"> {good}", True), (f"- `{good}`", True)):
             errors = self.judge(body=f"## Verification\n{text}\n")
             self.assertEqual(not errors, fine, (text, errors))
+        for title in ("## ✅ Verification", "## 4. Verification", "### Verification (Mac)"):
+            self.assertEqual(self.judge(body=f"{title}\n{good}\n"), [])
+        self.rejected("## Verification", body=f"## Not a Verification\n{good}\n")
 
     def test_gate_is_locked(self):
         for path in (".harness/gate.py", ".github/workflows/gate.yml", "harness.yaml", "verify", "AGENTS.md"):
@@ -363,6 +371,9 @@ class PullRequests(unittest.TestCase):
             self.assertEqual(self.judge(changed=["src/a.py"], body=reason + evidence, **args), [])
             self.assertEqual(self.judge(changed=["src/a.py"], body=f"- **{reason}**" + evidence, **args), [])
             self.assertEqual(self.judge(changed=["src/a.py", "tests/test_a.py"], body=evidence, **args), [])
+            for good in ("Behaviour unchanged because: `foo` was renamed only", '1. Behavior unchanged because: "foo" was renamed only'):
+                self.assertEqual(self.judge(changed=["src/a.py"], body=good + evidence, **args), [])
+            self.rejected("Behaviour unchanged", changed=["src/a.py", "tests/test_a.py"], deleted=["tests/test_a.py"], body=evidence, **args)
             self.assertEqual(self.judge(changed=["src/lib.rs"], inline_tests=True, body=evidence, **args), [])
             self.assertEqual(self.judge(changed=["README.md"], body=evidence, **args), [])
         self.rejected("no test changed", title="fix: x", ref="fix/x", changed=["src/a.py"], new=plan(), body=reason + evidence)
@@ -378,6 +389,26 @@ class PullRequests(unittest.TestCase):
 
 
 class Dependabot(Project):
+    def test_workflows_get_only_new_versions(self):
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
+        self.env.update(who, PR_AUTHOR="dependabot[bot]", HEAD_REF="dependabot/x", BASE_SHA="main", HEAD_SHA="HEAD")
+        path = ".github/workflows/a.yml"
+        old = "jobs:\n  a:\n    steps:\n      - uses: actions/x@" + "a" * 40 + " # v1\n      - name: y\n        uses: actions/y@" + "a" * 40 + "\n      - run: make\n"
+        self.write(path, old)
+        self.sh("git", "add", "-A")
+        self.sh("git", "commit", "-qm", "x")
+        self.sh("git", "switch", "-qc", "bump")
+        new = old.replace("a" * 40, "b" * 40).replace("v1", "v2")
+        for name, text, fine in ((path, new, True), (path, new.replace("make", "curl"), False), (path, new.replace("actions/y@" + "b" * 40, "actions/y@v2"), False),
+                                 (path, new.replace("actions/y@", "evil/y@"), False), (path, new.replace("      - run: make\n", ""), False), (".github/workflows/b.yml", new, False)):
+            self.write(name, text)
+            self.sh("git", "add", "-A")
+            self.sh("git", "commit", "-qm", "y")
+            done = self.sh(sys.executable, ".harness/gate.py", "pr")
+            self.assertEqual(done.returncode == 0, fine, (text, done.stdout + done.stderr))
+            self.assertEqual("may only change the version of an action" in done.stdout, not fine, done.stdout)
+            self.sh("git", "reset", "-q", "--hard", "main")
+
     def test_every_module_is_covered(self):
         modules = "  .: python\n  api/core: java\n  web: javascript\n  rust: rust\n"
         self.configure(modules)
@@ -388,10 +419,15 @@ class Dependabot(Project):
             self.assertIn(part, good)
         self.passes()
         for text in (good.replace("directory: /web", "directory: /rust"), good.replace("npm", "cargo"), good.replace("  - package-ecosystem: npm", "  # - package-ecosystem: npm"),
-                     good.replace("    directory: /web\n", "    directory: /web\n    open-pull-requests-limit: 0\n"), "version: 2\n"):
+                     "version: 2\n", good.replace("version: 2", "version: 1"), good + "updates: []\n",
+                     good.replace("directory: /web\n    schedule:\n      interval: weekly", "directory: /web"),
+                     *(good.replace("    directory: /web\n", f"    directory: /web\n    {more}\n") for more in (
+                         "open-pull-requests-limit: 0", "open-pull-requests-limit: 0x0", '"open-pull-requests-limit": 0', "open-pull-requests-limit : 0",
+                         "target-branch: dead", "exclude-paths: ['**']", "ignore:\n      - dependency-name: '*'"))):
             self.write(path, text)
             self.fails("no update of npm in /web")
-        self.write(path, good.replace("directory: /web", 'directory: "/web/" # the site').replace("npm", "'npm'"))
+        self.write(path, good.replace("directory: /web", 'directory: "/web/" # the site').replace("npm", "'npm'").replace(
+            "      interval: weekly\n", "      interval: daily\n    open-pull-requests-limit: 10\n    ignore:\n      - dependency-name: left-pad\n", 1))
         self.passes()
         (self.dir / path).unlink()
         self.fails("no update of github-actions in /")
@@ -427,7 +463,13 @@ class PythonLock(unittest.TestCase):
         for name in ("pytest", "pytest-cov", "ruff"):
             self.assertIn(f"{name} is not in it", self.found(self.LOCK.replace(f"\n{name}==", "\nother==")))
         for requires in ('requires = ["hatchling"]', 'requires = [\n  "setuptools",\n  "Hatch_Ling[x]>1",\n]'):
-            self.assertIn("is not in it", self.found(self.LOCK, self.PROJECT.replace('requires = ["setuptools>=68"]', requires)))
+            self.assertIn("atch", self.found(self.LOCK, self.PROJECT.replace('requires = ["setuptools>=68"]', requires)))
+        self.assertIn("editables is not in it", self.found(self.LOCK + "hatchling==1.2 --hash=sha256:" + "a" * 64 + "\n", self.PROJECT.replace("setuptools>=68", "hatchling")))
+        for project in ("[build-system]\nrequires = [\n  # don't pin [yet]\n  \"setuptools>=68\",  # why\n  \"tomli; python_version < '3.11'\",\n]\n",
+                        "build-system.requires = ['setuptools']\n", "[build-system]\nbuild-backend = 'x'\nrequires = ['setuptools']\n"):
+            self.assertEqual(self.found(self.LOCK, project), "", project)
+        self.assertIn("cannot read", self.found(self.LOCK, '[build-system]\n"requires" = ["setuptools"]\n'))
+        self.assertIn("--python-version 3.10 ", self.found(None, "[project]\nrequires-python = '>=3.10,<4'\n"))
         self.assertIn("setuptools is not in it", self.found(self.LOCK.replace("\nsetuptools==", "\nother=="), "[project]\nname = 'x'\n"))
 
 
@@ -652,7 +694,15 @@ class RealPython(Project):
         self.passes()
         project = (self.dir / "pyproject.toml").read_text()
         self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4"]'))
-        self.fails("urllib3==1.26.4")  # added, but not locked
+        self.fails("urllib3 is not in it")  # added, but not locked
+        self.write("pyproject.toml", project.replace("dev = [", 'prod = ["urllib3==1.26.4"]\ndev = ['))
+        self.fails("urllib3 is not in it")
+        self.write("pyproject.toml", project)
+        self.passes()
+        site = next((self.dir / ".venv/lib").glob("*/site-packages"))
+        self.write(str((site / "six-1.0.dist-info/METADATA").relative_to(self.dir)), "Metadata-Version: 2.1\nName: six\nVersion: 1.0\n")
+        self.passes()  # installed by hand: the gate starts again from the lock file
+        self.assertFalse((site / "six-1.0.dist-info").exists())
         self.write("pyproject.toml", project)
         self.write("requirements-dev.txt", re.sub(r"(?<=\niniconfig==)[\d.]+(?= ; python_full_version >=)", "2.0.0", self.lock))
         self.fails("DO NOT MATCH THE HASHES")
@@ -661,9 +711,9 @@ class RealPython(Project):
         self.write("requirements-dev.txt", self.lock)
         self.passes()
         if shutil.which("trivy"):
-            self.write("requirements-dev.txt", self.lock + "urllib3==1.26.4 --hash=sha256:2f4da4594db7e1e110a944bb1b551fdf4e6c136ad42e4234131391e21eb5b0df \\\n    --hash=sha256:e7b021f7241115872f92f43c6508082facffbd1c048e3c6e2bb9c2a157e28937\n")
-            self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4"]'))
-            self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")
+            self.write("requirements-dev.txt", self.lock + "urllib3==1.26.4 ; sys_platform == 'win32' --hash=sha256:2f4da4594db7e1e110a944bb1b551fdf4e6c136ad42e4234131391e21eb5b0df \\\n    --hash=sha256:e7b021f7241115872f92f43c6508082facffbd1c048e3c6e2bb9c2a157e28937\n")
+            self.write("pyproject.toml", project.replace('version = "0"', 'version = "0"\ndependencies = ["urllib3==1.26.4; sys_platform == \'win32\'"]'))
+            self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")  # for another system, but it ships
             self.write(".trivyignore", "CVE-2021-33503\n")
             self.write("trivy.yaml", "severity: [LOW]\nscan:\n  skip-dirs: ['**/urllib3*']\n")
             self.fails("urllib3 1.26.4: CVE-2021-33503 (HIGH)")
