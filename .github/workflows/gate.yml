@@ -10,6 +10,8 @@ on:
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
+  schedule:
+    - cron: "17 4 * * *" # a new vulnerability can appear without any change to the code
 permissions:
   contents: read
 concurrency:

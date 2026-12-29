@@ -50,7 +50,7 @@ def relative(path: str, root: str) -> str:
 
 def check_bash(command: str, root: str, on: str) -> str:
     if re.search(r"\bgh\s+pr\s+merge\b", command) or re.search(r"\bpulls/\d+/merge\b|mergePullRequest", command):
-        return "Merging is the owner's decision. Open the PR and stop."
+        return "You never merge. Open the PR and stop; the owner or the autopilot merges it."
     if re.search(r"\bgh\s+(ruleset|repo\s+(edit|delete))\b|\bgh\s+api\b.*\b(rulesets|protection)\b", command):
         return "Repository settings belong to the owner."
     for segment in re.split(r"&&|\|\||[;|\n&()`]", command):

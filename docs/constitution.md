@@ -17,4 +17,5 @@ NEEDS CLARIFICATION: what are we building, for whom, and why?
 ## Fixed for every project
 - `./verify` decides what is done. A failing check is fixed, never weakened.
 - No secrets or personal data in Git. Test data is synthetic.
-- The owner merges. The agent never does.
+- The agent never merges. The owner does, or the autopilot when `harness.yaml` says `merge: auto`, and then only when the gate is green.
+- A confirmed security finding is fixed before any other work.

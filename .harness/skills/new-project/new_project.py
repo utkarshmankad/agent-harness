@@ -24,7 +24,7 @@ sys.path.insert(0, str(HARNESS_REPO / ".harness"))
 import gate  # noqa: E402
 
 # Belongs to the template itself, not to projects made from it.
-LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".github/workflows/harness-e2e.yml", "README.md")
+LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py", ".github/workflows/harness-e2e.yml", "README.md")
 README = """# {name}
 
 NEEDS CLARIFICATION: what this is and who it is for.
@@ -97,6 +97,10 @@ def describe(folder: Path, repo: str, result: str) -> str:
 
     def link(path: str) -> str:
         return f"[`{path}`](https://github.com/{repo}/blob/harness/setup/{path})" if repo else f"`{path}`"
+    try:
+        automatic = gate.load_config(folder)["merge"] == "auto"
+    except gate.ConfigError:
+        automatic = False
     rows, arrows = [], []
     for name, item in found.items():
         title = gate.MILESTONE.match(item["lines"][0]).group(2)
@@ -109,6 +113,8 @@ def describe(folder: Path, repo: str, result: str) -> str:
     total = sum(i["open"] + i["ticked"] for i in found.values())
     parts = [
         f"**Merging this approves the plan below.** {len(found)} milestones, {total} checks. No product code yet.",
+        *(["**Pull requests then merge without you** when the gate is green, once the autopilot runs (`merge: auto` in "
+           + link("harness.yaml") + "). Changes to the gate or to this plan still wait for you."] if automatic else []),
         "## Problem\n" + section(constitution, "Problem"),
         "## Please confirm these guesses\nA wrong one is cheapest to fix now.\n\n"
         + section(constitution, "Assumptions"),

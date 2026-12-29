@@ -15,7 +15,9 @@ Read any other document only when the milestone names it.
 4. Run `./verify`. Work is done only when it prints `VERIFIED`. Never claim a result you did not see.
 5. Commit, push and open a PR titled `feat(mNN): summary`. Fill every section of the PR template so the owner can judge it without reading the code, with the `./verify` result under `## Verification`.
 6. Push one more commit that sets the milestone to `DONE` in `plan.md`, adds `PR #<n>` and ticks its boxes.
-7. Stop. The owner merges.
+7. Stop. The owner merges, or the autopilot when `harness.yaml` says `merge: auto`.
+
+Security findings come first. When CI, a scanner or a security review reports one, confirm it and fix it before other work: on the branch that caused it, or on a `fix/` branch when it is already on `main`. Report findings in gate files and any leaked secret to the owner.
 
 If something is unclear, or a rule and the code disagree, write it down and stop. Do not guess.
 If the same problem beats you twice, set the milestone to `BLOCKED` with the reason and stop.

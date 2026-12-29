@@ -18,7 +18,7 @@ Then, in Claude Code:
 ```
 
 It asks a few questions, writes the constitution, the design and the milestone plan, creates the repository beside this one and opens one pull request.
-**Merging that pull request is your approval of the plan.** Then open the new folder in Claude Code and say "Do the next milestone."
+**Merging that pull request is your approval of the plan.** Then start the autopilot, or open the new folder in Claude Code and say "Do the next milestone."
 
 New projects always use the version on this repository's `main`, never unmerged local edits.
 
@@ -62,6 +62,36 @@ CI then runs **Plan**, **Guards**, one job for each module with that stack's own
 The result is saved to `.harness/results/verify.json` with the commit it ran on.
 On pull requests CI also checks the branch, title, evidence, one-milestone scope and that the gate itself was not touched.
 
+## Autopilot
+
+Works through the plan without you. macOS only, on a Mac that is switched on and logged in.
+
+```bash
+alias autopilot="$PWD/.harness/skills/autopilot/autopilot.py"
+autopilot start ../my-project     # also: status, resume, stop, clean
+```
+
+Every two minutes it does the first of these that applies:
+
+1. Continue work that was interrupted.
+2. Merge a pull request whose gate is green on its newest commit and that is up to date with `main`. If the gate is red, Claude repairs it.
+3. Repair `main` when its gate is red, for example because of a new vulnerability. The gate also runs on `main` every night.
+4. Start the next milestone in a new Claude session.
+
+**Usage limits.** It commits unfinished work locally, remembers the session, and resumes that same session when the limit resets. The same happens after a crash or a restart. If you turned on paid usage credits, Claude may use them before it reaches a limit.
+
+**Branches.** After a merge, by it or by you, it deletes the branch on GitHub, in its own clone and in your folder. A branch with commits that were not merged stays, and so does the one you have checked out.
+
+**What still waits for you.** You get a notification, and `status` says why:
+
+- pull requests that change the gate, including `harness.yaml`, `AGENTS.md` and the constitution, or that change the plan
+- a leaked secret, or a question only you can answer
+- a task that is not solved after 4 attempts, or a pull request you closed
+
+To hold any other pull request, make it a draft. To merge everything yourself, set `merge: owner`.
+
+Claude runs in auto mode in a separate clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
+
 ## Protecting `main`
 
 `/new-project` applies `.harness/ruleset.json`: pull request required, **Harness gate** green, squash only, no force push, no bypass.
@@ -71,7 +101,7 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
-To update an existing project, replace its `.harness/` and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific.
+To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific. Copy `AGENTS.md` too. For the autopilot, also add `merge: auto` to its `harness.yaml`.
 
 The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 
