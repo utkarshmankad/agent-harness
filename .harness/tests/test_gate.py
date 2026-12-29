@@ -638,6 +638,7 @@ class RustSettings(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.root)
         (self.root / "tools/app").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
 
     def found(self):
         return " ".join(gate.PROFILES["rust"].check_settings(self.root, self.root / "tools/app"))
@@ -656,6 +657,16 @@ class RustSettings(unittest.TestCase):
         (self.root / "innocent/config.toml").write_text("")
         (self.root / "tools/app/.cargo").symlink_to(self.root / "innocent")
         self.assertIn("tools/app/.cargo/config.toml", self.found())
+
+    def test_code_behind_a_link_is_refused(self):
+        (self.root / "tools/app/src").mkdir(parents=True, exist_ok=True)
+        (self.root / "tools/app/build.rs").write_text("")
+        (self.root / "tools/app/notes").symlink_to("src")
+        self.assertEqual(self.found(), "")
+        for name, target in (("tools/app/src/a.rs", "../build.rs"), ("tools/app/src/deep", "..")):
+            (self.root / name).symlink_to(target)
+            self.assertIn(f"{name}: ", self.found())
+            (self.root / name).unlink()
 
     def test_other_folders_and_the_pinned_toolchain_are_fine(self):
         (self.root / "tools/app/rust-toolchain.toml").write_text("")

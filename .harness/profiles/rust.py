@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import (Run, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran, owned_files,
+from common import (Run, check_dependencies, closing, fingerprint, git, judge_coverage, judge_tests, line_at, never_ran, owned_files,
                     repo_files, rewritten, scanner)
 
 EXTENSIONS = (".rs",)
@@ -277,6 +277,8 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             named = [m.end() for m in re.finditer(r"(?:^|,)\s*path\s*=", inside)]
             if any(not re.compile(rf"\s*{RUST_FILE}\s*[,)\]]").match(code, match.end() + at) for at in named):
                 errors.append(f"{where}: #[path] needs the plain name of a .rs file")
+            if named and re.compile(r"\s*(pub\s*(\([^)]*\)\s*)?)?mod\s+(r#)?\w+\s*\{").match(text, rest):
+                errors.append(f"{where}: #[path] on a module with a body moves the files inside it; put it on 'mod name;'")
             if not never_ships(path) and re.match(r"\s*cfg(_attr\b|\b.*\bnot\b)", inside, re.S) and "debug_assertions" in inside \
                     and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and not any(a <= match.start() < b for a, b in blocks):
                 errors.append(f"{where}: the release build gets other code here, which nothing checks; use if cfg!(debug_assertions) instead")
@@ -318,8 +320,11 @@ def check_settings(root: Path, folder: Path) -> list:
                ".cargo/config": "it can replace cargo fmt, clippy, llvm-cov and the test runner",
                "rust-toolchain": "it silently overrides the version pinned in rust-toolchain.toml"}
     places = [p for p in (folder, *folder.parents) if p == root or root in p.parents]
+    listed = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
+    links = [p for p in listed if (root / p).is_symlink() and folder in (root / p).parents and (p.endswith(".rs") or ("/src/" in "/" + p and (root / p).is_dir()))]
     return [f"{(place / name).relative_to(root).as_posix()}: not allowed, because {why}"
-            for place in places for name, why in reasons.items() if os.path.lexists(place / name)]
+            for place in places for name, why in reasons.items() if os.path.lexists(place / name)] + [
+                f"{p}: code behind a link is not allowed, because it hides where the code really is" for p in links]
 
 
 def built_with(run: Run, label: str, argv: list, folder: Path, packages: list, wanted: dict) -> list:
