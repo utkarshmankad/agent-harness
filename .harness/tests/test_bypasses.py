@@ -149,10 +149,17 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
                            ("#[cfg(all(unix, not(any(test, debug_assertions))))]\n" + code, False), ("#![cfg(not(debug_assertions))]\n" + code, False),
                            ('#[cfg_attr(not(debug_assertions), path = "other.rs")]\nmod a;\n', False),
                            ('#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]\n' + code, True),
+                           ("#[cfg_attr(debug_assertions, cfg(any()))]\n" + code, False), ('#[cfg_attr(debug_assertions, path = "good.rs")]\nmod a;\n', False),
+                           ("/*\n#[cfg(test)]\nmod tests {\n*/\n#[cfg(not(debug_assertions))]\n" + code, False),
+                           ("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\n#[cfg(not(debug_assertions))]\n" + code, False),
                            ("#[cfg(debug_assertions)]\n" + code, True), ("#[cfg(not(windows))]\n" + code, True), ("fn g() -> bool {\n    !cfg!(debug_assertions)\n}\n", True),
                            ("#[cfg(test)]\nmod tests {\n    #[cfg(not(debug_assertions))]\n    #[test]\n    fn t() {}\n}\n", True)):
             (folder / "src/lib.rs").write_text(text)
             self.assertEqual(not rust.check_suppressions(folder, ["src/lib.rs"], set(), set()), fine, text)
+        for path, fine in (("tests/a.rs", True), ("crates/b/tests/common/mod.rs", True), ("src/tests/a.rs", False), ("tests/b/src/lib.rs", False)):
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_text("#![allow(dead_code)]\n#[cfg(not(debug_assertions))]\n" + code)
+            self.assertEqual(len(rust.check_suppressions(folder, [path], {"dead_code"}, set())), 0 if fine else 2, path)
 
     def test_java_suppressions(self):
         java, folder = gate.PROFILES["java"], Path(tempfile.mkdtemp())
@@ -307,6 +314,8 @@ class RealRustBypasses(Bypasses):
                                   "use if cfg!(debug_assertions)"),
             "same-name-twice": ({"src/lib.rs": self.LIB.replace("    #[test]\n", "    #[cfg(any())]\n    #[test]\n    fn negative() {\n        assert_eq!(sign(5), 9);\n    }\n\n"
                                  "    #[cfg(not(any()))]\n    #[test]\n")}, "tests::negative never ran"),
+            "product-in-tests": ({"src/lib.rs": '#[path = "../tests/common/hidden.rs"]\npub mod hidden;\n' + self.LIB,
+                                  "tests/common/hidden.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n"}, "tests/common/hidden.rs: the product uses this file"),
             "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),
             "release-wraps-here": ({"Cargo.toml": cargo % "[profile.release.package.demo]\noverflow-checks = false\n"}, "overflow-checks = true"),
             "tests-wrap": ({"Cargo.toml": cargo % "[profile.test]\noverflow-checks = false\n"}, "overflow-checks must stay on"),

@@ -35,15 +35,18 @@ def is_test(path: str) -> bool:
     return "/tests/" in "/" + path
 
 
+def never_ships(path: str) -> bool:
+    """In the tests/ folder of a package. A folder with that name inside src/ can hold product code."""
+    return "/tests/" in "/" + path and "/src/" not in "/" + path
+
+
 def test_lines(source: str) -> set:
     """Line numbers of '#[cfg(test)] mod' blocks. Test code is always 'covered' and would flatter the result."""
-    found, lines = set(), source.splitlines()
-    for start, text in enumerate(lines):
-        if text.strip() != "#[cfg(test)]" or start + 1 >= len(lines) or not re.match(r"\s*(pub )?mod \w+ \{", lines[start + 1]):
-            continue
-        close = re.match(r"\s*", text).group(0) + "}"  # cargo fmt puts the closing brace at the same indent
-        end = next((i for i in range(start + 1, len(lines)) if lines[i].rstrip() == close), len(lines) - 1)
-        found.update(range(start + 1, end + 2))
+    found, text = set(), plain(source)
+    for match in re.finditer(r"^[ \t]*#\[cfg\(test\)\]\n\s*(?:pub )?mod \w+ \{", text, re.M):
+        end = closing(text, match.end() - 1)
+        if text[end - 1] == "}":
+            found.update(range(line_at(text, match.start()), line_at(text, end - 1) + 1))
     return found
 
 
@@ -186,6 +189,8 @@ def judge_ran(folder: Path, files: list, packages: list, ran: Counter, build: st
             hidden_macros = False
             for path, modules in walk(root).items():
                 reached.add(path)
+                if path in sources and never_ships(sources[path][0]) and not {"test", "bench", "example"} & set(target["kind"]):
+                    errors.append(f"{sources[path][0]}: the product uses this file, so it belongs in src/")
                 shown_path, source = sources.get(path, ("", {"tests": [], "macros": False}))
                 hidden_macros = hidden_macros or source["macros"]
                 for line, name, several, one_build in source["tests"]:
@@ -247,16 +252,16 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
-            if not is_test(path) and re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bnot\b", inside) and "debug_assertions" in inside \
+            if not never_ships(path) and re.match(r"\s*cfg(_attr\b|\b.*\bnot\b)", inside, re.S) and "debug_assertions" in inside \
                     and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and line_at(text, match.start()) not in test_lines(source):
-                errors.append(f"{where}: this code exists only in the release build, where nothing checks it; use if cfg!(debug_assertions) instead")
+                errors.append(f"{where}: the release build gets other code here, which nothing checks; use if cfg!(debug_assertions) instead")
             if re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bclippy\b(?!\s*::)", inside):
                 errors.append(f"{where}: cfg(clippy) shows Clippy other code than the compiler")
             for kind, names in re.findall(r"\b(allow|expect)\s*\(([^()]*)\)", inside):
                 for name in (re.sub(r"\s", "", n) for n in names.split(",")):
                     if name in groups:
                         errors.append(f"{where}: {kind}({name}) silences a whole group; name the one lint and put it on one item")
-                    elif wide and name in lints and not (name == "dead_code" and is_test(path)):
+                    elif wide and name in lints and not (name == "dead_code" and never_ships(path)):
                         errors.append(f"{where}: {kind}({name}) covers a whole file or module; put it on the one item that needs it")
     return errors
 
@@ -264,7 +269,7 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
 def judge_lcov(folder: Path, files: list, text: str, floor: int) -> tuple:
     report, errors, hit, total = read_lcov(text), [], 0, 0
     for path in files:
-        if not re.search(r"(^|/)src/", path) or is_test(path):
+        if not re.search(r"(^|/)src/", path):
             continue
         source = (folder / path).read_text(encoding="utf-8")
         if re.search(r"\bcoverage\s*\(\s*off\s*\)", source):

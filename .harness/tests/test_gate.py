@@ -625,6 +625,9 @@ class RustCoverage(unittest.TestCase):
         self.assertEqual(errors, [])
         errors, _ = self.judge({"src/lib.rs": "#[coverage(off)]\nfn a() {}\n"}, covered)
         self.assertIn("not allowed", errors[0])
+        fake = "/*\n#[cfg(test)]\nmod tests {\n*/\npub fn b() {}\n"  # only a comment, so line 5 counts
+        self.assertEqual(self.judge({"src/lib.rs": fake}, {"src/lib.rs": [(5, 0)]})[1], "line 0.0%")
+        self.assertEqual(self.judge({"src/tests/a.rs": "pub fn b() {}\n"}, {"src/tests/a.rs": [(1, 0)]})[1], "line 0.0%")
 
 
 class RustSettings(unittest.TestCase):
