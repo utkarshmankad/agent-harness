@@ -50,7 +50,7 @@ def relative(path: str, root: str) -> str:
 
 def check_bash(command: str, root: str, on: str) -> str:
     if re.search(r"\bgh\s+pr\s+merge\b", command) or re.search(r"\bpulls/\d+/merge\b|mergePullRequest", command):
-        return "Merging is the owner's decision. Open the PR and stop."
+        return "You never merge. Open the PR and stop; the owner or the autopilot merges it."
     if re.search(r"\bgh\s+(ruleset|repo\s+(edit|delete))\b|\bgh\s+api\b.*\b(rulesets|protection)\b", command):
         return "Repository settings belong to the owner."
     for segment in re.split(r"&&|\|\||[;|\n&()`]", command):
@@ -88,7 +88,7 @@ def check_bash(command: str, root: str, on: str) -> str:
             written += tokens[-1:] if name == "cp" else tokens[1:]
         for token in written:
             path = relative(token.strip("\"'"), root)
-            if is_protected(path) or path in (".harness", ".github"):
+            if is_protected(path):
                 return f"{path} is part of the gate. It may change only on a harness/* branch."
     return ""
 

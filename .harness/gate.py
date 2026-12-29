@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -48,7 +49,7 @@ def load_profiles() -> dict:
 PROFILES = load_profiles()
 SOURCE_EXT = {**dict.fromkeys(OTHER_CODE), **{ext: name for name, p in PROFILES.items() for ext in p.EXTENSIONS}}
 # Files that define the gate. Only a harness/* branch may change them.
-PROTECTED = (".harness/", ".github/", ".claude/settings.json", "verify", "harness.yaml",
+PROTECTED = (".harness/", ".github/", "verify", "harness.yaml",
              "AGENTS.md", "docs/constitution.md", ".gitleaks.toml", ".trivyignore.yaml")
 
 
@@ -56,8 +57,15 @@ class ConfigError(Exception):
     pass
 
 
+# Settings and instructions that agents load by themselves, in any folder.
+AGENT_FILES = re.compile(r"(^|/)(\.claude(/|$)|(claude|claude\.local|agents)\.md$|\.mcp\.json$)")
+
+
 def is_protected(path: str) -> bool:
-    return any(path == p or (p.endswith("/") and path.startswith(p)) for p in PROTECTED)
+    path = unicodedata.normalize("NFKC", path).casefold()  # macOS opens CLAUDE.md and claude.md as the same file
+    # "path + /" also catches a symlink that takes the place of a protected folder.
+    return bool(AGENT_FILES.search(path)) or any(
+        path == p.casefold() or (p.endswith("/") and (path + "/").startswith(p)) for p in PROTECTED)
 
 
 # --------------------------------------------------------------------------- config
@@ -94,7 +102,7 @@ def parse_config(text: str) -> dict:
         if in_modules:
             if value:
                 raise ConfigError(f"harness.yaml line {number}: put modules on indented lines below")
-        elif key in ("project", "tier", "coverage"):
+        elif key in ("project", "tier", "coverage", "merge"):
             cfg[key] = value
         else:
             raise ConfigError(f"harness.yaml line {number}: unknown setting {key!r}")
@@ -102,6 +110,8 @@ def parse_config(text: str) -> dict:
         raise ConfigError("harness.yaml: 'project' is required")
     if cfg.get("tier") not in TIERS:
         raise ConfigError(f"harness.yaml: 'tier' must be one of {', '.join(TIERS)}")
+    if cfg.setdefault("merge", "owner") not in ("owner", "auto"):
+        raise ConfigError("harness.yaml: 'merge' must be owner or auto")
     if not re.fullmatch(r"\d{1,3}", cfg.get("coverage", "")) or not 50 <= int(cfg["coverage"]) <= 100:
         raise ConfigError("harness.yaml: 'coverage' must be a whole number from 50 to 100")
     cfg["coverage"] = int(cfg["coverage"])

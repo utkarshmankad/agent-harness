@@ -221,16 +221,26 @@ class Guards(Project):
         self.fails("'tier' must be one of")
 
 
+class Protected(unittest.TestCase):
+    def test_agent_settings_and_gate_files(self):
+        for path in ("CLAUDE.md", "web/claude.md", ".claude", "a/.claude/x.json", ".mcp.json", "AGENTS.md", ".harness", ".GitHub/x",
+                     "Verify", "docs/constitution.md", ".harne\u017f\u017f/gate.py"):
+            self.assertTrue(gate.is_protected(path), path)
+        for path in ("src/verify", "docs/claude.md.txt", "src/agents.py", "plan.md", ".github.md", ".harness-notes"):
+            self.assertFalse(gate.is_protected(path), path)
+
+
 class Config(unittest.TestCase):
     def test_reads(self):
         cfg = gate.parse_config(CONFIG.format(tier="light", modules="  .: python # note\n  api/v1: java\n"))
         self.assertEqual(cfg["modules"], {".": "python", "api/v1": "java"})
+        self.assertEqual(cfg["merge"], "owner")  # nothing merges by itself unless the project says so
 
     def test_rejects(self):
         good = CONFIG.format(tier="standard", modules="")
         for bad in ("project: x\n", good + "  a: cobol\n", good + "  ../a: python\n", good + "skip_tests: true\n",
                     good.replace("80", "10"), good + "  a: python\n  a: java\n", good + "- list\n",
-                    good + "coverage: 60\n"):
+                    good + "coverage: 60\n", good + "merge: always\n"):
             with self.assertRaises(gate.ConfigError, msg=bad):
                 gate.parse_config(bad)
 

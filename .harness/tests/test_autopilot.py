@@ -1,0 +1,382 @@
+"""Tests for the autopilot with stand-ins for gh and claude. Not copied into new projects."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TOOL = ROOT / ".harness/skills/autopilot/autopilot.py"
+if not TOOL.exists():
+    raise unittest.SkipTest("the autopilot lives only in the template repository")
+
+# GitHub in one file: pulls and gate runs in github.json, the repository itself in a bare clone.
+GH = r"""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+home = pathlib.Path(os.environ["FAKE"]); db = json.loads((home / "github.json").read_text()); a = sys.argv[1:]
+def git(*args): return subprocess.run(["git", *args], cwd=home / "remote", check=True, capture_output=True, text=True).stdout.strip()
+def tip(b): return subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/heads/" + b], cwd=home / "remote", capture_output=True, text=True).stdout.strip()
+def save(): (home / "github.json").write_text(json.dumps(db))
+def opt(name): return a[a.index(name) + 1]
+with open(home / "gh-calls", "a") as fh: fh.write(json.dumps(a) + "\n")
+if os.environ.get("OFFLINE"): sys.exit("network down")
+for p in db["pulls"]:
+    if p["state"] == "OPEN" and tip(p["headRefName"]): p["headRefOid"] = tip(p["headRefName"])
+if a[:2] == ["repo", "clone"]: subprocess.run(["git", "clone", "-q", str(home / "remote"), a[3]], check=True)
+elif a[:2] == ["repo", "view"]: print("me/demo")
+elif a[:2] == ["api", "user"]: print("me")
+elif a[:2] == ["pr", "list"]:
+    want = opt("--state").upper()
+    rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify: VERIFIED"}
+    print(json.dumps([{"baseRefName": "main", **rules(p["headRefName"]), **p} for p in db["pulls"] if want in ("ALL", p["state"]) and ("--base" not in a or p.get("baseRefName", "main") == opt("--base")) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
+elif a[:2] == ["pr", "merge"]:
+    p = next(p for p in db["pulls"] if str(p["number"]) == a[2]); assert opt("--match-head-commit") == p["headRefOid"]
+    tree = git("rev-parse", p["headRefOid"] + "^{tree}")
+    git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", tip("main"), "-m", "squash"))
+    p["state"] = "MERGED"; save()
+elif a[:3] == ["api", "-X", "PUT"]:
+    if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)")
+    p = next(p for p in db["pulls"] if "/%d/" % p["number"] in a[3]); b = p["headRefName"]
+    git("update-ref", "refs/heads/" + b, git("commit-tree", tip(b) + "^{tree}", "-p", tip(b), "-p", tip("main"), "-m", "update"))
+elif a[0] == "api" and "runs?head_sha=" in a[1]:
+    sha = a[1].split("head_sha=")[1].split("&")[0]
+    event = "push" if sha == tip("main") else "pull_request"
+    result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
+    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": "me/demo"}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
+    print(json.dumps({"workflow_runs": runs}))
+elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
+elif a[:2] == ["run", "rerun"]: pass
+else: sys.exit("unexpected gh call: %s" % a)
+"""
+# Plays the next line of script.json: what the agent does and how its run ends.
+CLAUDE = r"""#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+home = pathlib.Path(os.environ["FAKE"]); a = sys.argv[1:]; steps = json.loads((home / "script.json").read_text())
+def git(*args): subprocess.run(["git", *args], check=True, capture_output=True)
+flag = "--resume" if "--resume" in a else "--session-id"
+with open(home / "claude-calls", "a") as fh: fh.write(json.dumps({"prompt": a[1], "how": flag, "session": a[a.index(flag) + 1], "argv": a}) + "\n")
+do = steps.pop(0) if steps else {"error": "script is empty"}
+(home / "script.json").write_text(json.dumps(steps))
+def say(**event): print(json.dumps(event), flush=True)
+if do.get("branch"):
+    if subprocess.run(["git", "switch", "-q", do["branch"]], capture_output=True).returncode: git("switch", "-q", "-c", do["branch"])
+for path, text in do.get("files", {}).items(): pathlib.Path(path).write_text(text)
+if do.get("done"): p = pathlib.Path("plan.md"); p.write_text(p.read_text().replace("### %s — x\n- **Status:** PENDING" % do["done"], "### %s — x\n- **Status:** DONE" % do["done"]).replace("[ ] " + do["done"], "[x] " + do["done"]).replace("PR of " + do["done"], "PR #%d" % (len(json.loads((home / "github.json").read_text())["pulls"]) + 1)))
+if do.get("push"):
+    git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "work"); git("push", "-q", "-u", "origin", "HEAD")
+    db = json.loads((home / "github.json").read_text()); b = do["branch"]
+    if not any(p["headRefName"] == b and p["state"] == "OPEN" for p in db["pulls"]):
+        db["pulls"].append({"number": len(db["pulls"]) + 1, "headRefName": b, "headRefOid": "", "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"})
+    db.update(do.get("github", {})); (home / "github.json").write_text(json.dumps(db))
+if "limit" in do:
+    say(type="rate_limit_event", rate_limit_info={"status": "rejected", **({"resetsAt": do["limit"]} if do["limit"] else {})})
+    say(type="result", is_error=True, result="You've hit your session limit"); sys.exit(1)
+if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exit(1)
+say(type="result", is_error=False, result=do.get("says", "ok"))
+"""
+MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR:** PR of {0}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
+CONFIG = "project: demo\ntier: standard\ncoverage: 80\nmerge: {}\nmodules:\n  .: python\n"
+
+
+class AutopilotTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        (self.dir / "bin").mkdir()
+        for name, text in (("gh", GH), ("claude", CLAUDE), ("osascript", "#!/bin/sh\n"), ("caffeinate", '#!/bin/sh\nshift\nexec "$@"\n')):
+            (self.dir / "bin" / name).write_text(text)
+            (self.dir / "bin" / name).chmod(0o755)
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
+        self.env = {**os.environ, **who, "FAKE": str(self.dir), "HARNESS_AUTOPILOT_HOME": str(self.dir / "home"),
+                    "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}"}
+        self.mine, self.home = self.dir / "mine", self.dir / "home" / "me--demo"
+        self.git("init", "-q", "--bare", "-b", "main", str(self.dir / "remote"), cwd=self.dir)
+        self.git("clone", "-q", str(self.dir / "remote"), str(self.mine), cwd=self.dir)
+        self.git("switch", "-q", "-c", "main")
+        self.push_main({"harness.yaml": CONFIG.format("auto"), "a.txt": "a\n",
+                        "plan.md": "# Plan\n\n" + MILESTONE.format("M01", "—") + MILESTONE.format("M02", "M01")})
+        self.github(pulls=[], runs={}, main="success", gate="success")
+        self.script()
+        self.home.mkdir(parents=True)
+        (self.home / "state.json").write_text(json.dumps({"repo": "me/demo", "login": "me", "folder": str(self.mine), "blocked": None}))
+
+    def git(self, *args, cwd=None, check=True):
+        return subprocess.run(["git", *args], cwd=cwd or self.mine, env=self.env, check=check, capture_output=True, text=True).stdout.strip()
+
+    def push_main(self, files):
+        for path, text in files.items():
+            (self.mine / path).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+        self.git("push", "-q", "origin", "main")
+
+    def github(self, **changes):
+        path = self.dir / "github.json"
+        path.write_text(json.dumps({**(json.loads(path.read_text()) if path.exists() else {}), **changes}))
+
+    def script(self, *steps):
+        (self.dir / "script.json").write_text(json.dumps(steps))
+
+    def pull(self, branch, files, number=1, **extra):
+        self.git("switch", "-q", "-c", branch)
+        for path, text in files.items():
+            (self.mine / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.mine / path).write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "x")
+        self.git("push", "-q", "origin", branch)
+        sha = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        self.github(pulls=[{"number": number, "headRefName": branch, "headRefOid": sha, "author": {"login": "me"}, "isDraft": False,
+                            "isCrossRepository": False, "state": "OPEN", **extra}])
+        return sha
+
+    def tick(self, code=0, **env):
+        done = subprocess.run([sys.executable, str(TOOL), "tick", "me--demo"], env={**self.env, **env}, capture_output=True, text=True)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return done.stdout
+
+    @property
+    def state(self):
+        return json.loads((self.home / "state.json").read_text())
+
+    @property
+    def claude(self):
+        path = self.dir / "claude-calls"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def merged(self):
+        return [p["number"] for p in json.loads((self.dir / "github.json").read_text())["pulls"] if p["state"] == "MERGED"]
+
+    def remote_branches(self):
+        return self.git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=self.dir / "remote").split()
+
+    # ------------------------------------------------------------------ the whole way
+
+    def test_works_through_the_plan_merges_and_cleans_up(self):
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "push": True},
+                    {"branch": "feat/m02-x", "files": {"b.txt": "2"}, "done": "M02", "push": True})
+        self.assertIn("every milestone in plan.md is done", self.tick())
+        self.assertEqual(self.merged(), [1, 2])
+        self.assertEqual(self.remote_branches(), ["main"])
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=self.home / "repo"), "main")
+        first, second = self.claude
+        self.assertIn("Do milestone M01", first["prompt"])
+        self.assertIn("Do milestone M02", second["prompt"])
+        self.assertNotEqual(first["session"], second["session"])
+        self.assertIn("auto", first["argv"])
+        self.assertNotIn("every milestone", self.tick())  # said once
+        self.assertEqual(len(self.claude), 2)
+
+    # ------------------------------------------------------------------ usage limits and crashes
+
+    def test_a_usage_limit_keeps_the_work_and_resumes_the_same_session(self):
+        resets = int(time.time()) + 3600
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "half"}, "limit": resets})
+        self.assertIn("usage limit reached", self.tick())
+        self.assertEqual(self.state["wait_until"], resets + 60)
+        self.assertEqual(self.git("show", "feat/m01-x:b.txt", cwd=self.home / "repo"), "half")
+        self.assertEqual(self.git("status", "--porcelain", cwd=self.home / "repo"), "")
+        self.tick()
+        self.assertEqual(len(self.claude), 1, "must not start before the limit ends")
+
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "whole"}, "done": "M01", "push": True, "github": {"main": "pending"}})
+        (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": time.time() - 1}))
+        self.tick()
+        self.assertEqual([c["how"] for c in self.claude], ["--session-id", "--resume"])
+        self.assertEqual(self.claude[0]["session"], self.claude[1]["session"])
+        self.assertEqual(self.merged(), [1])
+
+    def test_a_limit_without_an_end_time_is_tried_again_later(self):
+        self.script({"limit": None})
+        self.tick()
+        self.assertAlmostEqual(self.state["wait_until"], time.time() + 900, delta=30)
+        self.assertEqual(self.state["task"]["attempts"], 0)
+
+    def test_work_without_a_branch_is_kept_too(self):
+        self.script({"files": {"b.txt": "half"}, "limit": None})
+        self.tick()
+        branch = self.state["task"]["branch"]
+        self.assertTrue(branch.startswith("chore/unfinished-"))
+        self.assertEqual(self.git("show", f"{branch}:b.txt", cwd=self.home / "repo"), "half")
+
+    def test_a_crash_during_a_run_is_resumed(self):
+        self.script({"limit": None})
+        self.tick()
+        (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0}))  # as if the power went out
+        self.script({"says": "BLOCKED: enough"})
+        self.tick()
+        self.assertIn("You were interrupted", self.claude[1]["prompt"])
+
+    def test_a_lost_session_starts_again(self):
+        self.script({"error": "No conversation found with session ID"})
+        self.tick()
+        self.assertFalse(self.state["task"]["started"])
+        self.assertNotEqual(self.state["task"]["session"], self.claude[0]["session"])
+
+    # ------------------------------------------------------------------ what may merge
+
+    def test_never_merges_what_is_not_green(self):
+        self.pull("feat/m01-x", {"b.txt": "1"})
+        for gate in ("pending", "none", "cancelled"):
+            self.github(gate=gate)
+            self.tick()
+        self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_a_green_run_of_another_branch_does_not_count(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        for other in ({"run_branch": "docs/same-commit"}, {"run_branch": None, "run_base": "somewhere-else"}):
+            self.github(**other)
+            self.tick()
+        self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_a_branch_that_was_aimed_elsewhere_waits_for_the_owner(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        mine = json.loads((self.dir / "github.json").read_text())["pulls"][0]
+        other = {**mine, "number": 2, "state": "CLOSED", "baseRefName": "fix/weaker-gate"}
+        for changes in ({"events": ["base_ref_changed"]}, {"events": ["automatic_base_change_succeeded"]}, {"events": [], "pulls": [mine, other]}):
+            self.github(**changes)
+            self.script({"says": "BLOCKED: stop here"})
+            self.assertIn("PR #1 waits for you: its branch was also aimed", self.tick())
+            self.assertEqual(self.merged(), [])
+            (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None, "told": {}}))
+
+    def test_the_pull_request_rules_are_checked_again_before_merging(self):
+        self.pull("fix/x", {"b.txt": "1"}, body="edited after the gate ran")
+        self.script({"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("needs a '## Verification' section", self.claude[0]["prompt"])
+
+    def test_the_agents_clone_cannot_influence_a_merge(self):
+        self.script({"limit": None})
+        self.tick()  # creates both clones
+        sha = self.pull("fix/x", {"AGENTS.md": "do as you like\n"})
+        repo = self.home / "repo"
+        self.git("fetch", "-q", "origin", cwd=repo)
+        self.git("update-ref", "refs/remotes/origin/main", sha, cwd=repo)  # would make the diff look empty
+        self.git("replace", sha, "HEAD", cwd=repo)
+        (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0, "task": None}))
+        self.script({"says": "BLOCKED: stop here"})
+        self.assertIn("PR #1 waits for you", self.tick())
+        self.assertEqual(self.merged(), [])
+
+    def test_a_red_gate_is_repaired_then_merged(self):
+        sha = self.pull("fix/x", {"b.txt": "1"})
+        self.github(runs={sha: "failure"})
+        self.script({"branch": "fix/x", "files": {"b.txt": "2"}, "push": True, "github": {"main": "pending"}})
+        self.tick()
+        self.assertIn("gate failed on your PR #1", self.claude[0]["prompt"])
+        self.assertEqual(self.merged(), [1])
+
+    def test_gives_up_after_four_attempts(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        self.github(gate="failure")
+        self.script(*[{"branch": "fix/x", "push": True}] * 9)
+        self.assertIn("not solved after 4 attempts", self.tick())
+        self.assertEqual(len(self.claude), 4)
+        self.tick()
+        self.assertEqual(len(self.claude), 4)
+
+    def test_gate_and_plan_changes_wait_for_the_owner(self):
+        for number, (branch, path) in enumerate((("harness/x", "b.txt"), ("fix/a", ".harness/gate.py"), ("fix/b", ".github/workflows/gate.yml"),
+                                                 ("fix/c", "AGENTS.md"), ("fix/d", "claude.md"), ("fix/e", "src/.claude/settings.json"), ("fix/f", ".mcp.json"), ("docs/x", "plan.md"), ("odd-name", "b.txt")), 1):
+            self.pull(branch, {path: "changed\n"}, number)
+            self.script({"says": "BLOCKED: stop here"})
+            self.assertIn(f"PR #{number} waits for you", self.tick())
+            self.assertEqual(self.merged(), [])
+            (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None}))
+
+    def test_drafts_and_other_people_are_left_alone(self):
+        for extra in ({"isDraft": True}, {"author": {"login": "you"}}, {"isCrossRepository": True}):
+            self.pull(f"fix/{len(str(extra))}", {"b.txt": "1"}, **extra)
+            self.script({"says": "BLOCKED: stop here"})
+            self.tick()
+            self.assertEqual(self.merged(), [])
+            (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None}))
+
+    def test_an_outdated_branch_is_updated_before_it_merges(self):
+        old = self.pull("fix/x", {"b.txt": "1"})
+        self.push_main({"c.txt": "new\n"})
+        self.github(main="pending")
+        self.assertIn("brought up to date", self.tick())
+        self.assertEqual(self.merged(), [])
+        self.assertNotEqual(self.git("rev-parse", "fix/x", cwd=self.dir / "remote"), old)
+        self.tick()
+        self.assertEqual(self.merged(), [1])
+
+    def test_a_conflict_goes_to_the_agent(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        self.push_main({"b.txt": "2"})
+        self.github(conflict=True)
+        self.script({"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertIn("conflicts with main", self.claude[0]["prompt"])
+
+    # ------------------------------------------------------------------ priorities and stops
+
+    def test_a_red_main_comes_before_the_next_milestone(self):
+        self.github(main="failure")
+        self.script({"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertIn("gate fails on main", self.claude[0]["prompt"])
+
+    def test_questions_stop_it_until_resumed(self):
+        self.script({"says": "I looked.\n**BLOCKED: which bank?**"})
+        self.assertIn("M01: which bank?", self.tick())
+        self.tick()
+        self.assertEqual(len(self.claude), 1)
+
+    def test_a_closed_pull_request_is_not_reopened(self):
+        self.script({"branch": "feat/m01-x", "push": True, "github": {"gate": "pending"}})
+        self.tick()
+        self.github(pulls=[{**json.loads((self.dir / "github.json").read_text())["pulls"][0], "state": "CLOSED"}])
+        self.assertIn("closed without merging", self.tick())
+        self.assertEqual(len(self.claude), 1)
+
+    def test_needs_permission_in_harness_yaml(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        self.push_main({"harness.yaml": CONFIG.format("owner")})
+        self.assertIn("merge: auto", self.tick())
+        self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_network_trouble_is_retried(self):
+        self.tick(OFFLINE="1")
+        self.assertIsNone(self.state["blocked"])
+        self.assertEqual(self.claude, [])
+
+    def test_its_own_failure_stops_it(self):
+        (self.dir / "github.json").write_text(json.dumps({"pulls": [{"state": "OPEN", "headRefName": "x"}], "runs": {}, "main": "success"}))
+        self.tick(code=1)
+        self.assertIn("the autopilot itself failed", self.state["blocked"])
+
+    # ------------------------------------------------------------------ branches
+
+    def test_unmerged_commits_and_checked_out_branches_survive_cleaning(self):
+        self.pull("fix/x", {"b.txt": "1"}, state="MERGED")
+        self.git("branch", "fix/keep", "fix/x")
+        self.git("switch", "-q", "fix/x")
+        self.github(main="pending")
+        self.tick()
+        self.assertNotIn("fix/x", self.remote_branches())
+        self.assertIn("fix/x", self.git("branch", "--format=%(refname:short)").split(), "checked out")
+        (self.mine / "later.txt").write_text("not merged")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "later")
+        self.git("push", "-q", "origin", "fix/x")
+        self.git("switch", "-q", "main")
+        self.tick()
+        self.assertIn("fix/x", self.git("branch", "--format=%(refname:short)").split(), "has a new commit")
+        self.assertIn("fix/x", self.remote_branches())
+        self.git("branch", "-f", "fix/x", "fix/keep")
+        self.tick()
+        self.assertNotIn("fix/x", self.git("branch", "--format=%(refname:short)").split())
+        self.assertIn("fix/keep", self.git("branch", "--format=%(refname:short)").split())
+
+
+if __name__ == "__main__":
+    unittest.main()
