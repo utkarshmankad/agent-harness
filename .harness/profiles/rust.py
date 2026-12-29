@@ -247,7 +247,8 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
-            if not is_test(path) and re.match(r"\s*cfg\b.*\bnot\s*\([^)]*\bdebug_assertions\b", inside, re.S) and line_at(text, match.start()) not in test_lines(source):
+            if not is_test(path) and re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bnot\b", inside) and "debug_assertions" in inside \
+                    and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and line_at(text, match.start()) not in test_lines(source):
                 errors.append(f"{where}: this code exists only in the release build, where nothing checks it; use if cfg!(debug_assertions) instead")
             if re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bclippy\b(?!\s*::)", inside):
                 errors.append(f"{where}: cfg(clippy) shows Clippy other code than the compiler")

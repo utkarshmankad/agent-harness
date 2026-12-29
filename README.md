@@ -100,7 +100,7 @@ The gate does not trust a project's settings to say what was checked.
 - code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result
 - a named exception on one line that is not justified
 - a weak reason after `Behaviour unchanged because:`, or a test change that has nothing to do with the code change
-- Rust code that only one of the two builds contains, when it is hidden in a more complicated `cfg`
+- Rust code that only one of the two builds contains, when a build script decides it
 - examples in the documentation of a Rust program: Cargo runs them only for libraries
 
 ## Autopilot

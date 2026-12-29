@@ -140,6 +140,20 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
         self.assertEqual(found, [(3, 1, None), (4, 4, "plain"), (5, 13, None), (6, 1, None), (9, 4, "two"), (10, 1, "typed"), (10, 42, None),
                                  (15, 0, None), (17, 1, None), (17, 20, "own")])
 
+    def test_rust_code_for_one_build(self):
+        rust, folder = gate.PROFILES["rust"], Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "src").mkdir()
+        code = "fn f() {}\n"
+        for text, fine in (("#[cfg(not(debug_assertions))]\n" + code, False), ("#[cfg(not(all(any(), debug_assertions)))]\n" + code, False),
+                           ("#[cfg(all(unix, not(any(test, debug_assertions))))]\n" + code, False), ("#![cfg(not(debug_assertions))]\n" + code, False),
+                           ('#[cfg_attr(not(debug_assertions), path = "other.rs")]\nmod a;\n', False),
+                           ('#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]\n' + code, True),
+                           ("#[cfg(debug_assertions)]\n" + code, True), ("#[cfg(not(windows))]\n" + code, True), ("fn g() -> bool {\n    !cfg!(debug_assertions)\n}\n", True),
+                           ("#[cfg(test)]\nmod tests {\n    #[cfg(not(debug_assertions))]\n    #[test]\n    fn t() {}\n}\n", True)):
+            (folder / "src/lib.rs").write_text(text)
+            self.assertEqual(not rust.check_suppressions(folder, ["src/lib.rs"], set(), set()), fine, text)
+
     def test_java_suppressions(self):
         java, folder = gate.PROFILES["java"], Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
