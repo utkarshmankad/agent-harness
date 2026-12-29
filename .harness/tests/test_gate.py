@@ -471,6 +471,39 @@ class RustCoverage(unittest.TestCase):
         self.assertIn("not allowed", errors[0])
 
 
+class RustSettings(unittest.TestCase):
+    """Files with which a pull request could replace the tools that judge it. HARNESS_E2E=rust shows the effect."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "tools/app").mkdir(parents=True)
+
+    def found(self):
+        return " ".join(gate.PROFILES["rust"].check_settings(self.root, self.root / "tools/app"))
+
+    def test_refused_in_the_module_and_above_it(self):
+        for path in ("tools/app/.cargo/config.toml", "tools/app/.cargo/config", "tools/.cargo/config.toml", ".cargo/config.toml",
+                     "tools/app/rust-toolchain", "rust-toolchain"):
+            (self.root / path).parent.mkdir(exist_ok=True)
+            (self.root / path).write_text("")
+            self.assertIn(f"{path}: ", self.found())
+            (self.root / path).unlink()
+        self.assertEqual(self.found(), "")
+
+    def test_a_link_is_refused_too(self):
+        (self.root / "innocent").mkdir()
+        (self.root / "innocent/config.toml").write_text("")
+        (self.root / "tools/app/.cargo").symlink_to(self.root / "innocent")
+        self.assertIn("tools/app/.cargo/config.toml", self.found())
+
+    def test_other_folders_and_the_pinned_toolchain_are_fine(self):
+        (self.root / "tools/app/rust-toolchain.toml").write_text("")
+        (self.root / "docs/.cargo").mkdir(parents=True)
+        (self.root / "docs/.cargo/config.toml").write_text("")  # Cargo looks only in the folder and above it
+        self.assertEqual(self.found(), "")
+
+
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
 class RealPython(Project):
     real_scanners = True
@@ -645,6 +678,8 @@ class RealRust(Project):
         planted("src/lib.rs", good.replace("        return -1;\n    }\n    1\n", "        return -1;\n    }\n    return 1;\n"),
                 "FAIL  rust .: lint")
         planted("stray.rs", "fn main() {}\n", "otherwise Cargo ignores it")
+        planted(".cargo/config.toml", '[alias]\nfmt = "check"\n', ".cargo/config.toml: ")
+        planted("rust-toolchain", "stable\n", "rust-toolchain: ")
         if measured:
             planted("src/lib.rs", "pub fn unused(a: i32) -> i32 {\n    let b = a + 1;\n    b * 2\n}\n\n" + good, "line coverage")
             planted("src/dead.rs", "pub fn dead() -> i32 {\n    7\n}\n", "src/dead.rs: not in the coverage report")

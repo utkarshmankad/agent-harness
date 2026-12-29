@@ -43,4 +43,4 @@ Each folder under `modules` in `harness.yaml` uses one stack. Unlisted code fail
 - **python:** code in `src/`, tests in `tests/`, a `dev` extra in `pyproject.toml`.
 - **java:** Maven, `src/main/java` and `src/test/java`, formatted with google-java-format. Classes named `*IT` need the failsafe plugin.
 - **javascript** (and TypeScript): npm with a committed `package-lock.json`, ESLint, Vitest with `@vitest/coverage-v8`, `strict` TypeScript. Code in `src/`, tests in `tests/` or as `src/**/*.test.ts`.
-- **rust:** committed `Cargo.lock`, and a `rust-toolchain.toml` that pins an exact version with `clippy`, `rustfmt` and `llvm-tools`.
+- **rust:** committed `Cargo.lock`, and a `rust-toolchain.toml` that pins an exact version with `clippy`, `rustfmt` and `llvm-tools`. No `.cargo/config.toml` and no `rust-toolchain` file: they can replace the tools that check the code.
