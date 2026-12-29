@@ -66,7 +66,7 @@ def changes_release(args: list) -> bool:
 
 def pushes_tag(tokens: list, rest: list) -> bool:
     """Git also accepts shortened options such as --tag, and settings that push more than what is named."""
-    if any(len(t) > 3 and ("--tags".startswith(t) or "--follow-tags".startswith(t)) for t in rest):
+    if any(len(t) > 2 and ("--tags".startswith(t) or "--follow-tags".startswith(t)) for t in rest):
         return True
     if any(re.match(r"(-c|--config-env=?)?(push|remote)\.", t, re.I) for t in tokens[1:]):
         return True
@@ -114,7 +114,7 @@ def check_bash(command: str, root: str, on: str) -> str:
                     return "Never push to main. Create a branch and open a PR."
                 if pushes_tag(tokens, rest):
                     return "A version tag starts a release, so only the owner pushes one."
-                if any(len(f) > 3 and any(o.startswith(f) for o in ("--all", "--mirror", "--branches")) for f in flags):
+                if any(len(f) > 2 and any(o.startswith(f) for o in ("--all", "--mirror", "--branches")) for f in flags):
                     return "Push one branch at a time."
                 if any(f in ("-f", "--force") for f in flags) or any(t.startswith("+") for t in rest):
                     return "Use --force-with-lease, on your own branch only."

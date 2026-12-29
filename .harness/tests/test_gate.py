@@ -509,7 +509,7 @@ class Hook(Project):
                         "gh api graphql -f query='mutation {\n  createRef(input: {}) { x }\n}'", "bash -c 'gh release create v1'", "env -i gh release new v1",
                         "if true; then gh release create v1; fi", "timeout 9 gh release edit v1", "gh \\\n  release \\\n  create v1",
                         "gh api 'repos/a/b/releases?x=1&y=2' -X POST", "bash -c 'git push origin v1.2.3'", "timeout 9 git push --tags",
-                        "git push --mirr origin", "git push --al origin", "git push --branches origin"):
+                        "git push --m origin", "git push --b origin", "git push --t origin", "git push --mirr origin", "git push --al origin", "git push --branches origin"):
             for on in ("feat/m01-x", "harness/x"):
                 self.assertEqual(self.ask("Bash", on=on, command=command), 2, command)
         for command in ("gh release view v1.2.3", "gh release list -R a/b", "gh release download v1", "gh api repos/a/b/releases", "gh release --help",
