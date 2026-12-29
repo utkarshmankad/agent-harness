@@ -278,12 +278,13 @@ class Autopilot:
 
     def aimed_elsewhere(self, number: int, branch: str) -> bool:
         """GitHub lists a run under a pull request's current target, not the one it ran against. The target's gate.yml
-        decides what ran, so a branch that ever had another target cannot be trusted to have passed main's gate."""
+        decides what ran, so a branch that ever had another target cannot be trusted to have passed main's gate.
+        GitHub has several events for a changed target, some automatic, so any event about a base counts."""
         pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "all", "--head", branch, "--limit", "100",
                                 "--json", "number,baseRefName"]).stdout)
         events = run(["gh", "api", "--paginate", f"repos/{self.repo}/issues/{number}/events?per_page=100", "--jq",
                       ".[].event"]).stdout.split()
-        return any(p["baseRefName"] != "main" for p in pulls) or "base_ref_changed" in events
+        return any(p["baseRefName"] != "main" for p in pulls) or any("base" in e for e in events)
 
     def leave_to_owner(self, number: int, branch: str, sha: str, reason: str) -> bool:
         """Say it once for each commit. True when the current task cannot continue without this pull request."""

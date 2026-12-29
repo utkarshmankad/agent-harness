@@ -238,7 +238,7 @@ class AutopilotTest(unittest.TestCase):
         self.pull("fix/x", {"b.txt": "1"})
         mine = json.loads((self.dir / "github.json").read_text())["pulls"][0]
         other = {**mine, "number": 2, "state": "CLOSED", "baseRefName": "fix/weaker-gate"}
-        for changes in ({"events": ["base_ref_changed"]}, {"events": [], "pulls": [mine, other]}):
+        for changes in ({"events": ["base_ref_changed"]}, {"events": ["automatic_base_change_succeeded"]}, {"events": [], "pulls": [mine, other]}):
             self.github(**changes)
             self.script({"says": "BLOCKED: stop here"})
             self.assertIn("PR #1 waits for you: its branch was also aimed", self.tick())
