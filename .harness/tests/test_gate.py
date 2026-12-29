@@ -325,7 +325,7 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(self.judge(changed=rust, inline_tests=True), [])
         pattern = gate.PROFILES["rust"].INLINE_TEST
         for line, expected in (("+    #[test]", True), ("+#[tokio::test]", True), ("+        assert_eq!(a, b);", True),
-                               ("+    let test = 1;", False), ("     #[test]", False)):
+                               ("+    let test = 1;", False), ("     #[test]", False), ("-    #[test]", False)):
             self.assertEqual(bool(re.search(pattern, line, re.M)), expected, line)
 
     def test_evidence_is_required(self):

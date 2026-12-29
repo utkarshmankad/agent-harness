@@ -155,7 +155,10 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
                            ("#[cfg(test)]\nmod tests {\n} #[cfg(not(debug_assertions))] fn f() {}\n", False),
                            ('#[path = "\\u{2e}./x.rs"]\nmod a;\n', False), ('#[path = "x.txt"]\nmod a;\n', False), ('#[path = "../build.rs"]\nmod a;\n', False),
                            ('#[path = "b/x.rs"]\nmod a;\n', True), ('include!("x.txt");\n', False), ('include!(concat!("a", ".rs"));\n', False), ('include!("a.rs");\n', True),
-                           ('include!(concat!(env!("OUT_DIR"), "/a.rs"));\n', True), ('const A: &str = include_str!("x.txt");\n', True),
+                           ('include!(concat!(env!("OUT_DIR"), "/a.rs"));\n', True), ('include!(concat!(env!("OUT_DIR"), "/../../a.txt"));\n', False),
+                           ('include!("x.txt" /* env!("OUT_DIR") */);\n', False), ('include!(/* why */ "a.rs");\n', True),
+                           ('#[path = "x.txt" /* path = "a.rs" */]\nmod a;\n', False), ('#[path /* = "a.rs" */ = "x.txt"]\nmod a;\n', False),
+                           ('#[cfg_attr(unix, path = "a.rs", path = "x.txt")]\nmod a;\n', False), ('#[cfg_attr(unix, serde(path = "x"))]\nstruct A;\n', True), ('const A: &str = include_str!("x.txt");\n', True),
                            ("#[cfg(debug_assertions)]\n" + code, True), ("#[cfg(not(windows))]\n" + code, True), ("fn g() -> bool {\n    !cfg!(debug_assertions)\n}\n", True),
                            ("#[cfg(test)]\nmod tests {\n    #[cfg(not(debug_assertions))]\n    #[test]\n    fn t() {}\n}\n", True)):
             (folder / "src/lib.rs").write_text(text)
@@ -320,6 +323,8 @@ class RealRustBypasses(Bypasses):
                                  "    #[cfg(not(any()))]\n    #[test]\n")}, "tests::negative never ran"),
             "product-in-tests": ({"src/lib.rs": '#[path = "../tests/common/hidden.rs"]\npub mod hidden;\n' + self.LIB,
                                   "tests/common/hidden.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n"}, "tests/common/hidden.rs: the product uses this file"),
+            "product-in-build-script": ({"Cargo.toml": cargo % 'build = false\n[[bin]]\nname = "tool"\npath = "build.rs"\n', "build.rs": "fn main() {}\n"},
+                                        "build.rs: the product uses this file"),
             "product-in-examples": ({"src/lib.rs": 'macro_rules! hide {\n    () => {\n        #[path = "../examples/shown.rs"]\n        pub mod hidden;\n    };\n}\nhide!();\n' + self.LIB,
                                      "examples/shown.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n\nfn main() {}\n"}, "examples/shown.rs: the product uses this file"),
             "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),

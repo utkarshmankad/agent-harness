@@ -13,7 +13,7 @@ from common import (Run, check_dependencies, closing, fingerprint, judge_coverag
 EXTENSIONS = (".rs",)
 ECOSYSTEM = "cargo"  # its name in .github/dependabot.yml
 MANIFESTS = r"Cargo\.(toml|lock)|rust-toolchain\.toml"  # what Dependabot may change
-INLINE_TEST = r"^[+-].*(#\[([\w:]+::)?test\b|\bassert(_eq|_ne)?!)"
+INLINE_TEST = r"^[+].*(#\[([\w:]+::)?test\b|\bassert(_eq|_ne)?!)"
 LIBRARY = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 TOKEN = re.compile(r"""//[^\n]*|/\*|\b[bc]?r(?P<hashes>\#*)"|\b[bc]?"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"
                        |'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\\'\n])'""", re.S | re.X)
@@ -73,8 +73,8 @@ def read_lcov(text: str) -> dict:
     return files
 
 
-def plain(source: str) -> str:
-    """The source without the content of comments and strings, at the same positions."""
+def plain(source: str, strings: bool = False) -> str:
+    """The source without comments, and without strings unless asked for, at the same positions."""
     out, position = [], 0
     while True:
         match = TOKEN.search(source, position)
@@ -89,6 +89,10 @@ def plain(source: str) -> str:
         elif match.group("hashes") is not None:
             stop = source.find('"' + match.group("hashes"), end)
             end = len(source) if stop < 0 else stop + 1 + len(match.group("hashes"))
+        if strings and match.group(0)[0] != "/":
+            out.append(source[position:end])
+            position = end
+            continue
         out += [source[position:match.start()], re.sub(r"[^\n]", " ", source[match.start():end])]
         position = end
 
@@ -240,6 +244,8 @@ def read_lints(text: str) -> tuple:
 
 
 RUST_FILE = r'"(?!(?:[^"]*/)?build\.rs")[^"\\]*\.rs"'
+GENERATED = r'concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,\s*"/(?!\.\.)[^"\\/]*\.rs"\s*,?\s*\)'  # by a build script
+
 
 
 def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> list:
@@ -250,10 +256,10 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
         text = plain(source)
         errors += [f"{path}:{line_at(text, m.start())}: give #[test] no other name; the gate cannot follow it"
                    for m in re.finditer(r"\buse\b[^;]*\btest\s+as\s+\w+", text)]
-        blocks = test_blocks(text)
+        blocks, code = test_blocks(text), plain(source, strings=True)
         for match in re.finditer(r"\binclude!\s*[({\[]", text):
-            named = source[match.end():closing(text, match.end() - 1) - 1]
-            if not re.fullmatch(rf"\s*{RUST_FILE}\s*,?\s*", named) and not re.search(r'\benv!\s*\(\s*"OUT_DIR"', named):
+            named = code[match.end():closing(text, match.end() - 1) - 1]
+            if not re.fullmatch(rf"\s*(?:{RUST_FILE}|{GENERATED})\s*,?\s*", named):
                 errors.append(f"{path}:{line_at(text, match.start())}: include! needs the plain name of a .rs file")
         for match in ATTRIBUTE.finditer(text):
             end = closing(text, match.end() - 1)
@@ -268,7 +274,8 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
-            if re.match(r"\s*(cfg_attr\b.*,\s*)?path\s*=", inside, re.S) and not re.search(rf"\bpath\s*=\s*{RUST_FILE}", source[match.end():end - 1]):
+            named = [m.end() for m in re.finditer(r"(?:^|,)\s*path\s*=", inside)]
+            if any(not re.compile(rf"\s*{RUST_FILE}\s*[,)\]]").match(code, match.end() + at) for at in named):
                 errors.append(f"{where}: #[path] needs the plain name of a .rs file")
             if not never_ships(path) and re.match(r"\s*cfg(_attr\b|\b.*\bnot\b)", inside, re.S) and "debug_assertions" in inside \
                     and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and not any(a <= match.start() < b for a, b in blocks):
@@ -424,8 +431,10 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     errors += test_release(run, label, folder, everything, packages)
     shipped = run.output
     product, problems = product_files(run, label, folder, everything, packages)
+    targets = [(Path(t["src_path"]).resolve(), "custom-build" in t["kind"]) for p in packages for t in p["targets"]]
+    scripts = {path for path, script in targets if script} - {path for path, script in targets if not script}
     errors += problems + [f"{path}: the product uses this file, so it belongs in src/" for path in files
-                          if "/src/" not in "/" + path and path.rsplit("/", 1)[-1] != "build.rs" and (folder / path).resolve() in product]
+                          if "/src/" not in "/" + path and (folder / path).resolve() in product - scripts]
     errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))
     if not errors:  # and in each of the two builds, unless the test itself says #[cfg(debug_assertions)]
         errors += judge_ran(folder, files, packages, read_ran(output), " in the test build")
