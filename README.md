@@ -85,6 +85,7 @@ Every two minutes it does the first of these that applies:
 **What still waits for you.** You get a notification, and `status` says why:
 
 - pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.mcp.json` and the constitution, or that change the plan
+- pull requests whose branch was ever aimed at a branch other than `main`
 - a leaked secret, or a question only you can answer
 - a task that is not solved after 4 attempts, or a pull request you closed
 

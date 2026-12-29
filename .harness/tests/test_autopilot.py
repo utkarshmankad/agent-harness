@@ -32,7 +32,7 @@ elif a[:2] == ["api", "user"]: print("me")
 elif a[:2] == ["pr", "list"]:
     want = opt("--state").upper()
     rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify: VERIFIED"}
-    print(json.dumps([{**rules(p["headRefName"]), **p} for p in db["pulls"] if want in ("ALL", p["state"]) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
+    print(json.dumps([{"baseRefName": "main", **rules(p["headRefName"]), **p} for p in db["pulls"] if want in ("ALL", p["state"]) and ("--base" not in a or p.get("baseRefName", "main") == opt("--base")) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
 elif a[:2] == ["pr", "merge"]:
     p = next(p for p in db["pulls"] if str(p["number"]) == a[2]); assert opt("--match-head-commit") == p["headRefOid"]
     tree = git("rev-parse", p["headRefOid"] + "^{tree}")
@@ -48,6 +48,7 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
     runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": "me/demo"}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
     print(json.dumps({"workflow_runs": runs}))
+elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
 else: sys.exit("unexpected gh call: %s" % a)
 """
@@ -232,6 +233,17 @@ class AutopilotTest(unittest.TestCase):
             self.github(**other)
             self.tick()
         self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_a_branch_that_was_aimed_elsewhere_waits_for_the_owner(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        mine = json.loads((self.dir / "github.json").read_text())["pulls"][0]
+        other = {**mine, "number": 2, "state": "CLOSED", "baseRefName": "fix/weaker-gate"}
+        for changes in ({"events": ["base_ref_changed"]}, {"events": [], "pulls": [mine, other]}):
+            self.github(**changes)
+            self.script({"says": "BLOCKED: stop here"})
+            self.assertIn("PR #1 waits for you: its branch was also aimed", self.tick())
+            self.assertEqual(self.merged(), [])
+            (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None, "told": {}}))
 
     def test_the_pull_request_rules_are_checked_again_before_merging(self):
         self.pull("fix/x", {"b.txt": "1"}, body="edited after the gate ran")

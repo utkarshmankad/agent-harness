@@ -237,12 +237,7 @@ class Autopilot:
             changed = [p for p in self.git("diff", "--name-only", "--no-renames", "-z", f"origin/main...{sha}").split("\0") if p]
             reason = held(branch, changed)
             if reason:
-                if self.state.setdefault("told", {}).get(str(number)) != sha:
-                    self.state["told"][str(number)] = sha
-                    self.save()
-                    self.tell_owner(f"PR #{number} waits for you: {reason}")
-                task = self.state.get("task")
-                waiting |= bool(task and task.get("branch") == branch)
+                waiting |= self.leave_to_owner(number, branch, sha, reason)
                 continue
             if not self.is_ancestor("origin/main", sha):
                 done = run(["gh", "api", "-X", "PUT", f"repos/{self.repo}/pulls/{number}/update-branch",
@@ -257,6 +252,9 @@ class Autopilot:
                     f"PR #{number} (branch {branch}) conflicts with main. Merge origin/main into it, resolve the conflicts "
                     "without losing either side, run ./verify and push."))
             verdict, run_id = self.gate_run(sha, branch, number)
+            if verdict == "passed" and self.aimed_elsewhere(number, branch):
+                waiting |= self.leave_to_owner(number, branch, sha, "its branch was also aimed at a branch other than main")
+                continue
             if verdict == "passed":
                 # The title and description can change after the run, so apply the pull request rules once more.
                 errors = gate.judge_pr(
@@ -277,6 +275,24 @@ class Autopilot:
                 run(["gh", "run", "rerun", run_id, "-R", self.repo])
             waiting = True
         return False if waiting else None
+
+    def aimed_elsewhere(self, number: int, branch: str) -> bool:
+        """GitHub lists a run under a pull request's current target, not the one it ran against. The target's gate.yml
+        decides what ran, so a branch that ever had another target cannot be trusted to have passed main's gate."""
+        pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "all", "--head", branch, "--limit", "100",
+                                "--json", "number,baseRefName"]).stdout)
+        events = run(["gh", "api", "--paginate", f"repos/{self.repo}/issues/{number}/events?per_page=100", "--jq",
+                      ".[].event"]).stdout.split()
+        return any(p["baseRefName"] != "main" for p in pulls) or "base_ref_changed" in events
+
+    def leave_to_owner(self, number: int, branch: str, sha: str, reason: str) -> bool:
+        """Say it once for each commit. True when the current task cannot continue without this pull request."""
+        if self.state.setdefault("told", {}).get(str(number)) != sha:
+            self.state["told"][str(number)] = sha
+            self.save()
+            self.tell_owner(f"PR #{number} waits for you: {reason}")
+        task = self.state.get("task")
+        return bool(task and task.get("branch") == branch)
 
     # ------------------------------------------------------------------ the agent
 
