@@ -7,12 +7,13 @@ import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from common import (Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran, owned_files,
+from common import (HARNESS, Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran, owned_files,
                     read_junit, scanner)
 
 EXTENSIONS = (".java",)
 JACOCO = "org.jacoco:jacoco-maven-plugin:0.8.16"
 SPOTBUGS = "com.github.spotbugs:spotbugs-maven-plugin:4.10.5.0"
+PATTERNS = HARNESS / "profiles" / "spotbugs-patterns.txt"  # every bug pattern of that version, from its findbugs.xml
 HELP = "org.apache.maven.plugins:maven-help-plugin:3.5.1"
 # What a project may set for SpotBugs: only what finds more, or changes how it runs. Anything else could hide a finding.
 SPOTBUGS_SETTINGS = {"effort": {"max"}, "threshold": {"low", "medium", "default"}, **dict.fromkeys((
@@ -131,13 +132,17 @@ def check_bug_settings(run: Run, label: str, folder: Path, maven: str, paths: li
             allowed = SPOTBUGS_SETTINGS.get(item.tag, set())
             if allowed is not None and (item.text or "").strip().lower() not in allowed:
                 errors.append(f"pom.xml: the SpotBugs setting <{item.tag}> could hide a finding")
+    known = set(PATTERNS.read_text(encoding="utf-8").split())
     for path in paths:
         source = (run.root / path).read_text(encoding="utf-8")
         text = blank(source, TOKEN)
         for match in re.finditer(r"@(?:\w+\s*\.\s*)*SuppressFBWarnings\b\s*(\()?", text):
             inside = source[match.end():closing(text, match.start(1)) - 1] if match.group(1) else ""
             inside = re.sub(r'\bjustification\s*=\s*"(?:\\.|[^"\\])*"(?:\s*\+\s*"(?:\\.|[^"\\])*")*', "", inside)
-            if not re.fullmatch(r'[\s,]*(?:value\s*=\s*)?\{?(?:\s*"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"\s*,?)+\s*\}?[\s,]*', inside):
+            exact = re.search(r"\bmatchType\s*=\s*(?:\w+\s*\.\s*)*EXACT\b", inside)  # for the patterns of a plugin
+            inside = inside.replace(exact.group(0), "") if exact else inside
+            values = re.fullmatch(r'[\s,]*(?:value\s*=\s*)?\{?((?:\s*"\w+"\s*,?)+)\s*\}?[\s,]*', inside)
+            if not values or not (exact or set(re.findall(r"\w+", values.group(1))) <= known):
                 errors.append(f"{path}:{line_at(source, match.start())}: @SuppressFBWarnings must name the full bug pattern")
     return list(dict.fromkeys(errors))
 

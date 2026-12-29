@@ -318,6 +318,12 @@ class RealJavaBypasses(Bypasses):
                     "<testExclude>**/Planted*</testExclude></testExcludes></configuration></plugin>")
         managed = ("<build><pluginManagement><plugins><plugin><groupId>com.github.spotbugs</groupId><artifactId>spotbugs-maven-plugin</artifactId>"
                    "<configuration><maxAllowedViolations>9</maxAllowedViolations></configuration></plugin></plugins></pluginManagement><plugins>")
+        annotations = POM.replace("<dependencies>", "<dependencies><dependency><groupId>com.github.spotbugs</groupId><artifactId>spotbugs-annotations"
+                                  "</artifactId><version>4.10.5</version><scope>provided</scope></dependency>")
+
+        def suppress(names):
+            return self.BUG.replace("public class", "import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;\n\npublic class").replace(
+                "  public static", f'  @SuppressFBWarnings(\n      value = {{{names}}},\n      justification = "NP_ALWAYS_NULL")\n  public static')
         self.check({
             # tests that exist and never run
             "surefire-excludes": ({**planted, "pom.xml": self.surefire("<excludes><exclude>**/Planted*</exclude></excludes>")}, self.NEVER),
@@ -337,10 +343,9 @@ class RealJavaBypasses(Bypasses):
             "spotbugs-skip": ({**buggy, "pom.xml": self.spotbugs("<skip>true</skip>")}, "skip"),
             "spotbugs-skip-config": ({**buggy, ".mvn/maven.config": "-Dspotbugs.skip=true\n"}, "spotbugs.skip"),
             "spotbugs-skip-define": ({**buggy, ".mvn/maven.config": "--define\nspotbugs.skip=true\n"}, "spotbugs.skip"),
-            "suppress-everything": ({**buggy, "src/main/java/demo/Calc.java": self.BUG.replace("  public static", '  @SuppressFBWarnings(value = "N", justification = "NP_ALWAYS_NULL")\n  public static').replace(
-                "public class", "import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;\n\npublic class"),
-                "pom.xml": POM.replace("<dependencies>", "<dependencies><dependency><groupId>com.github.spotbugs</groupId><artifactId>spotbugs-annotations"
-                                       "</artifactId><version>4.10.5</version><scope>provided</scope></dependency>")}, "full bug pattern"),
+            "suppress-everything": ({**buggy, "src/main/java/demo/Calc.java": suppress('"N"'), "pom.xml": annotations}, "full bug pattern"),
+            "suppress-prefix": ({**buggy, "src/main/java/demo/Calc.java": suppress('"NP_ALWAYS"'),
+                                   "pom.xml": annotations}, "full bug pattern"),
             "spotbugs-only": ({**buggy, "pom.xml": self.spotbugs("<onlyAnalyze>demo.Nothing</onlyAnalyze>")}, "onlyAnalyze"),
             "spotbugs-lenient": ({**buggy, "pom.xml": self.spotbugs("<failOnError>false</failOnError>")}, "failOnError"),
             "spotbugs-managed": ({**buggy, "pom.xml": POM.replace("<build><plugins>", managed)}, "maxAllowedViolations"),
@@ -353,6 +358,7 @@ class RealJavaBypasses(Bypasses):
                 "<version>3.6.1</version>", "<version>3.6.1</version><configuration><trimStackTrace>false</trimStackTrace></configuration>"),
                 "src/main/java/demo/Shape.java": "package demo;\n\npublic interface Shape {\n  int area();\n}\n",
                 "src/main/java/demo/Limits.java": "package demo;\n\npublic final class Limits {\n  public static final int MAX = 9;\n\n  private Limits() {}\n}\n"}, None),
+            "ok-suppress": ({**buggy, "src/main/java/demo/Calc.java": suppress('"NP_ALWAYS_NULL"'), "pom.xml": annotations}, None),
             "ok-own-jacoco": ({"pom.xml": POM.replace("<build><plugins>", jacoco % "")}, None),
             "ok-tests": ({"src/test/java/demo/Base.java": self.HEAD + "\nabstract class Base {\n  abstract int n();\n\n  @Test\n  void shared() {\n"
                           "    assertEquals(1, Calc.sign(n()));\n  }\n}\n",
@@ -440,6 +446,12 @@ class RealJavaScriptBypasses(Bypasses):
                                 "    expect(sign(5)).toBe(9);\n  });\n}\n"}, "tests/planted.test.ts:9: a test never ran"),
             "same-title": ({"tests/planted.test.ts": self.HEAD + good + 'if (sign(5) > 5) {\n  test("ok", () => {\n'
                             "    expect(sign(5)).toBe(9);\n  });\n}\n"}, 'tests/planted.test.ts:8: "ok" never ran'),
+            "same-line": ({"tests/planted.test.ts": self.HEAD + 'test("ok", () => expect(sign(5)).toBe(1)); if (sign(5) > 5) test("planted", () => '
+                           "expect(sign(5)).toBe(9));\n"}, 'tests/planted.test.ts:4: "planted" never ran'),
+            "nested": ({"tests/planted.test.ts": self.HEAD + 'if (sign(5) > 5)\n  test("planted", () => expect(sign(5)).toBe(9));\n[1].forEach((n) => {\n'
+                        "  const run = test;\n  run(`t${n}`, () => expect(sign(5)).toBe(1));\n});\n"}, 'tests/planted.test.ts:5: "planted" never ran'),
+            "eslint-pattern-some": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
+                ', { rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "^[a-z]" }] } }')}, "varsIgnorePattern"),
             "eslint-pattern": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
                 ', { rules: { "@typescript-eslint/no-unused-vars": ["error", { varsIgnorePattern: "." }] } }')}, "varsIgnorePattern"),
             "eslint-processor": ({"src/calc.ts": unused, "eslint.config.js": eslint % (
@@ -447,7 +459,7 @@ class RealJavaScriptBypasses(Bypasses):
             "strict-hollow": ({**loose, "tsconfig.json": tsconfig(noImplicitAny=False)}, "noImplicitAny"),
             # legitimate
             "ok-settings": ({"eslint.config.js": eslint % ', { rules: { eqeqeq: "error", "no-console": "warn", '
-                             '"@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_" }] } }',
+                             '"@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "^_", varsIgnorePattern: "^[A-Z_]" }] } }',
                              "vitest.config.ts": self.vitest('environment: "node", testTimeout: 9000'),
                              "src/calc.ts": self.CALC + "// eslint-disable-next-line @typescript-eslint/no-unused-vars -- shows the shape\nconst unused = 1;\n"}, None),
             "ok-tests": ({"tests/shared.ts": 'import { expect, test } from "vitest";\nimport { sign } from "../src/calc.js";\n\n'

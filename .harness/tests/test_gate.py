@@ -435,6 +435,18 @@ class JavaReports(Project):
         self.write("src/main/java/A.java", "class A {} // BROKEN\n")
         self.fails("FAIL  java .: format")
 
+    def test_maven_settings_above_the_module(self):
+        self.java(3, 0, 0, 90, 10)
+        self.configure("  app: java\n")
+        (self.dir / "app").mkdir()
+        for name in ("pom.xml", "src", "mvnw"):
+            (self.dir / name).rename(self.dir / "app" / name)
+        self.passes()
+        for path in (".mvn/maven.config", ".mvn/jvm.config", "app/.mvn/maven.config"):
+            self.write(path, "--define\nspotbugs.skip=true\n")
+            self.fails(f"{path}: spotbugs.skip may not be set")
+            (self.dir / path).unlink()
+
     def test_integration_tests_must_run(self):
         self.java(3, 0, 0, 90, 10)
         self.write("src/test/java/AIT.java", "class AIT {}\n")

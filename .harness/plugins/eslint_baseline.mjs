@@ -36,8 +36,8 @@ for (const file of files) {
   for (const [name, entry] of Object.entries(config.rules ?? {})) {
     if (!recommended.includes(name) && !name.endsWith("no-unused-vars")) continue;
     for (const [option, value] of Object.entries((Array.isArray(entry) && entry[1]) || {})) {
-      if (/pattern/i.test(option) && typeof value === "string" && ["total", "Item", "x1"].every((word) => new RegExp(value, "u").test(word)))
-        found.push(`${file}: ${name}: ${option} accepts every name, which switches the rule off`);
+      if (/pattern/i.test(option) && typeof value === "string" && ["total", "value", "unused", "index", "x1", "n"].some((word) => new RegExp(value, "u").test(word)))
+        found.push(`${file}: ${name}: ${option} accepts ordinary names, which switches the rule off`);
     }
   }
   for (const rule of isTyped(file) ? ["no-unused-vars"] : ["no-unused-vars", "no-undef"]) {

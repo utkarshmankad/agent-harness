@@ -54,21 +54,22 @@ def read_tests(source: str) -> list:
 
 def judge_ran(folder: Path, files: list, report: Path) -> list:
     """Every test in the source must have run: at its own place in the file or, for a helper, by its title in another file."""
-    ran, places = {}, {}
+    titles, places = set(), {}
     if report.exists():
         for suite in json.loads(report.read_text(encoding="utf-8")).get("testResults") or []:
             path = Path(suite["name"]).resolve()
             for case in suite.get("assertionResults") or []:
-                ran.setdefault(path, []).append(" ".join(case["title"].split()))
-                places.setdefault(path, set()).add((case.get("location") or {}).get("line", 0))
+                title, place = " ".join(case["title"].split()), case.get("location") or {}
+                titles.add(title)
+                places.setdefault(path, {}).setdefault((place.get("line", 0), place.get("column", 0)), set()).add(title)
     errors = []
     for path in files:
         source = (folder / path).read_text(encoding="utf-8")
         if not is_test(path) and "import.meta.vitest" not in source:
             continue
-        here = places.get((folder / path).resolve(), set())
+        here = places.get((folder / path).resolve(), {})
         helper = not here and not re.search(r"\.(test|spec)\.", path)  # its tests may run in the files that import it
-        titles = {name for suite in ran.values() for name in suite}
+        free = sorted(here)  # each place belongs to one test in the source, however often it ran
         for match in re.finditer(r"\bfails\s*:\s*true\b", source):
             errors.append(f"{path}:{line_at(source, match.start())}: 'fails: true' turns a failing test into a passing one")
         tests = read_tests(source)
@@ -80,7 +81,9 @@ def judge_ran(folder: Path, files: list, report: Path) -> list:
             if helper:
                 missing = wanted is not None and wanted not in titles
             else:  # Vitest names the line of the last bracket, so test.each([...])("title") may end a few lines further down
-                missing = not any(line <= place < max(end, line + 1) for place in here)
+                place = next((p for p in free if line <= p[0] < max(end, line + 1) and (wanted is None or wanted in here[p])), None)
+                missing = place is None
+                free = [p for p in free if p != place]
             if missing:
                 errors.append(never_ran(path, line, "a test" if wanted is None else json.dumps(wanted, ensure_ascii=False)))
     return errors
