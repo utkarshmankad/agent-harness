@@ -31,6 +31,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import agent_plugins  # noqa: E402
 import gate  # noqa: E402
 
 HOME = Path(os.environ.get("HARNESS_AUTOPILOT_HOME", "~/.local/state/agent-harness")).expanduser()
@@ -43,6 +44,8 @@ ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
+When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
+Decide what they leave open yourself, and write it under "Decisions" in the pull request.
 Never merge. When the gate is green, the autopilot or the owner merges your pull request, and the branch is deleted.
 If CI, a scanner or a security review reports a security finding in this project's code or dependencies, confirm it and
 fix it before anything else. If it is in the gate files, describe it under "Decisions" in the pull request instead.
@@ -379,6 +382,9 @@ class Autopilot:
 
     def agent(self, task: dict, prompt: str) -> tuple:
         """('done', answer), ('limit', when it ends or None) or ('error', reason)"""
+        problems = agent_plugins.install(self.repo_dir)
+        if problems:
+            return "error", "plugin not installed: " + "; ".join(problems)
         if task["started"]:
             session = ["--resume", task["session"]]
         else:

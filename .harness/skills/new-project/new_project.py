@@ -21,6 +21,7 @@ from pathlib import Path
 
 HARNESS_REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(HARNESS_REPO / ".harness"))
+import agent_plugins  # noqa: E402
 import gate  # noqa: E402
 
 # Belongs to the template itself, not to projects made from it.
@@ -246,7 +247,10 @@ def main(argv: list) -> int:
             for name, profile in gate.PROFILES.items():
                 print(f"{name}: {profile.__doc__.strip()}")
         elif args.command == "scaffold":
-            print(scaffold(args.name, args.into))
+            folder = scaffold(args.name, args.into)
+            print(folder)
+            for problem in agent_plugins.install(folder):
+                print(f"NOTE  plugin not installed: {problem}\n      Later, in that folder: python3 .harness/agent_plugins.py")
         elif args.command == "check":
             print(check(args.folder.resolve()))
         elif args.command == "describe":

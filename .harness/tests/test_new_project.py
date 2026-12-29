@@ -31,6 +31,12 @@ elif a[:2] == ["pr", "create"]:
     if os.environ.get("GH_BREAK"): sys.exit("network down")
     (state / "pr").write_text(a[a.index("--body") + 1]); print("https://pr/1")
 """
+CLAUDE = """#!/usr/bin/env python3
+import json, os, pathlib, sys
+if os.environ.get("CLAUDE_BREAK"): sys.exit("cannot reach the marketplace")
+with open(pathlib.Path(os.environ["GH_STATE"]) / "claude-calls", "a") as fh: fh.write(json.dumps([os.getcwd(), *sys.argv[1:]]) + "\\n")
+"""
+SUPERPOWERS = "superpowers@claude-plugins-official"
 CONSTITUTION = "# C\n## Problem\nCount things.\n## Must always be true\n1. Exact.\n## Assumptions\n- One user.\n## Limits\n- Small.\n"
 DESIGN = "# D\n## Shape\nin to out\n## Parts\ncli\n## Decisions\nplain files\n## Risks\nbad rows\n"
 PLAN = "\n### M0{n} — Step {n}\n- **Status:** PENDING\n- **Depends on:** {d}\n\nPrints {n}. Then stops.\n\n**Done when:**\n- [ ] prints {n}\n"
@@ -46,6 +52,8 @@ class NewProject(unittest.TestCase):
         (self.state / "gh").write_text(GH)
         (self.state / "gh").chmod(0o755)
         who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
+        (self.state / "claude").write_text(CLAUDE)
+        (self.state / "claude").chmod(0o755)
         self.env = {**os.environ, **who, "GH_STATE": str(self.state), "PATH": f"{self.state}:{os.environ['PATH']}"}
         self.env.pop("CI", None)
         self.git("init", "-q", "-b", "main", cwd=self.harness)
@@ -86,6 +94,27 @@ class NewProject(unittest.TestCase):
         self.assertEqual(self.git("branch", "--show-current").strip(), "harness/setup")
         self.assertIn("already exists", self.tool("scaffold", "demo", ok=False))
         self.assertIn("lowercase", self.tool("scaffold", "../Demo", ok=False))
+
+    def test_superpowers_is_installed_for_the_new_folder(self):
+        """Enabling a plugin in settings.json does nothing until it is installed for that folder."""
+        self.tool("scaffold", "demo")
+        self.assertTrue(json.loads((self.project / ".claude/settings.json").read_text())["enabledPlugins"][SUPERPOWERS])
+        calls = [json.loads(line) for line in (self.state / "claude-calls").read_text().splitlines()]
+        self.assertEqual(calls, [[str(self.project.resolve()), "plugin", "install", SUPERPOWERS, "--scope", "project"]])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        shutil.rmtree(self.project)
+        out = self.tool("scaffold", "demo", CLAUDE_BREAK="1")  # offline: the project is still made, and the owner is told
+        self.assertIn("NOTE", out)
+        self.assertIn("cannot reach the marketplace", out)
+
+    def test_only_official_plugins_are_installed(self):
+        self.tool("scaffold", "demo")
+        (self.state / "claude-calls").unlink()
+        (self.project / ".claude/settings.json").write_text(json.dumps({"enabledPlugins": {"x@somewhere": True, "y@claude-plugins-official": False}}))
+        done = subprocess.run([sys.executable, str(self.project / ".harness/agent_plugins.py")], cwd=self.dir, env=self.env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("x@somewhere", done.stderr)
+        self.assertFalse((self.state / "claude-calls").exists())
 
     def test_unmerged_harness_edits_are_not_used(self):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.harness)

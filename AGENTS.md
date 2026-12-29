@@ -36,11 +36,12 @@ Only when the owner or the milestone asks for one: set the version, add its sect
 
 ## Superpowers
 These lines take priority over the skills:
-- Save plans to `docs/plans/mNN-slug.md`.
+- Save plans to `docs/plans/mNN-slug.md`. A design belongs in `docs/design.md`, not in a file of its own.
+- Work on the branch in the project folder. Create a worktree only when the owner asks.
 - Use inline execution (executing-plans) unless the owner asks for subagents.
 - The test command for `task-done` is always `./verify`.
 - When finishing a branch, always push and open a PR. Do not show the options menu.
-- Skip brainstorming for docs, settings and one-file fixes.
+- Skip brainstorming for docs, settings, one-file fixes and milestones: an approved milestone is the result of it.
 
 ## Layout
 Each folder under `modules` in `harness.yaml` uses one stack. Unlisted code fails the gate.

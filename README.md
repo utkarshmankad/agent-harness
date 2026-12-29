@@ -20,6 +20,12 @@ Then, in Claude Code:
 It asks a few questions, writes the constitution, the design and the milestone plan, creates the repository beside this one and opens one pull request.
 **Merging that pull request is your approval of the plan.** Then start the autopilot, or open the new folder in Claude Code and say "Do the next milestone."
 
+The new project uses the [Superpowers](https://github.com/obra/superpowers) plugin for planning, test-first work and debugging. `.claude/settings.json` enables it, and `/new-project` and the autopilot install it for their folder. If you clone a project yourself, run this once in it, then start Claude there:
+
+```bash
+python3 .harness/agent_plugins.py
+```
+
 New projects always use the version on this repository's `main`, never unmerged local edits.
 
 ## The stack decides the CI stages
@@ -157,7 +163,7 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
-To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones, and add `.github/workflows/release.yml` and `docs/releasing.md`. Nothing in them is project-specific. Copy `AGENTS.md` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
+To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones, and add `.github/workflows/release.yml` and `docs/releasing.md`. Nothing in them is project-specific. Copy `AGENTS.md`, `.claude/settings.json` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
 
 From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 
