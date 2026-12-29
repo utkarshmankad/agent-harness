@@ -1,6 +1,7 @@
 """Rust with Cargo. A pinned rust-toolchain.toml, code in src/, tests in tests/ or in a #[cfg(test)] module."""
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -67,6 +68,16 @@ def judge_lcov(folder: Path, files: list, text: str, floor: int) -> tuple:
     return errors + below, note
 
 
+def check_settings(root: Path, folder: Path) -> list:
+    """Cargo and rustup read these files by themselves, in the module and in every folder above it."""
+    reasons = {".cargo/config.toml": "it can replace cargo fmt, clippy, llvm-cov and the test runner",
+               ".cargo/config": "it can replace cargo fmt, clippy, llvm-cov and the test runner",
+               "rust-toolchain": "it silently overrides the version pinned in rust-toolchain.toml"}
+    places = [p for p in (folder, *folder.parents) if p == root or root in p.parents]
+    return [f"{(place / name).relative_to(root).as_posix()}: not allowed, because {why}"
+            for place in places for name, why in reasons.items() if os.path.lexists(place / name)]
+
+
 def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     label = f"rust {name}"
     toolchain = folder / "rust-toolchain.toml"
@@ -75,7 +86,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     if not re.search(r'^channel = "\d+\.\d+\.\d+"', text, re.M) or not all(c in text for c in ("clippy", "rustfmt", "llvm-tools")):
         errors.append('rust-toolchain.toml must pin an exact version, such as channel = "1.100.1", '
                       'and list components = ["clippy", "rustfmt", "llvm-tools"]')
-    if not run.record(f"{label}: setup", errors):
+    if not run.record(f"{label}: setup", errors + check_settings(run.root, folder)):
         return
     check_dependencies(run, label, ["fs", "--skip-dirs", "**/target", str(folder)], False)
     everything = ["--workspace", "--all-features", "--locked"]
