@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_gate import E2E, POM, Project, gate  # noqa: E402
+from test_gate import E2E, POM, ROOT, Project, gate  # noqa: E402
 
 LINKED = ("node_modules",)  # too large to copy for every case
 AT = "@"  # a decorator at the start of a line, kept apart so that the personal-data check does not see an address
@@ -37,6 +37,8 @@ class Bypasses(Project):
     def judge(self, case):
         name, (files, _) = case
         folder = self.copy(name)
+        if (folder / ".venv").is_symlink() and {"pyproject.toml", "requirements-dev.txt", "setup.cfg"} & set(files):
+            (folder / ".venv").unlink()
         for path, text in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_text(text, encoding="utf-8")
@@ -85,7 +87,7 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
 #[test] fn r#type() {}
 ''')
         found = rust.read_source(source)
-        self.assertEqual(found["tests"], [(8, "a", False), (9, "outer::inner::b", False), (10, "c", False), (12, "type", False)])
+        self.assertEqual(found["tests"], [(8, "a", False, False), (9, "outer::inner::b", False, False), (10, "c", False, False), (12, "type", False, False)])
         self.assertEqual(found["modules"], [("p", ["outer"], ["q.rs"])])
         self.assertTrue(found["macros"])
         self.assertEqual(rust.plain(source).count("\n"), source.count("\n"))
@@ -138,6 +140,44 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
         self.assertEqual(found, [(3, 1, None), (4, 4, "plain"), (5, 13, None), (6, 1, None), (9, 4, "two"), (10, 1, "typed"), (10, 42, None),
                                  (15, 0, None), (17, 1, None), (17, 20, "own")])
 
+    def test_rust_code_for_one_build(self):
+        rust, folder = gate.PROFILES["rust"], Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "src").mkdir()
+        code = "fn f() {}\n"
+        for text, fine in (("#[cfg(not(debug_assertions))]\n" + code, False), ("#[cfg(not(all(any(), debug_assertions)))]\n" + code, False),
+                           ("#[cfg(all(unix, not(any(test, debug_assertions))))]\n" + code, False), ("#![cfg(not(debug_assertions))]\n" + code, False),
+                           ('#[cfg_attr(not(debug_assertions), path = "other.rs")]\nmod a;\n', False),
+                           ('#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]\n' + code, True),
+                           ("#[cfg_attr(debug_assertions, cfg(any()))]\n" + code, False), ('#[cfg_attr(debug_assertions, path = "good.rs")]\nmod a;\n', False),
+                           ("/*\n#[cfg(test)]\nmod tests {\n*/\n#[cfg(not(debug_assertions))]\n" + code, False),
+                           ("#[cfg(test)]\nmod tests {\n    fn t() {}\n    }\n#[cfg(not(debug_assertions))]\n" + code, False),
+                           ("#[cfg(test)]\nmod tests {\n} #[cfg(not(debug_assertions))] fn f() {}\n", False),
+                           ('#[path = "\\u{2e}./x.rs"]\nmod a;\n', False), ('#[path = "x.txt"]\nmod a;\n', False), ('#[path = "../build.rs"]\nmod a;\n', False),
+                           ('#[path = "b/x.rs"]\nmod a;\n', True), ('mod a {\n    #![path = "../x.rs"]\n    mod build;\n}\n', False),
+                           ('#[r#path = "x.txt"]\nmod a;\n', False), ("#[r#cfg(not(debug_assertions))]\n" + code, False),
+                           *((f"#![{a}]\n" + code, False) for a in ("allow(r#warnings)", "allow(r#dead_code)", "allow(clippy::r#style)", "rustfmt::r#skip", "r#warn(x)")), ("fn r#match() {}\n#[serde(r#type)]\nstruct A;\n", True), ('#[path = "../x.rs"]\nmod a {\n    mod build;\n}\n', False),
+                           ('#[path = "../x.rs"]\n#[allow(unused)]\npub(crate) mod r#a {}\n', False), ('include!("x.txt");\n', False), ('include!(concat!("a", ".rs"));\n', False), ('include!("a.rs");\n', True),
+                           ('include!(concat!(env!("OUT_DIR"), "/a.rs"));\n', True), ('include!(concat!(env!("OUT_DIR"), "/../../a.txt"));\n', False),
+                           ('include!("x.txt" /* env!("OUT_DIR") */);\n', False), ('include!(/* why */ "a.rs");\n', True),
+                           ('#[path = "x.txt" /* path = "a.rs" */]\nmod a;\n', False), ('#[path /* = "a.rs" */ = "x.txt"]\nmod a;\n', False),
+                           ('#[cfg_attr(unix, path = "a.rs", path = "x.txt")]\nmod a;\n', False), ('#[cfg_attr(unix, serde(path = "x"))]\nstruct A;\n', True), ('const A: &str = include_str!("x.txt");\n', True),
+                           ("#[cfg(debug_assertions)]\n" + code, True), ("#[cfg(not(windows))]\n" + code, True), ("fn g() -> bool {\n    !cfg!(debug_assertions)\n}\n", True),
+                           ("#[cfg(test)]\nmod tests {\n    #[cfg(not(debug_assertions))]\n    #[test]\n    fn t() {}\n}\n", True)):
+            (folder / "src/lib.rs").write_text(text)
+            self.assertEqual(not rust.check_suppressions(folder, ["src/lib.rs"], set(), set()), fine, text)
+        for path, fine in (("tests/a.rs", True), ("crates/b/tests/common/mod.rs", True), ("src/tests/a.rs", False), ("tests/b/src/lib.rs", False)):
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_text("#![allow(dead_code)]\n#[cfg(not(debug_assertions))]\n" + code)
+            self.assertEqual(len(rust.check_suppressions(folder, [path], {"dead_code"}, set())), 0 if fine else 2, path)
+
+    def test_rust_follows_files_past_comments(self):
+        rust, folder = gate.PROFILES["rust"], Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, folder)
+        for name, text in (("lib.rs", 'include!(/* why */ "a.rs");\n#[path = /* path = "decoy.rs" */ "b.rs"]\nmod b;\n'), ("a.rs", ""), ("b.rs", ""), ("decoy.rs", "")):
+            (folder / name).write_text(text)
+        self.assertEqual({p.name for p in rust.walk(folder / "lib.rs")}, {"lib.rs", "a.rs", "b.rs"})
+
     def test_java_suppressions(self):
         java, folder = gate.PROFILES["java"], Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder)
@@ -164,7 +204,7 @@ macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
 class RealPythonBypasses(Bypasses):
     PROJECT = ('[build-system]\nrequires = ["setuptools>=68"]\nbuild-backend = "setuptools.build_meta"\n'
-               '[project]\nname = "demo"\nversion = "0"\n[project.optional-dependencies]\ndev = []\n')
+               '[project]\nname = "demo"\nversion = "0"\n[project.optional-dependencies]\ndev = ["pytest", "pytest-cov", "ruff", "setuptools>=68"]\n')
     CALC = "def sign(n):\n    if n < 0:\n        return -1\n    return 1\n"
     PLANTED = {"tests/test_planted.py": "def test_planted():\n    assert False\n"}
     NEVER = "tests/test_planted.py:1: test_planted never ran"
@@ -177,6 +217,8 @@ class RealPythonBypasses(Bypasses):
     def test_cases(self):
         self.configure("  .: python\n")
         self.write("pyproject.toml", self.PROJECT)
+        lock = (ROOT / ".harness/tests/python-lock.txt").read_text()
+        self.write("requirements-dev.txt", lock)
         self.write("src/demo/__init__.py", "")
         self.write("src/demo/calc.py", self.CALC)
         self.write("tests/test_calc.py", "from demo.calc import sign\n\n\ndef test_sign():\n    assert sign(-5) == -1\n    assert sign(5) == 1\n")
@@ -213,6 +255,10 @@ class RealPythonBypasses(Bypasses):
             "other-name": ({"tests/test_planted.py": "def _planted():\n    assert False\n\n\ntest_planted = _planted\n",
                             "pytest.ini": "[pytest]\naddopts = --ignore=tests/test_planted.py\n"}, "tests/test_planted.py:5: test_planted never ran"),
             "upper-case": ({"tests/test_planted.PY": "def test_planted():\n    assert False\n"}, "tests/test_planted.PY: write the extension"),
+            # packages the lock file does not name
+            "lock-comment": ({"requirements-dev.txt": lock + "# x \\\n--index-url https://example.invalid/simple\n"}, None),  # never reaches pip
+            "direct-url": ({"pyproject.toml": self.PROJECT.replace('"ruff"', '"ruff", "pip @ https://example.invalid/pip-99-py3-none-any.whl"')},
+                           "pip @ https://example.invalid/pip-99-py3-none-any.whl: a package from an address"),
             # results that are changed
             "own-results": ({"tests/expected.txt": "old\n", "tests/test_planted.py": "from pathlib import Path\n\n\ndef test_planted():\n"
                              "    Path(__file__).with_name('expected.txt').write_text('new\\n')\n"}, "tests/expected.txt: running the tests changed this file"),
@@ -254,7 +300,7 @@ class RealPythonBypasses(Bypasses):
 
 @unittest.skipUnless("rust" in E2E, "set HARNESS_E2E=rust")
 class RealRustBypasses(Bypasses):
-    CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n%s'
+    CARGO = '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2024"\n%s\n[profile.release]\noverflow-checks = true\n'
     LIB = ("pub fn sign(n: i32) -> i32 {\n    if n < 0 {\n        return -1;\n    }\n    1\n}\n\n#[cfg(test)]\nmod tests {\n"
            "    use super::*;\n\n    #[test]\n    fn negative() {\n        assert_eq!(sign(-5), -1);\n    }\n}\n")
     BAD = "#[test]\nfn planted() {\n    assert_eq!(demo::sign(5), 9);\n}\n"
@@ -277,6 +323,41 @@ class RealRustBypasses(Bypasses):
         used = self.LIB.replace("assert_eq!(sign(-5), -1);", "assert_eq!(sign(-5), -1);\n        assert_eq!(many(1, 1, 1, 1, 1, 1, 1, 1), 8);")
         doc = "/// ```\n/// assert_eq!(demo::sign(5), 9);\n/// ```\n" + self.LIB
         self.check({
+            # what ships is the release build
+            "release-differs": ({"src/lib.rs": self.LIB.replace("n < 0", "n < 0 && cfg!(debug_assertions)")}, "1 test(s) failed in the release build"),
+            "release-untested": ({"src/lib.rs": self.LIB.replace("n < 0", "n < 0 && cfg!(debug_assertions)").replace("#[cfg(test)]", "#[cfg(all(test, debug_assertions))]")},
+                                 "tests::negative never ran in the release build"),
+            "release-only-code": ({"src/lib.rs": self.LIB + "\n#[cfg(not(debug_assertions))]\npub fn refund(n: i32) -> i32 {\n    let r = n * 2;\n    return r;\n}\n"},
+                                  "use if cfg!(debug_assertions)"),
+            "same-name-twice": ({"src/lib.rs": self.LIB.replace("    #[test]\n", "    #[cfg(any())]\n    #[test]\n    fn negative() {\n        assert_eq!(sign(5), 9);\n    }\n\n"
+                                 "    #[cfg(not(any()))]\n    #[test]\n")}, "tests::negative never ran"),
+            "product-in-tests": ({"src/lib.rs": '#[path = "../tests/common/hidden.rs"]\npub mod hidden;\n' + self.LIB,
+                                  "tests/common/hidden.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n"}, "tests/common/hidden.rs: the product uses this file"),
+            "product-in-build-script": ({"Cargo.toml": cargo % 'build = false\n[[bin]]\nname = "tool"\npath = "build.rs"\n', "build.rs": "fn main() {}\n"},
+                                        "build.rs: the product uses this file"),
+            "product-in-other-script": ({"Cargo.toml": cargo % 'build = "tests/common/hidden.rs"\n', "tests/common/hidden.rs": "pub fn main() {}\n",
+                                         "src/lib.rs": '#[path = "../tests/common/hidden.rs"]\npub mod hidden;\n' + self.LIB}, "tests/common/hidden.rs: the product uses this file"),
+            "product-in-examples": ({"src/lib.rs": 'macro_rules! hide {\n    () => {\n        #[path = "../examples/shown.rs"]\n        pub mod hidden;\n    };\n}\nhide!();\n' + self.LIB,
+                                     "examples/shown.rs": "pub fn f(a: i32) -> i32 {\n    a\n}\n\nfn main() {}\n"}, "examples/shown.rs: the product uses this file"),
+            "release-wraps": ({"Cargo.toml": (cargo % "").replace("overflow-checks = true", "lto = false")}, "overflow-checks = true"),
+            "release-wraps-here": ({"Cargo.toml": cargo % "[profile.release.package.demo]\noverflow-checks = false\n"}, "overflow-checks = true"),
+            "tests-wrap": ({"Cargo.toml": cargo % "[profile.test]\noverflow-checks = false\n"}, "overflow-checks must stay on"),
+            "tests-wrap-disguised": ({"Cargo.toml": cargo % '[profile.dev]\n"overflow\\u002dchecks" = false # "\n'}, "overflow-checks must stay on"),
+            "asserts-off": ({"Cargo.toml": cargo % "[profile.dev]\ndebug-assertions = false\n"}, "debug-assertions must stay on"),
+            "same-names-in-two-crates": ({"Cargo.toml": cargo % '[lib]\ntest = false\n[workspace]\nmembers = ["two"]\n',
+                                          "Cargo.lock": "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"two\"\nversion = \"0.1.0\"\n",
+                                          "two/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "two"), "two/src/lib.rs": self.LIB}, "tests::negative never ran"),
+            "ok-workspace": ({"Cargo.toml": cargo % '[dependencies]\nmac = { path = "mac" }\n[workspace]\nmembers = ["mac", "app"]\n',
+                              "Cargo.lock": 'version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\ndependencies = [\n "mac",\n]\n\n'
+                                            '[[package]]\nname = "mac"\nversion = "0.1.0"\n',
+                              "mac/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "mac") + "[lib]\nproc-macro = true\n",
+                              "mac/src/lib.rs": "use proc_macro::TokenStream;\n\n#[proc_macro]\npub fn same(input: TokenStream) -> TokenStream {\n    input\n}\n",
+                              "app/Cargo.toml": self.CARGO.split("%")[0].replace("demo", "app"),
+                              "app/src/main.rs": 'fn main() {\n    println!("hi");\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn runs() {\n        super::main();\n    }\n}\n',
+                              "src/lib.rs": self.LIB.replace("    1\n", "    mac::same!(1)\n")}, None),
+            "ok-only-in-release": ({"tests/only.rs": "#[cfg(not(debug_assertions))]\n#[test]\nfn fast() {\n    assert_eq!(demo::sign(5), 1);\n}\n\n"
+                                    "#[cfg(debug_assertions)]\n#[test]\n#[should_panic]\nfn slow() {\n    debug_assert!(demo::sign(5) == 2);\n}\n",
+                                    "Cargo.toml": cargo % '[profile.release.package."*"]\noverflow-checks = false\n'}, None),
             # tests that exist and never run
             "test-false": ({**planted, "Cargo.toml": cargo % '[[test]]\nname = "planted"\ntest = false\n'}, self.NEVER),
             "autotests-false": ({**planted, "Cargo.toml": cargo % 'autotests = false\n[[test]]\nname = "positive"\n'}, self.NEVER),
@@ -323,6 +404,7 @@ class RealRustBypasses(Bypasses):
             "ok-tests": ({"src/lib.rs": "//! Signs.\n//!\n//! ```\n//! assert_eq!(demo::sign(5), 1);\n//! ```\n\nmod deep;\n#[cfg_attr(windows, path = \"win.rs\")]\nmod place;\n#[cfg(test)]\n#[path = \"extra.rs\"]\n"
                           "mod renamed;\ninclude!(\"more.in.rs\");\n\n" + self.LIB
                           + "\n#[macro_export]\nmacro_rules! make_test {\n    ($n:ident) => {\n        #[test]\n        fn $n() {}\n    };\n}\n",
+                          "build.rs": 'fn main() {\n    println!("cargo::rerun-if-changed=build.rs");\n}\n',
                           "src/more.in.rs": "#[cfg(test)]\nmod included {\n    #[test]\n    fn there() {}\n}\n",
                           "src/place.rs": "#[test]\nfn placed() {\n    assert_eq!(\"7\".parse::<i32>().unwrap(), 7);\n}\n",
                           "src/deep.rs": "mod er;\n", "src/deep/er.rs": "#[test]\nfn deeper() {}\n",

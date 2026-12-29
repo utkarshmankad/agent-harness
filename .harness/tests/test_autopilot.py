@@ -31,7 +31,7 @@ elif a[:2] == ["repo", "view"]: print("me/demo")
 elif a[:2] == ["api", "user"]: print("me")
 elif a[:2] == ["pr", "list"]:
     want = opt("--state").upper()
-    rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify: VERIFIED"}
+    rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567"}
     print(json.dumps([{"baseRefName": "main", **rules(p["headRefName"]), **p} for p in db["pulls"] if want in ("ALL", p["state"]) and ("--base" not in a or p.get("baseRefName", "main") == opt("--base")) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
 elif a[:2] == ["pr", "merge"]:
     p = next(p for p in db["pulls"] if str(p["number"]) == a[2]); assert opt("--match-head-commit") == p["headRefOid"]

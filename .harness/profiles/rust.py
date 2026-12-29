@@ -7,11 +7,13 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import (Run, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran, owned_files,
+from common import (Run, check_dependencies, closing, fingerprint, git, judge_coverage, judge_tests, line_at, never_ran, owned_files,
                     repo_files, rewritten, scanner)
 
 EXTENSIONS = (".rs",)
-INLINE_TEST = r"^[+-].*(#\[([\w:]+::)?test\b|\bassert(_eq|_ne)?!)"
+ECOSYSTEM = "cargo"  # its name in .github/dependabot.yml
+MANIFESTS = r"Cargo\.(toml|lock)|rust-toolchain\.toml"  # what Dependabot may change
+INLINE_TEST = r"^[+].*(#\[([\w:]+::)?test\b|\bassert(_eq|_ne)?!)"
 LIBRARY = {"lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"}
 TOKEN = re.compile(r"""//[^\n]*|/\*|\b[bc]?r(?P<hashes>\#*)"|\b[bc]?"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"
                        |'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\\'\n])'""", re.S | re.X)
@@ -33,15 +35,28 @@ def is_test(path: str) -> bool:
     return "/tests/" in "/" + path
 
 
+def never_ships(path: str) -> bool:
+    """In the tests/ folder of a package. A folder with that name inside src/ can hold product code."""
+    return "/tests/" in "/" + path and "/src/" not in "/" + path
+
+
+def test_blocks(text: str) -> list:
+    """(start, end) of each '#[cfg(test)] mod' block in text without comments and strings."""
+    found = []
+    for match in re.finditer(r"#\[cfg\(test\)\]\s*(?:pub )?mod \w+ \{", text):
+        end = closing(text, match.end() - 1)
+        if text[end - 1] == "}":
+            found.append((match.start(), end))
+    return found
+
+
 def test_lines(source: str) -> set:
-    """Line numbers of '#[cfg(test)] mod' blocks. Test code is always 'covered' and would flatter the result."""
-    found, lines = set(), source.splitlines()
-    for start, text in enumerate(lines):
-        if text.strip() != "#[cfg(test)]" or start + 1 >= len(lines) or not re.match(r"\s*(pub )?mod \w+ \{", lines[start + 1]):
-            continue
-        close = re.match(r"\s*", text).group(0) + "}"  # cargo fmt puts the closing brace at the same indent
-        end = next((i for i in range(start + 1, len(lines)) if lines[i].rstrip() == close), len(lines) - 1)
-        found.update(range(start + 1, end + 2))
+    """Lines that hold nothing but test code. It is always 'covered' and would flatter the result."""
+    found, text = set(), plain(source)
+    for start, end in test_blocks(text):
+        first, last = line_at(text, start), line_at(text, end - 1)
+        alone = [not text[text.rfind("\n", 0, start) + 1:start].strip(), not text[end:].split("\n", 1)[0].strip()]
+        found.update(range(first + (not alone[0]), last + alone[1]))
     return found
 
 
@@ -58,8 +73,8 @@ def read_lcov(text: str) -> dict:
     return files
 
 
-def plain(source: str) -> str:
-    """The source without the content of comments and strings, at the same positions."""
+def plain(source: str, strings: bool = False) -> str:
+    """The source without comments, and without strings unless asked for, at the same positions."""
     out, position = [], 0
     while True:
         match = TOKEN.search(source, position)
@@ -74,6 +89,10 @@ def plain(source: str) -> str:
         elif match.group("hashes") is not None:
             stop = source.find('"' + match.group("hashes"), end)
             end = len(source) if stop < 0 else stop + 1 + len(match.group("hashes"))
+        if strings and match.group(0)[0] != "/":
+            out.append(source[position:end])
+            position = end
+            continue
         out += [source[position:match.start()], re.sub(r"[^\n]", " ", source[match.start():end])]
         position = end
 
@@ -92,9 +111,12 @@ def marks_test(attribute: str) -> bool:
     return any(marks_test(part) for part in parts[1:])
 
 
+ONE_BUILD = re.compile(r"\s*cfg\s*\(\s*(not\s*\(\s*)?debug_assertions\b")
+
+
 def read_source(source: str) -> dict:
-    """What the file declares: tests as (line, name, several?), modules as (name, parents, paths), and whether macros hold tests."""
-    text = plain(source)
+    """What the file declares: tests as (line, name, several?, for one build only?), modules as (name, parents, paths), and whether macros hold tests."""
+    text, source = plain(source), plain(source, strings=True)
     tests, modules, macros, stack, pending, position = [], [], False, [], [], 0
     while True:
         match = ITEM.search(text, position)
@@ -121,7 +143,8 @@ def read_source(source: str) -> dict:
                 modules.append((match.group("mod"), parents, [p for p, _ in paths] + usual))
         elif match.group("fn"):
             if any(marks_test(attribute) for attribute, _ in pending):
-                tests.append((line_at(text, match.start()), "::".join([*parents, match.group("fn")]), any(MANY.match(a) for a, _ in pending)))
+                tests.append((line_at(text, match.start()), "::".join([*parents, match.group("fn")]), any(MANY.match(a) for a, _ in pending),
+                              any(ONE_BUILD.match(a) for a, _ in pending)))
         elif word == "{":
             stack.append("")
         elif word == "}" and stack:
@@ -139,9 +162,9 @@ def walk(root: Path) -> dict:
         seen[path.resolve()].append(module)
         folder = path.parent if owns_folder else path.parent / path.stem
         source = path.read_text(encoding="utf-8")
-        text = plain(source)
+        text, code = plain(source), plain(source, strings=True)
         for match in re.finditer(r"\binclude!\s*[({\[]", text):  # belongs to the module it is written in
-            named = re.match(r'\s*"([^"]+)"', source[match.end():])
+            named = re.match(r'\s*"([^"]+)"', code[match.end():])
             if named:
                 todo.append((path.parent / named.group(1), module, True))
         for name, parents, customs in read_source(source)["modules"]:
@@ -167,9 +190,9 @@ def read_ran(output: str) -> Counter:
     return ran
 
 
-def judge_ran(folder: Path, files: list, packages: list, output: str) -> list:
+def judge_ran(folder: Path, files: list, packages: list, ran: Counter, build: str = "") -> list:
     """Compare the tests in the source with the tests that ran."""
-    ran, errors, reached = read_ran(output), [], set()
+    errors, reached = [], set()
     sources = {(folder / path).resolve(): (path, read_source((folder / path).read_text(encoding="utf-8"))) for path in files}
     wanted: Counter = Counter()
     for package in packages:
@@ -182,18 +205,18 @@ def judge_ran(folder: Path, files: list, packages: list, output: str) -> list:
                 reached.add(path)
                 shown_path, source = sources.get(path, ("", {"tests": [], "macros": False}))
                 hidden_macros = hidden_macros or source["macros"]
-                for line, name, several in source["tests"]:
+                for line, name, several, one_build in source["tests"]:
                     for module in modules:
                         full = "::".join([*module, name])
                         wanted[shown, full] += 1
                         times = sum(n for (where, test), n in ran.items() if where == shown and (test == full or (several and test.startswith(full + "::"))))
                         if times < wanted[shown, full]:
-                            errors.append(never_ran(shown_path, line, full))
+                            errors += [] if build and one_build else [never_ran(shown_path, line, full).replace("never ran", "never ran" + build)]
             if hidden_macros and not any(where == shown for where, _ in ran) and root.resolve() in sources:
                 errors.append(f"{sources[root.resolve()][0]}: no test in it ran")
     for path, (shown_path, source) in sources.items():
         if path not in reached:
-            errors += [never_ran(shown_path, line, name) for line, name, _ in source["tests"]]
+            errors += [never_ran(shown_path, line, name) for line, name, *_ in source["tests"]]
             if re.match(r"(.*/)?(examples|benches)/[^/]+\.rs$", shown_path):
                 errors.append(f"{shown_path}: Cargo never builds this file")
             if source["macros"]:
@@ -220,6 +243,14 @@ def read_lints(text: str) -> tuple:
     return sorted(n for n in on if "::" not in n), {n.replace("-", "_") for n in on}, {n.replace("-", "_") for n in groups}
 
 
+# Only these names ever need r#. On any other name it is a second spelling of the same word.
+KEYWORDS = ("abstract|as|async|await|become|box|break|const|continue|do|dyn|else|enum|extern|false|final|fn|for|gen|if|impl|in|let|loop|macro|match|"
+            "mod|move|mut|override|priv|pub|ref|return|static|struct|trait|true|try|type|typeof|unsafe|unsized|use|virtual|where|while|yield")
+RUST_FILE = r'"(?!(?:[^"]*/)?build\.rs")[^"\\]*\.rs"'
+GENERATED = r'concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,\s*"/(?!\.\.)[^"\\/]*\.rs"\s*,?\s*\)'  # by a build script
+
+
+
 def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> list:
     """An attribute may accept one named lint on one item. A whole file or module, or a whole group, may not be silenced."""
     errors = []
@@ -228,6 +259,11 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
         text = plain(source)
         errors += [f"{path}:{line_at(text, m.start())}: give #[test] no other name; the gate cannot follow it"
                    for m in re.finditer(r"\buse\b[^;]*\btest\s+as\s+\w+", text)]
+        blocks, code = test_blocks(text), plain(source, strings=True)
+        for match in re.finditer(r"\binclude!\s*[({\[]", text):
+            named = code[match.end():closing(text, match.end() - 1) - 1]
+            if not re.fullmatch(rf"\s*(?:{RUST_FILE}|{GENERATED})\s*,?\s*", named):
+                errors.append(f"{path}:{line_at(text, match.start())}: include! needs the plain name of a .rs file")
         for match in ATTRIBUTE.finditer(text):
             end = closing(text, match.end() - 1)
             inside = text[match.end():end - 1]
@@ -241,13 +277,23 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
+            if re.search(rf"\br#(?!(?:{KEYWORDS})\b)", inside):
+                errors.append(f"{where}: write this attribute without r#")
+            named = [m.end() for m in re.finditer(r"(?:^|,)\s*path\s*=", inside)]
+            if any(not re.compile(rf"\s*{RUST_FILE}\s*[,)\]]").match(code, match.end() + at) for at in named):
+                errors.append(f"{where}: #[path] needs the plain name of a .rs file")
+            if named and match.group(1) or named and re.compile(r"\s*(pub\s*(\([^)]*\)\s*)?)?mod\s+(r#)?\w+\s*\{").match(text, rest):
+                errors.append(f"{where}: #[path] on a module with a body moves the files inside it; put it on 'mod name;'")
+            if not never_ships(path) and re.match(r"\s*cfg(_attr\b|\b.*\bnot\b)", inside, re.S) and "debug_assertions" in inside \
+                    and not re.fullmatch(r"\s*cfg_attr\s*\(\s*not\s*\(\s*debug_assertions\s*\)\s*,\s*windows_subsystem\s*=[^,]*\)\s*", inside) and not any(a <= match.start() < b for a, b in blocks):
+                errors.append(f"{where}: the release build gets other code here, which nothing checks; use if cfg!(debug_assertions) instead")
             if re.match(r"\s*cfg(_attr)?\b", inside) and re.search(r"\bclippy\b(?!\s*::)", inside):
                 errors.append(f"{where}: cfg(clippy) shows Clippy other code than the compiler")
             for kind, names in re.findall(r"\b(allow|expect)\s*\(([^()]*)\)", inside):
                 for name in (re.sub(r"\s", "", n) for n in names.split(",")):
                     if name in groups:
                         errors.append(f"{where}: {kind}({name}) silences a whole group; name the one lint and put it on one item")
-                    elif wide and name in lints and not (name == "dead_code" and is_test(path)):
+                    elif wide and name in lints and not (name == "dead_code" and never_ships(path)):
                         errors.append(f"{where}: {kind}({name}) covers a whole file or module; put it on the one item that needs it")
     return errors
 
@@ -255,7 +301,7 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
 def judge_lcov(folder: Path, files: list, text: str, floor: int) -> tuple:
     report, errors, hit, total = read_lcov(text), [], 0, 0
     for path in files:
-        if not re.search(r"(^|/)src/", path) or is_test(path):
+        if not re.search(r"(^|/)src/", path):
             continue
         source = (folder / path).read_text(encoding="utf-8")
         if re.search(r"\bcoverage\s*\(\s*off\s*\)", source):
@@ -279,8 +325,61 @@ def check_settings(root: Path, folder: Path) -> list:
                ".cargo/config": "it can replace cargo fmt, clippy, llvm-cov and the test runner",
                "rust-toolchain": "it silently overrides the version pinned in rust-toolchain.toml"}
     places = [p for p in (folder, *folder.parents) if p == root or root in p.parents]
+    listed = git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0")
+    links = [p for p in listed if (root / p).is_symlink() and folder in (root / p).parents and (p.endswith(".rs") or ("/src/" in f"/{p}/" and (root / p).is_dir()))]
     return [f"{(place / name).relative_to(root).as_posix()}: not allowed, because {why}"
-            for place in places for name, why in reasons.items() if os.path.lexists(place / name)]
+            for place in places for name, why in reasons.items() if os.path.lexists(place / name)] + [
+                f"{p}: code behind a link is not allowed, because it hides where the code really is" for p in links]
+
+
+def built_with(run: Run, label: str, argv: list, folder: Path, packages: list, wanted: dict) -> list:
+    """Cargo itself says which settings it used for each part. Reading Cargo.toml here could miss a way to write one."""
+    errors = run.command(label, [*argv, "--message-format", "json-render-diagnostics"], folder)
+    if errors:
+        return [e for e in errors if not e.startswith("{")]
+    ours, compile_time, parts = {p["id"] for p in packages}, {"custom-build", "proc-macro"}, 0
+    for row in run.output.splitlines():
+        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else None
+        if part and part["package_id"] in ours and not compile_time & set(part["target"]["kind"]):  # those run only while compiling
+            parts += 1
+            errors += [f"{part['target']['name']}: {hint}" for setting, hint in wanted.items() if part["profile"].get(setting) is not True]
+    if not parts and any(not compile_time & set(t["kind"]) for p in packages for t in p["targets"]):
+        errors.append("Cargo did not say how it built this module")
+    return list(dict.fromkeys(errors))
+
+
+def product_files(run: Run, label: str, folder: Path, everything: list, packages: list) -> tuple:
+    """(files, errors). Cargo writes beside each finished library and program from which files it was made."""
+    errors = run.command(f"{label} product", ["cargo", "build", "--release", "--lib", "--bins", *everything, "--message-format", "json-render-diagnostics"], folder)
+    if errors and "no library targets found" in run.output:
+        errors = run.command(f"{label} product", ["cargo", "build", "--release", "--bins", *everything, "--message-format", "json-render-diagnostics"], folder)
+    if errors:
+        return set(), [e for e in errors if not e.startswith("{")]
+    ours, found = {p["id"] for p in packages}, set()
+    for row in run.output.splitlines():
+        part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else None
+        if not part or part["package_id"] not in ours or "custom-build" in part["target"]["kind"]:
+            continue
+        lists = {Path(re.sub(r"\.(rlib|rmeta|so|dylib|dll|a|lib|exe|wasm)$", "", name) + ".d") for name in part["filenames"]}
+        # Of a proc-macro crate Cargo keeps only the compiler's own list: libmac-1a2b.so belongs to mac-1a2b.d.
+        lists = [p for p in lists if p.is_file()] or [p for p in (q.with_name(re.sub("^lib", "", q.name)) for q in lists) if p.is_file()]
+        if not lists:
+            errors.append(f"Cargo did not say which files {part['target']['name']} is made of")
+        for path in lists:
+            text = path.read_text(encoding="utf-8").replace("\\ ", "\0")
+            found |= {(folder / name.replace("\0", " ")).resolve() for row in text.splitlines() for name in row.partition(": ")[2].split()}
+    return found, errors
+
+
+def test_release(run: Run, label: str, folder: Path, everything: list, packages: list) -> list:
+    """The release build is what ships, so it must pass the same tests."""
+    argv = ["cargo", "test", "--release", *everything]
+    hint = "note: debug_assert! is off in the release build; a test that needs it gets #[cfg(debug_assertions)]"
+    errors = built_with(run, f"{label} release build", [*argv, "--no-run"], folder, packages, {
+        "overflow_checks": "the release build would wrap around on overflow; put 'overflow-checks = true' under [profile.release] in Cargo.toml",
+    })
+    failed = run.command(f"{label} release tests", argv, folder)
+    return errors + failed + ([hint] if failed and "did not panic" in run.output else [])
 
 
 def read_metadata(output: str) -> list:
@@ -333,10 +432,23 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         "cargo", "test", *everything]
     errors = run.command(f"{label} metadata", ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], folder)
     packages = [] if errors else read_metadata(run.output)
+    errors = errors or built_with(run, f"{label} test settings", ["cargo", "check", "--profile", "test", "--all-targets", *everything], folder, packages, {
+        "overflow_checks": "overflow-checks must stay on in [profile.dev] and [profile.test]",
+        "debug_assertions": "debug-assertions must stay on in [profile.dev] and [profile.test]"})
     before = fingerprint(run.root)
     errors += run.command(f"{label} tests", argv, folder)
     output = run.output
-    errors += judge_ran(folder, files, packages, output)
+    errors += test_release(run, label, folder, everything, packages)
+    shipped = run.output
+    product, problems = product_files(run, label, folder, everything, packages)
+    targets = [(Path(t["src_path"]).resolve(), "custom-build" in t["kind"]) for p in packages for t in p["targets"]]
+    scripts = {path for path, script in targets if script and path.name == "build.rs"} - {path for path, script in targets if not script}
+    errors += problems + [f"{path}: the product uses this file, so it belongs in src/" for path in files
+                          if "/src/" not in "/" + path and (folder / path).resolve() in product - scripts]
+    errors += judge_ran(folder, files, packages, read_ran(output) | read_ran(shipped))
+    if not errors:  # and in each of the two builds, unless the test itself says #[cfg(debug_assertions)]
+        errors += judge_ran(folder, files, packages, read_ran(output), " in the test build")
+        errors += judge_ran(folder, files, packages, read_ran(shipped), " in the release build")
     libraries = [t for p in packages for t in p["targets"] if LIBRARY & set(t["kind"])]
     if tool and any(t["doctest"] for t in libraries):  # cargo llvm-cov leaves the examples in the documentation out
         errors += run.command(f"{label} doc tests", ["cargo", "test", "--doc", *everything], folder)
@@ -347,8 +459,11 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     errors += rewritten(run.root, before)
     counts = [tuple(map(int, m)) for m in RESULT.findall(output)]
     passed, failed, ignored = (sum(c[i] for c in counts) for i in range(3))
-    totals = {"run": passed + failed, "failed": failed, "skipped": ignored}
-    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran")
+    again = [tuple(map(int, m)) for m in RESULT.findall(shipped)]
+    totals = {"run": passed + failed, "failed": failed, "skipped": max(ignored, sum(c[2] for c in again))}
+    if any(c[1] for c in again):
+        errors.insert(0, f"{sum(c[1] for c in again)} test(s) failed in the release build")
+    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran, {sum(c[0] + c[1] for c in again)} in the release build")
     if cfg["tier"] == "light":
         return
     if not tool:

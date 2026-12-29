@@ -50,10 +50,12 @@ CI then runs **Plan**, **Guards**, one job for each module with that stack's own
 | Check | Fails when |
 |---|---|
 | Source ownership | Any code file has no profile that tests it, or sits where its tools ignore it |
-| Tests | One fails, one is skipped, none ran, or a test in the source did not run |
+| Tests | One fails, one is skipped, none ran, or a test in the source did not run. Rust: also in the release build, with overflow checks on |
 | Lint | A finding remains, also when the project's own settings or a comment for a whole file hide it |
 | Coverage | Any module is under the floor (default 80%), or any code is hidden from the measurement |
-| Dependencies | A HIGH or CRITICAL vulnerability has a fix you haven't taken |
+| Dependencies | A HIGH or CRITICAL vulnerability has a fix you haven't taken. All others are listed as `WARN` and in the CI summary |
+| Locked packages (Python) | `requirements-dev.txt` is missing, lacks an exact version or hash, or does not match `pyproject.toml` |
+| Dependency updates | `.github/dependabot.yml` leaves out a module |
 | Guards | Secrets, personal data, forbidden files, broken or unpinned GitHub Actions |
 | Constitution and design | Code exists while `NEEDS CLARIFICATION` is still there |
 | Plan | `plan.md` is malformed, or a milestone is `DONE` with open boxes |
@@ -61,7 +63,25 @@ CI then runs **Plan**, **Guards**, one job for each module with that stack's own
 `./verify --only web` checks one module. `./verify --guards` runs only the shared checks. Work is done when plain `./verify` passes.
 
 The result is saved to `.harness/results/verify.json` with the commit it ran on.
-On pull requests CI also checks the branch, title, evidence, one-milestone scope and that the gate itself was not touched.
+On pull requests CI also checks the branch, title, one-milestone scope and that the gate itself was not touched. In addition:
+
+- **Evidence:** `## Verification` must hold the last line of a passing `./verify`, and no failed one. It is a pasted text, so CI's own run is the proof.
+- **Code without a test:** refused on `feat/` and `fix/`. On other branches, such as `refactor/`, the description needs a line `Behaviour unchanged because: ...`.
+- **Dependabot** may change only dependency files, lock files and, in workflows, the version of an action.
+
+### Python lock file
+
+The gate installs exactly what `requirements-dev.txt` names, checked by hash, and only as wheels. `pytest`, `pytest-cov`, `ruff` and the build tool must be in it, so put them into the `dev` extra. Create it, and renew it after each change to `pyproject.toml`, with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv pip compile --universal --python-version 3.12 --all-extras --generate-hashes -o requirements-dev.txt pyproject.toml
+```
+
+Use the lowest Python version you support; without `requires-python`, take 3.12, which CI uses. With hatchling as the build tool, `dev` also needs `editables`.
+
+- The gate owns `.venv` and builds it again when it differs from the lock file, so packages you installed there by hand disappear.
+- A package without a ready-made wheel, one from a web address, and another module of the same repository cannot be locked. The gate refuses them.
+- The vulnerability scan reads the whole lock file, also packages for other systems.
 
 ### Hidden tests and findings
 
@@ -77,8 +97,10 @@ The gate does not trust a project's settings to say what was checked.
 - a test rewritten to assert nothing, or to expect the wrong result
 - a test deleted together with its code, or a check that was never written
 - tests made by a macro or a loop, when some of them are left out: their names are not in the source
-- code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result
+- code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result. Unusual spellings that hide code from the gate belong here too; the known ones are refused
 - a named exception on one line that is not justified
+- a weak reason after `Behaviour unchanged because:`, or a test change that has nothing to do with the code change
+- Rust code that only one of the two builds contains, when a build script decides it
 - examples in the documentation of a Rust program: Cargo runs them only for libraries
 
 ## Autopilot
@@ -129,7 +151,9 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
-To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific. Copy `AGENTS.md` too. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
+To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones. Nothing in them is project-specific. Copy `AGENTS.md` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
+
+From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 
 The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 

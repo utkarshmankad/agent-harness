@@ -13,7 +13,7 @@ Read any other document only when the milestone names it.
 2. Start from the latest `origin/main` on a branch named `feat/mNN-slug`. Other work uses `fix/`, `docs/`, `test/`, `refactor/`, `ci/` or `chore/`.
 3. Write the failing test first, then the code.
 4. Run `./verify`. Work is done only when it prints `VERIFIED`. Never claim a result you did not see.
-5. Commit, push and open a PR titled `feat(mNN): summary`. Fill every section of the PR template so the owner can judge it without reading the code, with the `./verify` result under `## Verification`.
+5. Commit, push and open a PR titled `feat(mNN): summary`. Fill every section of the PR template so the owner can judge it without reading the code, with the last line of a passing `./verify` under `## Verification`. If product code changes without a test on a branch other than `feat/` or `fix/`, add a line `Behaviour unchanged because: ...`.
 6. Push one more commit that sets the milestone to `DONE` in `plan.md`, adds `PR #<n>` and ticks its boxes.
 7. Stop. The owner merges, or the autopilot when `harness.yaml` says `auto_merge: on`.
 
@@ -42,7 +42,7 @@ These lines take priority over the skills:
 ## Layout
 Each folder under `modules` in `harness.yaml` uses one stack. Unlisted code fails the gate.
 Every test in the source must run in CI, under the name it has there. A test the gate cannot see running fails, also when only a setting or an operating system leaves it out.
-- **python:** code in `src/`, tests in `tests/`, a `dev` extra in `pyproject.toml`.
+- **python:** code in `src/`, tests in `tests/`. The `dev` extra in `pyproject.toml` lists `pytest`, `pytest-cov`, `ruff` and the build tool, such as `setuptools`. Commit `requirements-dev.txt`, and renew it after every change to the dependencies: `uv pip compile --universal --python-version 3.12 --all-extras --generate-hashes -o requirements-dev.txt pyproject.toml` (with the lowest Python version you support).
 - **java:** Maven, `src/main/java` and `src/test/java`, formatted with google-java-format. Classes named `*IT` need the failsafe plugin.
 - **javascript** (and TypeScript): npm with a committed `package-lock.json`, ESLint, Vitest with `@vitest/coverage-v8`, `strict` TypeScript. Code in `src/`, tests in `tests/` or as `src/**/*.test.ts`.
-- **rust:** committed `Cargo.lock`, and a `rust-toolchain.toml` that pins an exact version with `clippy`, `rustfmt` and `llvm-tools`. No `.cargo/config.toml` and no `rust-toolchain` file: they can replace the tools that check the code.
+- **rust:** committed `Cargo.lock`, and a `rust-toolchain.toml` that pins an exact version with `clippy`, `rustfmt` and `llvm-tools`. `overflow-checks = true` under `[profile.release]`, because the tests also run in the release build. A test that needs `debug_assert!` gets `#[cfg(debug_assertions)]`. No `.cargo/config.toml` and no `rust-toolchain` file: they can replace the tools that check the code.

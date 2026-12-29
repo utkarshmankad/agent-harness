@@ -43,7 +43,7 @@ Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `har
 - **`README.md`**: what this is, for whom, and how to run `./verify`. Do not describe features that do not exist yet.
 
 ## 4. Check
-Read all of it once as a sceptical reviewer: what would the owner regret approving? Do the plan and the design agree on names and order? Fix it. Then run `TOOL check <folder>` and fix what it reports. Never edit the gate to get a pass.
+Read all of it once as a sceptical reviewer: what would the owner regret approving? Do the plan and the design agree on names and order? Fix it. Then run `TOOL check <folder>` and fix what it reports. It also writes `.github/dependabot.yml` from `harness.yaml`. Never edit the gate to get a pass.
 
 ## 5. Publish for review
 Run `TOOL publish <folder> --private` (or `--public`, only if the owner chose it). It creates the GitHub repository, protects `main` where the plan allows, and opens the setup pull request. The tool builds the pull request description from your files, so if it reads badly (`TOOL describe <folder>` shows it), improve the files.

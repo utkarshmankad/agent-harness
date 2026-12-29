@@ -167,8 +167,12 @@ def check(folder: Path) -> str:
     """Return the last line of ./verify, or stop."""
     if run(["git", "branch", "--show-current"], folder).stdout.strip() != "harness/setup":
         raise Stop("the folder must be on the branch harness/setup")
+    try:  # one entry for each module, so Dependabot updates all of them
+        (folder / ".github" / "dependabot.yml").write_text(gate.dependabot_text(gate.load_config(folder)["modules"]), encoding="utf-8")
+    except gate.ConfigError:
+        pass  # problems() reports it
     changed = run(["git", "diff", "--name-only", "main"], folder).stdout.split()
-    gate_edits = [p for p in changed if gate.is_protected(p) and p not in ("harness.yaml", "docs/constitution.md")]
+    gate_edits = [p for p in changed if gate.is_protected(p) and p not in ("harness.yaml", "docs/constitution.md", ".github/dependabot.yml")]
     errors = problems(folder) + [f"{p}: setup may not change the gate" for p in gate_edits]
     if errors:
         raise Stop("not ready for review:\n" + "\n".join(f"  - {e}" for e in errors))

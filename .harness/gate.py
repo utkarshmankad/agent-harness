@@ -8,6 +8,7 @@
   gate.py combine               the final verdict over all CI jobs (reads RESULTS)
   gate.py pr      [--root DIR]  pull-request rules (CI only, reads PR_* and *_SHA variables)
   gate.py plan    [--root DIR]  checks plan.md on its own
+  gate.py dependabot            prints a .github/dependabot.yml that covers every module in harness.yaml
 
 Design rule: anything the gate does not understand is a failure, never a skip.
 """
@@ -350,7 +351,30 @@ def check_constitution(root: Path, has_code: bool) -> list:
 
 TITLE = re.compile(r"^(feat|fix|test|refactor|docs|ci|chore|harness)(\([a-z0-9-]+\))?: \S.*")
 BRANCH = re.compile(r"^(?:feat/m(?P<num>\d{2})-[a-z0-9-]+|(?P<kind>fix|test|refactor|docs|ci|chore|harness)/[a-z0-9-]+)$")
-VERIFICATION = re.compile(r"^#{1,6}\s*Verification\b[^\n]*\n(.*?)(?=^#{1,6}\s|\Z)", re.M | re.S | re.I)
+COMMENT = re.compile(r"<!--.*?(?:-->|\Z)|~~.*?~~|^\[[^\]\n]*\]:[^\n]*", re.S | re.M)  # hidden or crossed out on GitHub
+# The last line of ./verify when everything passed, at the start of a line. "VERIFIED (only web)" is not the whole project.
+VERIFIED = re.compile(r"^[\s>-]*(?:\./verify:\s*)?VERIFIED: ([1-9]\d*)/\1 checks passed\b", re.M)
+FAILED = re.compile(r"\bNOT[\W_]+VERIFIED\b|^[\s>-]*FAIL\b", re.M | re.I)
+UNCHANGED = re.compile(r"^[\s>*_\d.)-]*Behaviou?r unchanged because:[^\w\n]*\w[^\n]{9,}", re.M | re.I)
+HEADING = re.compile(r"\s{0,3}(#{1,6})\s+[^\w\s]*\s*(?:\d+[.)]?\s+)?(\w*)")
+
+
+def evidence_in(body: str) -> str:
+    """Everything under a 'Verification' heading. A line such as '# comment' inside a code block is no heading."""
+    found, inside, fence = [], 0, ""
+    for line in body.splitlines():
+        mark, heading = re.match(r"\s*(```|~~~)", line), HEADING.match(line)
+        if mark and fence in ("", mark.group(1)):
+            fence = "" if fence else mark.group(1)
+        elif heading and not fence:
+            level = len(heading.group(1))
+            if heading.group(2).lower() == "verification":
+                inside = inside or level
+            elif level <= inside:
+                inside = 0
+        elif inside:
+            found.append(re.sub(r"[*`]", "", line))
+    return "\n".join(found)
 
 
 def is_source(path: str) -> bool:
@@ -362,14 +386,22 @@ def is_test(path: str) -> bool:
     return bool(profile and profile.is_test(path))
 
 
+def may_update(path: str) -> bool:
+    """What Dependabot changes: dependency files, lock files and workflows."""
+    if is_protected(path):
+        return bool(re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path))
+    return any(re.fullmatch(p.MANIFESTS, path.rsplit("/", 1)[-1]) for p in PROFILES.values())
+
+
 def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
-             old_plan: str, new_plan: str, bot: bool = False, inline_tests: bool = False) -> list:
+             old_plan: str, new_plan: str, bot: bool = False, inline_tests: bool = False,
+             deleted: list | None = None) -> list:
     errors = []
     branch = BRANCH.match(ref)
     harness_pr = bool(branch and branch.group("kind") == "harness")
     guarded = [p for p in changed if is_protected(p)]
     if bot:  # Dependabot writes its own titles and bodies, but may touch only what it updates
-        return [f"{p}: Dependabot may not change this" for p in guarded if not p.startswith(".github/workflows/")]
+        return [f"{p}: Dependabot may not change this" for p in changed if not may_update(p)]
     if guarded and not harness_pr:
         errors += [f"{p}: gate files may change only on a harness/* branch" for p in guarded]
     code = [p for p in changed if is_source(p)]
@@ -380,14 +412,20 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
     if not branch:
         errors.append(f"branch name {ref!r} is not allowed; use feat/m01-slug, fix/slug, docs/slug, harness/slug ...")
         return errors
-    section = VERIFICATION.search(body or "")
-    evidence = section.group(1).strip() if section else ""
-    if "./verify" not in evidence:
-        errors.append("the PR body needs a '## Verification' section that shows the ./verify result")
+    body = COMMENT.sub("", body or "")
+    evidence = evidence_in(body)
+    if FAILED.search(evidence) or any(have != all_ for have, all_ in re.findall(r"\b(\d+)/(\d+) checks passed", evidence)):
+        errors.append("'## Verification' shows a failed ./verify; fix the cause and paste only the new result there")
+    elif not VERIFIED.search(evidence):
+        errors.append("the PR body needs a '## Verification' section with the last line of a passing ./verify, "
+                      "such as 'VERIFIED: 9/9 checks passed at 1a2b3c4'")
     product = [p for p in code if not is_test(p)]
-    if (branch.group("num") or branch.group("kind") == "fix") and product and not inline_tests \
-            and not any(is_test(p) for p in code):
-        errors.append("product code changed but no test changed")
+    if product and not inline_tests and not any(is_test(p) for p in code if p not in (deleted or ())):
+        if branch.group("num") or branch.group("kind") == "fix":
+            errors.append("product code changed but no test changed")
+        elif not harness_pr and not UNCHANGED.search(body):
+            errors.append("product code changed but no test changed; change a test, or add a line "
+                          "'Behaviour unchanged because: ...' with the reason to the PR body")
     if not branch.group("num"):
         kind = branch.group("kind")
         if not re.match(rf"{kind}[(:]", title):
@@ -437,6 +475,37 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
 
 # --------------------------------------------------------------------------- commands
 
+def dependabot_needs(modules: dict) -> list:
+    return [("github-actions", "/"), *((PROFILES[profile].ECOSYSTEM, "/" if folder == "." else "/" + folder) for folder, profile in modules.items())]
+
+
+def dependabot_text(modules: dict) -> str:
+    """The .github/dependabot.yml that covers these modules."""
+    return "version: 2\nupdates:\n" + "".join(
+        f"  - package-ecosystem: {ecosystem}\n    directory: {folder}\n    schedule:\n      interval: weekly\n"
+        f"    commit-message:\n      prefix: {'ci' if ecosystem == 'github-actions' else 'chore'}\n" for ecosystem, folder in dependabot_needs(modules))
+
+
+DEPENDABOT_KEYS = re.compile(r"(package-ecosystem|directory|schedule|commit-message|groups|labels|assignees|reviewers|milestone|ignore|cooldown|"
+                             r"versioning-strategy|open-pull-requests-limit):(?: +[\"']?([^\s\"']+)[\"']?)?")
+
+
+def check_dependabot(root: Path, modules: dict) -> list:
+    """Every module gets its updates. Only this simple layout is read; an entry written in another way does not count."""
+    path = root / ".github" / "dependabot.yml"
+    rows = [r for r in (re.sub(r"(^|\s)#.*", "", r).rstrip() for r in (path.read_text(encoding="utf-8") if path.is_file() else "").splitlines()) if r]
+    found, top = set(), [r for r in rows if not r.startswith(" ")]
+    text = "\n".join(rows) if top == ["version: 2", "updates:"] else ""
+    for entry in re.split(r"^  - (?=package-ecosystem:)", text, flags=re.M)[1:]:
+        keys = [DEPENDABOT_KEYS.fullmatch(r.strip()) for r in ("    " + entry).splitlines() if not r.startswith("     ")]
+        values = {} if None in keys else {k.group(1): k.group(2) for k in keys}
+        everything = re.search(r"dependency-name:\s*[\"']?\*[\"']?\s*$", entry, re.M)
+        if {"directory", "schedule"} <= set(values) and re.fullmatch(r"[1-9]\d*", values.get("open-pull-requests-limit", "1") or "") and not everything:
+            found.add((values["package-ecosystem"], "/" + (values["directory"] or "").strip("/")))
+    missing = [f"no update of {ecosystem} in {folder}" for ecosystem, folder in dependabot_needs(modules) if (ecosystem, folder) not in found]
+    return missing and [*missing, "write .github/dependabot.yml with: python3 .harness/gate.py dependabot > .github/dependabot.yml"]
+
+
 def modules_with_code(cfg: dict, files: list) -> list:
     code = [p for p in files if is_source(p)]
     return [m for m in cfg["modules"] if any(owner_of(p, cfg["modules"]) == m for p in code)]
@@ -451,6 +520,7 @@ def guards(run: Run, cfg: dict, files: list) -> None:
     run.record("secrets", *check_secrets(run))
     errors, note = check_actionlint(run)
     run.record("workflows", check_workflows(root) + errors, note)
+    run.record("dependency updates", check_dependabot(root, cfg["modules"]), "Dependabot")
     run.record("accepted vulnerabilities", check_exceptions(root, date.today()))
     run.record("plan.md", *check_plan(root))
     run.record("constitution and design", check_constitution(root, any(is_source(p) for p in files)))
@@ -518,6 +588,9 @@ def finish(run: Run, cfg: dict, scope: str = "") -> int:
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as page:
             page.write("| | Check | |\n|---|---|---|\n" + "".join(
                 f"| {'✅' if c['ok'] else '❌'} | {c['name']} | {c['note'].replace('|', '/')} |\n" for c in run.checks))
+            warnings = [f"- {c['name']}: {w}\n" for c in run.checks for w in c["warnings"]]
+            if warnings:
+                page.write("\n**Warnings: these do not fail the gate**\n\n" + "".join(warnings) + "\n")
     print(f"\n{'VERIFIED' if ok else 'NOT VERIFIED'}{' (' + scope + ')' if scope else ''}: {len(run.checks) - failed}/{len(run.checks)} checks passed"
           f" at {commit[:7] if commit else 'no commit yet'}"
           f"{' plus uncommitted changes' if result['uncommitted_changes'] else ''}")
@@ -539,14 +612,28 @@ def has_inline_tests(root: Path, base: str, head: str, changed: list) -> bool:
     return False
 
 
+def other_workflow_edits(root: Path, base: str, head: str, changed: list) -> list:
+    """Dependabot moves an action to a new version. Any other change to a workflow is not its own."""
+    def without_versions(revision: str, path: str) -> bytes | None:
+        # Bytes, because YAML ends a line at more characters than git does.
+        done = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=root, capture_output=True)
+        return re.sub(rb"(?m)^( *(?:- )?uses: *[\w./-]+)@[0-9a-f]{40}(?: +#[ \w./-]*)?$", rb"\1", done.stdout) if done.returncode == 0 else None
+    return [f"{path}: Dependabot may only change the version of an action here" for path in changed if path.startswith(".github/workflows/")
+            and (without_versions(base, path) is None or without_versions(base, path) != without_versions(head, path))]
+
+
 def cmd_pr(root: Path) -> int:
     env = os.environ
     base = git(root, "merge-base", env["BASE_SHA"], env["HEAD_SHA"]).strip()
-    changed = git(root, "diff", "--name-only", "--no-renames", "-z", base, env["HEAD_SHA"]).split("\0")
+    names = ("diff", "--name-only", "--no-renames", "-z")
+    changed = git(root, *names, base, env["HEAD_SHA"]).split("\0")
+    bot = env.get("PR_AUTHOR") == "dependabot[bot]"
     errors = judge_pr(env.get("PR_TITLE", ""), env.get("PR_BODY", ""), env.get("HEAD_REF", ""), env.get("PR_NUMBER", ""),
                       [p for p in changed if p], show(root, base, "plan.md"), show(root, env["HEAD_SHA"], "plan.md"),
-                      env.get("PR_AUTHOR") == "dependabot[bot]",
-                      has_inline_tests(root, base, env["HEAD_SHA"], [p for p in changed if p]))
+                      bot, has_inline_tests(root, base, env["HEAD_SHA"], [p for p in changed if p]),
+                      git(root, *names, "--diff-filter=D", base, env["HEAD_SHA"]).split("\0"))
+    if bot:
+        errors += other_workflow_edits(root, base, env["HEAD_SHA"], changed)
     print("PASS  pull request rules" if not errors else "FAIL  pull request rules")
     for error in errors:
         print(f"      - {error}")
@@ -556,7 +643,7 @@ def cmd_pr(root: Path) -> int:
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("verify", "modules", "combine", "pr", "plan"):
+    for name in ("verify", "modules", "combine", "pr", "plan", "dependabot"):
         command = commands.add_parser(name)
         command.add_argument("--root", type=Path, default=Path("."))
         if name == "verify":
@@ -569,6 +656,9 @@ def main(argv: list) -> int:
         return cmd_verify(root, args.only, args.guards)
     if args.command == "modules":
         return cmd_modules(root)
+    if args.command == "dependabot":
+        print(dependabot_text(load_config(root)["modules"]), end="")
+        return 0
     if args.command == "pr":
         return cmd_pr(root)
     if args.command == "combine":

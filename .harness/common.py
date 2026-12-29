@@ -60,14 +60,17 @@ class Run:
         self.logs.mkdir(parents=True, exist_ok=True)
         self.output = ""  # of the last command, not redacted: for reading results, never for printing
 
-    def record(self, name: str, errors: list, note: str = "") -> bool:
-        ok = not errors
-        self.checks.append({"name": name, "ok": ok, "note": note, "errors": errors[:50]})
+    def record(self, name: str, errors: list, note: str = "", warnings: list | None = None) -> bool:
+        """Errors fail the gate. Warnings are only shown."""
+        ok, warnings = not errors, warnings or []
+        self.checks.append({"name": name, "ok": ok, "note": note, "errors": errors[:50], "warnings": warnings})
         print(f"{'PASS' if ok else 'FAIL'}  {name}{'  (' + note + ')' if note else ''}", flush=True)
         for error in errors[:20]:
             print(f"      - {error}")
         if len(errors) > 20:
             print(f"      ... and {len(errors) - 20} more")
+        for warning in warnings:
+            print(f"WARN  {warning}")
         return ok
 
     def log_path(self, label: str) -> Path:
@@ -111,7 +114,7 @@ def scanner(name: str) -> tuple:
 
 
 def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> None:
-    """Fail on HIGH or CRITICAL vulnerabilities that have a fix."""
+    """Fail on HIGH or CRITICAL vulnerabilities that have a fix. Show the others as warnings."""
     tool, errors, note = scanner("trivy")
     name = f"{label}: vulnerable dependencies"
     if not tool:
@@ -124,19 +127,22 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> Non
     ignore = run.root / ".trivyignore.yaml"
     errors = run.command(f"{label} trivy", [
         tool, scan[0], "--config", str(HARNESS / "trivy.yaml"),
-        "--ignorefile", str(ignore) if ignore.is_file() else "", "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--ignore-unfixed", "--list-all-pkgs",
+        "--ignorefile", str(ignore) if ignore.is_file() else "", "--scanners", "vuln", "--list-all-pkgs",
         "--format", "json", "--output", str(out), *scan[1:]], run.root)
     if errors or not out.exists():
         run.record(name, errors or ["the scanner wrote no report"])
         return
     results = json.loads(out.read_text(encoding="utf-8")).get("Results") or []
     packages = sum(len(r.get("Packages") or []) for r in results)
-    found = {(v["PkgName"], v["InstalledVersion"], v["VulnerabilityID"], v["Severity"], v.get("FixedVersion", "?"))
+    found = {(v["PkgName"], v["InstalledVersion"], v["VulnerabilityID"], v["Severity"], v.get("FixedVersion") or "")
              for r in results for v in r.get("Vulnerabilities") or []}
-    errors = [f"{p} {have}: {cve} ({how}), fixed in {fix}" for p, have, cve, how, fix in sorted(found)]
+    errors, warnings = [], []
+    for package, have, cve, how, fix in sorted(found):
+        (errors if how in ("HIGH", "CRITICAL") and fix else warnings).append(
+            f"{package} {have}: {cve} ({how}), {'fixed in ' + fix if fix else 'no fix yet'}")
     if must_find and not packages:
         errors.append("the scanner saw no packages, so nothing was checked")
-    run.record(name, errors, f"{packages} packages")
+    run.record(name, errors, f"{packages} packages" + (f", {len(warnings)} to know about" if warnings else ""), warnings)
 
 
 def blank(text: str, token: re.Pattern) -> str:
