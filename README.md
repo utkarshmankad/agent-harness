@@ -50,7 +50,8 @@ CI then runs **Plan**, **Guards**, one job for each module with that stack's own
 | Check | Fails when |
 |---|---|
 | Source ownership | Any code file has no profile that tests it, or sits where its tools ignore it |
-| Tests | One fails, one is skipped, or none ran |
+| Tests | One fails, one is skipped, none ran, or a test in the source did not run |
+| Lint | A finding remains, also when the project's own settings or a comment for a whole file hide it |
 | Coverage | Any module is under the floor (default 80%), or any code is hidden from the measurement |
 | Dependencies | A HIGH or CRITICAL vulnerability has a fix you haven't taken |
 | Guards | Secrets, personal data, forbidden files, broken or unpinned GitHub Actions |
@@ -61,6 +62,22 @@ CI then runs **Plan**, **Guards**, one job for each module with that stack's own
 
 The result is saved to `.harness/results/verify.json` with the commit it ran on.
 On pull requests CI also checks the branch, title, evidence, one-milestone scope and that the gate itself was not touched.
+
+### Hidden tests and findings
+
+The gate does not trust a project's settings to say what was checked.
+
+- **Tests:** it reads the tests from the source and compares them with the ones that ran. Whatever hid one (a setting, `conftest.py`, `cfg`, a condition, a wrong file name) does not matter.
+- **Findings:** settings may add rules, never remove the baseline: Ruff's `E4 E7 E9 F`, the lints rustc and Clippy have on by default, ESLint's recommended rules, and SpotBugs without filters.
+- **Exceptions:** accept one named rule on one line or item: `# noqa: F401`, `#[allow(clippy::too_many_arguments)]`, `// eslint-disable-next-line no-empty`, `@SuppressFBWarnings("NP_ALWAYS_NULL")`. In Rust test files, `#![allow(dead_code)]` for a whole file is fine too.
+
+**What the gate cannot catch.** These need a reviewer:
+
+- a test rewritten to assert nothing, or to expect the wrong result
+- a test deleted together with its code, or a check that was never written
+- tests made by a macro or a loop, when some of them are left out: their names are not in the source
+- code that attacks the gate on purpose: tests, build scripts, `conftest.py`, `mvnw`, Maven extensions and tool configs written in JavaScript all run as code, and could print a false result
+- a named exception on one line that is not justified
 
 ## Autopilot
 
@@ -92,7 +109,7 @@ Every two minutes it does the first of these that applies:
 **What still waits for you.** You get a notification, and `status` says why:
 
 - every green pull request when `auto_merge` is `off`
-- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.mcp.json` and the constitution, or that change the plan
+- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json` and the constitution, or that change the plan
 - pull requests whose branch was ever aimed at a branch other than `main`
 - a leaked secret, or a question only you can answer
 - a task that is not solved after 4 attempts, or a pull request you closed

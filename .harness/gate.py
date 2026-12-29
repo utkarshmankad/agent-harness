@@ -25,7 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import HARNESS, Run, git, owner_of, repo_files, scanner  # noqa: E402
+from common import HARNESS, NOT_PRODUCT, Run, git, owner_of, repo_files, scanner  # noqa: E402
 
 TIERS = ("light", "standard")
 
@@ -58,7 +58,7 @@ class ConfigError(Exception):
 
 
 # Settings and instructions that agents load by themselves, in any folder.
-AGENT_FILES = re.compile(r"(^|/)(\.claude(/|$)|(claude|claude\.local|agents)\.md$|\.mcp\.json$)")
+AGENT_FILES = re.compile(r"(^|/)(\.(claude|codex|agents)(/|$)|(claude|claude\.local|agents|agents\.override)\.md$|\.mcp\.json$)")
 
 
 def is_protected(path: str) -> bool:
@@ -190,7 +190,7 @@ def check_ownership(files: list, modules: dict) -> list:
     errors = []
     for path in files:
         ext = os.path.splitext(path)[1].lower()
-        if ext not in SOURCE_EXT or path.startswith((".harness/", ".claude/")):
+        if ext not in SOURCE_EXT or path.startswith(NOT_PRODUCT):
             continue
         need = SOURCE_EXT[ext]
         owner = owner_of(path, modules)
@@ -351,7 +351,7 @@ VERIFICATION = re.compile(r"^#{1,6}\s*Verification\b[^\n]*\n(.*?)(?=^#{1,6}\s|\Z
 
 
 def is_source(path: str) -> bool:
-    return os.path.splitext(path)[1].lower() in SOURCE_EXT and not path.startswith((".harness/", ".claude/"))
+    return os.path.splitext(path)[1].lower() in SOURCE_EXT and not path.startswith(NOT_PRODUCT)
 
 
 def is_test(path: str) -> bool:

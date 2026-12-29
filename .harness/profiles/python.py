@@ -1,14 +1,24 @@
 """src/ holds the code, tests/ holds the tests, pyproject.toml has a 'dev' extra with the test tools."""
 from __future__ import annotations
 
+import ast
+import json
 import os
+import re
 import sys
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from common import HARNESS, Run, check_dependencies, judge_coverage, judge_tests, read_junit
+from common import HARNESS, Run, check_dependencies, judge_coverage, judge_tests, never_ran, owned_files, read_junit
 
 EXTENSIONS = (".py",)
+# Ruff's classic defaults. A project may add rules, but these always count.
+BASELINE = "E4,E7,E9,F"
+NOQA = re.compile(r"#\s*noqa\s*:\s*((?:[A-Z]+[0-9]+[\s,]*)+)")
+# Hooks that cannot change what a test's result means. Leaving tests out is caught by comparing them with the source.
+HOOKS = {"pytest_" + name for name in (
+    "plugins", "addoption", "addhooks", "configure", "unconfigure", "sessionstart", "sessionfinish", "generate_tests",
+    "make_parametrize_id", "collection_modifyitems", "collection_finish", "ignore_collect", "itemcollected", "report_header",
+    "terminal_summary", "assertrepr_compare")}
 
 
 def layout(path: str, shown: str) -> list:
@@ -19,6 +29,124 @@ def layout(path: str, shown: str) -> list:
 
 def is_test(path: str) -> bool:
     return "/tests/" in "/" + path
+
+
+def defined_tests(source: str) -> list:
+    """[(first line, line of 'def', name)] of every test function, also inside classes and conditions."""
+    found = []
+
+    def visit(body: list, prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fixture = any(re.search(r"\bfixture\b", ast.dump(d)) for d in node.decorator_list)
+                if node.name.startswith("test") and not fixture:
+                    found.append((min([node.lineno, *(d.lineno for d in node.decorator_list)]), node.lineno, prefix + node.name))
+            elif isinstance(node, ast.ClassDef):
+                visit(node.body, node.name + ".")
+            else:  # if, try, with, for, match
+                for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                    visit([n for n in getattr(node, field, None) or [] if isinstance(n, ast.AST)], prefix)
+    visit(ast.parse(source).body, "")
+    return found
+
+
+def risky_hooks(source: str) -> list:
+    """[(line, name)] of pytest hooks that could change a result."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        names = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names = [node.name]
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names = [node.id]
+        elif isinstance(node, ast.ImportFrom):
+            names = [a.asname or a.name for a in node.names]
+        elif isinstance(node, ast.keyword) and node.arg == "specname":
+            names = [str(getattr(node.value, "value", "pytest_?"))]
+        line = getattr(node, "lineno", 0) or getattr(getattr(node, "value", None), "lineno", 0)
+        found += [(line, n) for n in names if n.startswith("pytest_") and n not in HOOKS]
+    return found
+
+
+def judge_ran(folder: Path, files: list, reports: list) -> list:
+    """Every test in the source must have run, and so must every case pytest made of it."""
+    found, ran, errors = {}, set(), []
+    for path in reports:
+        report = json.loads(path.read_text(encoding="utf-8"))
+        found.update(report["found"])
+        ran.update(report["ran"])
+    if not reports:
+        return ["pytest did not say which tests it ran"]
+    where = {n: {(os.path.realpath(i["file"]), i["line"]), (os.path.realpath(i["in"]), i["name"])} for n, i in found.items()}
+    for path in files:
+        source, full = (folder / path).read_text(encoding="utf-8"), os.path.realpath(folder / path)
+        try:
+            tests, hooks = defined_tests(source), risky_hooks(source)
+        except SyntaxError as exc:
+            errors.append(f"{path}:{exc.lineno}: not valid for Python {sys.version_info[0]}.{sys.version_info[1]}")
+            continue
+        errors += [f"{path}:{line}: {name} can change the result of a test; it is not allowed" for line, name in hooks]
+        if not is_test(path) and not re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", path):
+            continue
+        for first, line, name in tests:
+            here = {n for n, places in where.items() if places & {(full, first), (full, name)}}
+            if not here & ran:
+                errors.append(never_ran(path, line, name))
+    seen = " ".join(errors)
+    return errors + [f"{n} was collected but never ran" for n in sorted(set(found) - ran)
+                     if found[n]["name"] + " never ran" not in seen]
+
+
+def judge_ruff(folder: Path, findings: list) -> list:
+    """Findings made without any 'noqa'. One line may accept one named rule; nothing wider counts."""
+    errors = []
+    for item in findings:
+        path, code = Path(item["filename"]), item["code"] or "syntax"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        row = item.get("noqa_row") or item["location"]["row"]
+        accepted = NOQA.search(lines[row - 1]) if 0 < row <= len(lines) else None
+        if code == "RUF100" or (accepted and code in re.split(r"[\s,]+", accepted.group(1))):
+            continue
+        if code == "F401" and path.name == "__init__.py":  # that is how a package offers its names
+            continue
+        shown = os.path.relpath(os.path.realpath(path), os.path.realpath(folder))
+        errors.append(f"{shown}:{item['location']['row']}: {code} {item['message']}; fix it, or accept it on that line with '# noqa: {code}'")
+    return errors
+
+
+def lint(run: Run, label: str, folder: Path, python: Path, files: list) -> list:
+    ruff = [str(python), "-m", "ruff", "check", "--no-cache"]
+    errors = run.command(f"{label} lint", [*ruff, "src", "tests"], folder)
+    version = re.search(r"^version\w*\s*=\s*3\.(\d+)", (folder / ".venv" / "pyvenv.cfg").read_text(encoding="utf-8"), re.M)
+    baseline = ["--isolated", "--select", BASELINE, *(["--target-version", f"py3{version.group(1)}"] if version else [])]
+    out = run.fresh_dir(f"{label} ruff")
+    for name, more in (("project", []), ("baseline", baseline)):
+        report = out / f"{name}.json"
+        failed = run.command(f"{label} lint {name}", [
+            *ruff, *more, "--ignore-noqa", "--no-respect-gitignore", "--exit-zero", "--output-format", "json",
+            "--output-file", str(report), *files], folder)
+        if failed or not report.exists():
+            errors += failed or [f"Ruff wrote no {name} report"]
+            continue
+        errors += [e for e in judge_ruff(folder, json.loads(report.read_text(encoding="utf-8") or "[]")) if e not in errors]
+    return errors
+
+
+def read_coverage(folder: Path, files: list, report: dict, floor: int) -> tuple:
+    """Only the code in src/ counts, and all of it."""
+    known = {os.path.realpath(folder / path): item["summary"] for path, item in report["files"].items()}
+    errors, line, branch = [], [0, 0], [0, 0]
+    for path in files:
+        if not path.startswith("src/"):
+            continue
+        summary = known.get(os.path.realpath(folder / path))
+        if summary is None:
+            errors.append(f"{path}: not in the coverage report")
+            continue
+        line = [line[0] + summary["covered_lines"], line[1] + summary["num_statements"]]
+        branch = [branch[0] + summary["covered_branches"], branch[1] + summary["num_branches"]]
+    below, note = judge_coverage({"line": tuple(line), "branch": tuple(branch)}, floor)
+    return errors + below, note
 
 
 def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
@@ -40,22 +168,22 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         stamp.write_text(wanted, encoding="utf-8")
     # Scan what is installed: trivy finds nothing in a pyproject.toml. pip only installs; it does not ship.
     check_dependencies(run, label, ["rootfs", "--skip-dirs", "**/pip", "--skip-dirs", "**/pip-*.dist-info", str(venv)], True)
+    files = owned_files(run.root, name, cfg, EXTENSIONS)
     if cfg["tier"] != "light":
-        run.record(f"{label}: lint", run.command(f"{label} lint", [str(python), "-m", "ruff", "check", "src", "tests"], folder))
+        run.record(f"{label}: lint", lint(run, label, folder, python, files), "Ruff")
     out = run.fresh_dir(f"{label} reports")
-    junit, cover = out / "junit.xml", out / "coverage.xml"
+    junit, cover = out / "junit.xml", out / "coverage.json"
+    plugins = os.pathsep.join(p for p in (str(HARNESS / "plugins"), os.environ.get("PYTHONPATH")) if p)
     errors = run.command(f"{label} tests", [
-        str(python), "-m", "pytest", "tests", "-q", f"--junitxml={junit}", "--cov=src", "--cov-branch",
-        f"--cov-config={HARNESS / 'profiles' / 'python.coveragerc'}", f"--cov-report=xml:{cover}", "--cov-fail-under=0"], folder)
+        str(python), "-m", "pytest", "tests", "-q", "-p", "harness_pytest", f"--junitxml={junit}", "--cov=src", "--cov-branch",
+        f"--cov-config={HARNESS / 'profiles' / 'python.coveragerc'}", f"--cov-report=json:{cover}", "--cov-fail-under=0"], folder,
+        {"PYTHONPATH": plugins, "HARNESS_PYTEST": str(out)})
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}
-    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + errors, f"{totals['run']} ran")
+    missing = judge_ran(folder, files, sorted(out.glob("ran-*.json")))
+    run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + missing + errors, f"{totals['run']} ran")
     if cfg["tier"] == "light":
         return
     if not cover.exists():
         run.record(f"{label}: coverage", ["no coverage report was produced"])
         return
-    node = ET.parse(cover).getroot()
-    errors, note = judge_coverage({
-        "line": (int(node.get("lines-covered", 0)), int(node.get("lines-valid", 0))),
-        "branch": (int(node.get("branches-covered", 0)), int(node.get("branches-valid", 0)))}, cfg["coverage"])
-    run.record(f"{label}: coverage", errors, note)
+    run.record(f"{label}: coverage", *read_coverage(folder, files, json.loads(cover.read_text(encoding="utf-8")), cfg["coverage"]))
