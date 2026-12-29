@@ -4,7 +4,7 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 
 ## 2.6.0
 
-- **Releases.** A tag such as `v1.2.3` starts `release.yml`: it checks the tag, runs the gate again, builds what ships, installs and starts exactly those files on Linux x86_64 and macOS arm64, and creates a draft release with checksums. You publish it. `docs/releasing.md` explains it.
+- **Releases.** A tag such as `v1.2.3` starts `release.yml`: it checks the tag, runs the gate again, builds what ships, installs and starts exactly those files on another Linux machine, and creates a draft release with checksums. You publish it. `docs/releasing.md` explains it.
 - Agents may not push version tags or create, change or delete releases.
 
 To update a project, see "Changing or updating the gate" in `README.md`. New files: `.github/workflows/release.yml` and `docs/releasing.md`.

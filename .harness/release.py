@@ -33,7 +33,6 @@ import gate  # noqa: E402
 from common import HARNESS, Run, git, repo_files  # noqa: E402
 
 TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))", re.ASCII)
-RUNNERS = {"linux-x86_64": "ubuntu-latest", "macos-arm64": "macos-latest"}
 SMOKE = "smoke-test.sh"
 
 
@@ -54,9 +53,10 @@ def version_in(tag: str) -> str:
 
 
 def this_system() -> str:
+    """Releases are built on Linux x86_64. 'try' also works on a Mac."""
     found = {("Linux", "x86_64"): "linux-x86_64", ("Darwin", "arm64"): "macos-arm64"}.get((platform.system(), platform.machine()))
     if not found:
-        raise Refuse(f"releases are built on {' and '.join(RUNNERS)}, not on {platform.system()} {platform.machine()}")
+        raise Refuse(f"this works on Linux x86_64 and on a Mac with Apple silicon, not on {platform.system()} {platform.machine()}")
     return found
 
 
@@ -87,25 +87,17 @@ def stem(root: Path, folder: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "-", name)
 
 
-def plan(root: Path) -> tuple:
-    """(build jobs, smoke-test jobs). Rust programs are built on each system. Other files run on both, so they are built once."""
-    builds, tests = [], []
+def plan(root: Path) -> list:
+    """One job for each module. It is built once, and the same file is then tested on another machine."""
+    jobs = []
     for number, (folder, profile) in enumerate(modules(root).items()):
         if profile not in BUILD:
             raise Refuse(f"release.py cannot build the profile {profile!r} yet")
         if not (root / folder / SMOKE).is_file():
             raise Refuse(f"{(Path(folder) / SMOKE).as_posix()} is missing: a small script that starts the product and checks one real result")
-        each = profile == "rust" and bool(read_cargo(root / folder)["programs"])
-        for system in RUNNERS if each else ["linux-x86_64"]:
-            job = {"folder": folder, "profile": profile, "artifact": f"release-{number}-{profile}-{system}"}
-            builds.append({**job, "name": f"{profile} ({folder}) on {system}", "runner": RUNNERS[system]})
-            tests += [{**job, "name": f"{profile} ({folder}) on {target}", "runner": RUNNERS[target], "tested": tested_name(job["artifact"], target)}
-                      for target in ([system] if each else RUNNERS)]
-    return builds, tests
-
-
-def tested_name(artifact: str, system: str) -> str:
-    return f"tested-{artifact}-on-{system}"
+        artifact = f"release-{number}-{profile}"
+        jobs.append({"folder": folder, "profile": profile, "name": f"{profile} ({folder})", "artifact": artifact, "tested": f"tested-{artifact}"})
+    return jobs
 
 
 # --------------------------------------------------------------------------- may it be released?
@@ -142,10 +134,10 @@ def cmd_check(root: Path, tag: str) -> None:
         raise Refuse(f"cannot ask GitHub for the gate runs: {asked.stderr.strip()}")
     must(judge_runs(json.loads(asked.stdout)["workflow_runs"], commit))
     release_notes(root, version)
-    builds, tests = plan(root)
+    jobs = plan(root)
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        out.write(f"commit={commit}\nbuilds={json.dumps(builds)}\ntests={json.dumps(tests)}\n")
-    print(f"{tag} may be released from {commit[:7]}: {len(builds)} build(s), {len(tests)} smoke test(s)")
+        out.write(f"commit={commit}\njobs={json.dumps(jobs)}\n")
+    print(f"{tag} may be released from {commit[:7]}: {len(jobs)} module(s)")
 
 
 # --------------------------------------------------------------------------- build
@@ -174,8 +166,7 @@ def build_source(run: Run, folder: Path, version: str, name: str, out: Path) -> 
 
 def read_cargo(folder: Path) -> dict:
     """What a Rust module ships, as Cargo itself describes the workspace. Anything that would be left out unnoticed is refused."""
-    env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
-    done = subprocess.run(["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], cwd=folder, env=env, capture_output=True, text=True)
+    done = subprocess.run(["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], cwd=folder, capture_output=True, text=True)
     if done.returncode:
         raise Refuse(f"cannot read the Rust project:\n{done.stderr.strip()}")
     data = json.loads(done.stdout)
@@ -433,12 +424,12 @@ def cmd_smoke(root: Path, tag: str, folder: str, built: Path, tested: Path) -> N
 
 def cmd_assemble(root: Path, tag: str, built: Path, out: Path) -> None:
     version = version_in(tag)
-    builds, tests = plan(root)
-    wanted, found = {b["artifact"] for b in builds}, {p.name for p in built.iterdir()}
-    everything = wanted | {t["tested"] for t in tests}
+    jobs = plan(root)
+    wanted, found = {j["artifact"] for j in jobs}, {p.name for p in built.iterdir()}
+    everything = wanted | {j["tested"] for j in jobs}
     if everything != found:
         raise Refuse(f"expected the builds and test records {sorted(everything)}, got {sorted(found)}")
-    for test in tests:  # what ships must be exactly what was started, on every system
+    for test in jobs:  # what ships must be exactly what was started
         proof = built / test["tested"] / test["tested"]
         files = {p.name: digest(p) for p in (built / test["artifact"]).iterdir() if p.is_file()}
         if not proof.is_file() or json.loads(proof.read_text(encoding="utf-8")) != files:

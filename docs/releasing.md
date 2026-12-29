@@ -13,16 +13,16 @@ Each module needs a `smoke-test.sh` in its folder, next to `Cargo.toml`, `pyproj
 
 It runs first without the product, and must fail then. Whatever it leaves running, such as a server, is stopped when it ends.
 
-| Module | What ships | Built on | In the smoke test |
-|---|---|---|---|
-| rust, a program | `.tar.gz` for each system, with the programs, `README.md` and the licence | Linux x86_64 and macOS arm64 | `./my-program` |
-| rust, a library | `.crate`, the source that crates.io takes | Linux | the unpacked source |
-| python | a wheel, only for pure Python | Linux | the commands are on the `PATH`, `python` has the package |
-| java | the `.jar` files from `target/` | Linux | `java -jar my-app-1.2.3.jar` |
-| javascript | the `.tgz` from `npm pack`, after `npm run build` if there is one | Linux | the commands are on the `PATH`, `node_modules/` has the package |
-| no module (agent-harness) | the source | Linux | the unpacked source |
+| Module | What ships | In the smoke test |
+|---|---|---|
+| rust, a program | `.tar.gz` for Linux x86_64, with the programs, `README.md` and the licence | `./my-program` |
+| rust, a library | `.crate`, the source that crates.io takes | the unpacked source |
+| python | a wheel, only for pure Python | the commands are on the `PATH`, `python` has the package |
+| java | the `.jar` files from `target/` | `java -jar my-app-1.2.3.jar` |
+| javascript | the `.tgz` from `npm pack`, after `npm run build` if there is one | the commands are on the `PATH`, `node_modules/` has the package |
+| no module (agent-harness) | the source | the unpacked source |
 
-Rust programs are tested on the system they were built for. Every other file is tested on both. If a module has several archives, each is unpacked into a folder named after it.
+Everything is built and tested on Linux x86_64, where servers run. If a module has several archives, each is unpacked into a folder named after it.
 
 What is not supported is refused, not left out:
 
@@ -34,7 +34,7 @@ What is not supported is refused, not left out:
 ## Cut a release
 
 1. In a normal pull request, set the new version in the project's own file (`Cargo.toml` and `Cargo.lock`, `pyproject.toml`, `pom.xml`, `package.json`, or `.harness/VERSION` for agent-harness) and add a section `## 1.2.3` to `CHANGELOG.md`. All modules share one version.
-2. Try it on your machine: `python3 .harness/release.py try v1.2.3`
+2. Try it on your machine, Linux or Mac: `python3 .harness/release.py try v1.2.3`
 3. Merge the pull request and wait until the gate on `main` is green.
 4. Optional dry run on GitHub. It does everything except create the release:
    `gh workflow run release.yml -f tag=v1.2.3`
@@ -63,8 +63,6 @@ A draft that you never published can go: `gh release delete v1.2.3 --cleanup-tag
 
 ## Good to know
 
-- macOS files are not signed by Apple. After a download with a browser, macOS blocks them until you run `xattr -d com.apple.quarantine <file>`.
 - A Linux program needs a glibc at least as new as the one on GitHub's `ubuntu-latest`.
 - An npm package installs the newest dependencies its `package.json` allows, not the ones in your lock file.
-- macOS runners use up the free minutes of a private repository much faster than Linux ones. Only releases and dry runs use them.
 - Whoever may push to the repository can push a tag. A tag that is not on `main` would run its own copy of `release.yml`, so protect tags in the repository settings when others have access.

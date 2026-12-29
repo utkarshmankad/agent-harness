@@ -11,7 +11,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_gate  # noqa: E402
@@ -25,11 +24,6 @@ SHA = "a" * 40
 
 def gate_run(**more):
     return {"head_sha": SHA, "head_branch": "main", "event": "push", "run_number": 5, "status": "completed", "conclusion": "success", **more}
-
-
-def cargo(programs=("demo",)):
-    """Stands in for Cargo, which not every machine has."""
-    return mock.patch.object(release, "read_cargo", lambda folder: {"programs": list(programs)})
 
 
 def jobs(text):
@@ -97,19 +91,11 @@ class Check(test_gate.Project):
         self.write("api/src/main.rs", "fn main() {}\n")
         self.write("web/src/a.js", "\n")
         self.write("api/smoke-test.sh", "")
-        with cargo(), self.assertRaisesRegex(release.Refuse, "web/smoke-test.sh is missing"):
+        with self.assertRaisesRegex(release.Refuse, "web/smoke-test.sh is missing"):
             release.plan(self.dir)
         self.write("web/smoke-test.sh", "")
-        with cargo():
-            builds, tests = release.plan(self.dir)
-        self.assertEqual([(b["folder"], b["runner"]) for b in builds], [("api", "ubuntu-latest"), ("api", "macos-latest"), ("web", "ubuntu-latest")])
-        self.assertEqual([(t["artifact"], t["runner"]) for t in tests],
-                         [("release-0-rust-linux-x86_64", "ubuntu-latest"), ("release-0-rust-macos-arm64", "macos-latest"),
-                          ("release-1-javascript-linux-x86_64", "ubuntu-latest"), ("release-1-javascript-linux-x86_64", "macos-latest")])
-        self.assertEqual(len({t["tested"] for t in tests}), 4)
-        with cargo(programs=()):  # a library gives the same file everywhere, so it is built once
-            builds, tests = release.plan(self.dir)
-        self.assertEqual(([b["runner"] for b in builds[:-1]], [t["runner"] for t in tests[:2]]), (["ubuntu-latest"], ["ubuntu-latest", "macos-latest"]))
+        self.assertEqual([(j["folder"], j["artifact"], j["tested"]) for j in release.plan(self.dir)],
+                         [("api", "release-0-rust", "tested-release-0-rust"), ("web", "release-1-javascript", "tested-release-1-javascript")])
 
     def test_every_profile_can_be_built(self):
         self.assertEqual(set(release.BUILD), {*release.gate.PROFILES, "source"})
@@ -118,14 +104,13 @@ class Check(test_gate.Project):
 class Files(test_gate.Project):
     def setUp(self):
         super().setUp()
-        self.configure("  .: rust\n")
-        self.write("src/main.rs", "fn main() {}\n")
-        self.write("smoke-test.sh", "")
+        self.configure("  api: rust\n  web: javascript\n")
+        self.write("api/src/main.rs", "fn main() {}\n")
+        self.write("web/src/a.js", "\n")
+        self.write("api/smoke-test.sh", "")
+        self.write("web/smoke-test.sh", "")
         self.write("CHANGELOG.md", "## 1.2.3\n\n- Good.\n")
-        patched = cargo()
-        patched.start()
-        self.addCleanup(patched.stop)
-        for job in release.plan(self.dir)[1]:
+        for job in release.plan(self.dir):
             file = self.dir / f"built/{job['artifact']}/{job['artifact']}.tar.gz"
             self.write(str(file.relative_to(self.dir)), job["name"])
             self.write(f"built/{job['tested']}/{job['tested']}", json.dumps({file.name: release.digest(file)}))
@@ -135,12 +120,12 @@ class Files(test_gate.Project):
         release.cmd_assemble(self.dir, "v1.2.3", self.dir / "built", self.dir / "out")
 
     def test_ships_only_what_was_tested(self):
-        name = "release-0-rust-macos-arm64"
+        name = "release-1-javascript"
         self.write(f"built/{name}/{name}.tar.gz", "changed after its test")
         with self.assertRaisesRegex(release.Refuse, "not the ones its smoke test started"):
             self.assemble()
         self.setUp()
-        tested = release.tested_name(name, "macos-arm64")
+        tested = f"tested-{name}"
         (self.dir / "built" / tested / tested).unlink()
         with self.assertRaisesRegex(release.Refuse, "not the ones its smoke test started"):
             self.assemble()
@@ -176,11 +161,11 @@ class Files(test_gate.Project):
         self.assertEqual((self.dir / "out/notes.md").read_text(), "- Good.\n")
 
     def test_refuses_what_it_did_not_expect(self):
-        name = "release-0-rust-macos-arm64"
+        name = "release-1-javascript"
         for path in (f"built/{name}/-draft=false", "built/release-9-extra/x", f"built/{name}/SHA256SUMS", f"built/{name}/a b",
-                     f"built/{name}/release-0-rust-linux-x86_64.tar.gz"):
+                     f"built/{name}/release-0-rust.tar.gz"):
             self.write(path, "")
-            proof = self.dir / "built" / release.tested_name(name, "macos-arm64") / release.tested_name(name, "macos-arm64")
+            proof = self.dir / f"built/tested-{name}/tested-{name}"
             good = proof.read_text()
             if "extra" not in path:  # tested, and still refused
                 proof.write_text(json.dumps({**json.loads(good), Path(path).name: release.digest(self.dir / path)}))
@@ -248,11 +233,6 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_input_reaches_the_shell_only_as_a_variable(self):
         for script in re.findall(r"run: (?:\|\n((?: {10}.*\n|\n)+)|(.*))", self.text):
             self.assertNotIn("${{", "".join(script))
-
-    def test_macos_only_for_releases(self):
-        for path in WORKFLOW.parent.glob("*.yml"):
-            if path != WORKFLOW:
-                self.assertNotIn("macos", path.read_text(), path.name)
 
     def test_the_draft_script(self):
         script = re.sub(r"^ {10}", "", self.text[self.text.rindex("run: |\n") + 7:], flags=re.M)

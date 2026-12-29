@@ -144,7 +144,7 @@ Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`,
 
 ## Releases
 
-Push a tag such as `v1.2.3`. `release.yml` checks it, runs the whole gate again, builds what ships for each module, starts exactly those files on Linux x86_64 and macOS arm64, and creates a **draft** release with checksums and the notes from `CHANGELOG.md`. You publish it by hand; that is the approval. Started by hand, it is a dry run without the draft.
+Push a tag such as `v1.2.3`. `release.yml` checks it, runs the whole gate again, builds what ships for each module, starts exactly those files on another Linux machine, and creates a **draft** release with checksums and the notes from `CHANGELOG.md`. You publish it by hand; that is the approval. Started by hand, it is a dry run without the draft.
 
 [docs/releasing.md](docs/releasing.md) explains how to cut a release, what each stack ships and how to roll back.
 
