@@ -243,6 +243,9 @@ def read_lints(text: str) -> tuple:
     return sorted(n for n in on if "::" not in n), {n.replace("-", "_") for n in on}, {n.replace("-", "_") for n in groups}
 
 
+# Only these names ever need r#. On any other name it is a second spelling of the same word.
+KEYWORDS = ("abstract|as|async|await|become|box|break|const|continue|do|dyn|else|enum|extern|false|final|fn|for|gen|if|impl|in|let|loop|macro|match|"
+            "mod|move|mut|override|priv|pub|ref|return|static|struct|trait|true|try|type|typeof|unsafe|unsized|use|virtual|where|while|yield")
 RUST_FILE = r'"(?!(?:[^"]*/)?build\.rs")[^"\\]*\.rs"'
 GENERATED = r'concat!\s*\(\s*env!\s*\(\s*"OUT_DIR"\s*\)\s*,\s*"/(?!\.\.)[^"\\/]*\.rs"\s*,?\s*\)'  # by a build script
 
@@ -274,7 +277,7 @@ def check_suppressions(folder: Path, files: list, lints: set, groups: set) -> li
             where = f"{path}:{line_at(text, match.start())}"
             if wide and re.search(r"\brustfmt(_skip|\s*::\s*skip)\b", inside):
                 errors.append(f"{where}: rustfmt may be switched off only for one item")
-            if re.search(r"\br#(path|cfg|cfg_attr|allow|expect|test|ignore|should_panic|coverage|rustfmt|clippy|not|any|all|debug_assertions)\b", inside):
+            if re.search(rf"\br#(?!(?:{KEYWORDS})\b)", inside):
                 errors.append(f"{where}: write this attribute without r#")
             named = [m.end() for m in re.finditer(r"(?:^|,)\s*path\s*=", inside)]
             if any(not re.compile(rf"\s*{RUST_FILE}\s*[,)\]]").match(code, match.end() + at) for at in named):
