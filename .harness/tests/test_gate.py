@@ -488,7 +488,8 @@ class Hook(Project):
                         "git push origin main", "git push origin HEAD:main", "git -C . push origin feat/x:refs/heads/main",
                         "git push --force origin feat/m01-x", "git push --no-verify", "cat .env", "cp .env.local /tmp/a",
                         "sed -i 's/80/50/' harness.yaml", "echo x > .harness/gate.py", "rm -rf .harness", "cp /tmp/x harness.yaml", "cat a >>verify",
-                        "git checkout other -- .github/workflows/gate.yml", "gh repo edit --visibility public"):
+                        "git checkout other -- .github/workflows/gate.yml", "gh repo edit --visibility public",
+                        "git push \\\n  origin main", "if true; then git push origin main; fi", "for x in 1; do rm .harness/gate.py; done"):
             self.assertEqual(self.ask("Bash", command=command), 2, command)
         self.assertEqual(self.ask("Bash", on="main", command="git push"), 2)
         self.assertEqual(self.ask("Bash", on="main", command="git merge feat/x"), 2)
@@ -504,7 +505,11 @@ class Hook(Project):
                         "gh release -R a/b create v1", "gh -R a/b release edit v1 --draft=false", "gh release delete-asset v1 x", "gh release upload v1 x",
                         "gh api -X POST repos/a/b/git/refs -f ref=refs/tags/v1", "gh api repos/a/b/releases -ftag_name=v1", "gh api -XDELETE /repos/a/b/releases/3",
                         "gh api --method=PATCH repos/a/b/releases/3", "gh api -iXPOST repos/a/b/releases", "gh api --input=x repos/a/b/git/tags",
-                        "gh api graphql -f query='mutation { createRelease(input: {}) { x } }'"):
+                        "gh api graphql -f query='mutation { createRelease(input: {}) { x } }'",
+                        "gh api graphql -f query='mutation {\n  createRef(input: {}) { x }\n}'", "bash -c 'gh release create v1'", "env -i gh release new v1",
+                        "if true; then gh release create v1; fi", "timeout 9 gh release edit v1", "gh \\\n  release \\\n  create v1",
+                        "gh api 'repos/a/b/releases?x=1&y=2' -X POST", "bash -c 'git push origin v1.2.3'", "timeout 9 git push --tags",
+                        "git push --mirr origin", "git push --al origin", "git push --branches origin"):
             for on in ("feat/m01-x", "harness/x"):
                 self.assertEqual(self.ask("Bash", on=on, command=command), 2, command)
         for command in ("gh release view v1.2.3", "gh release list -R a/b", "gh release download v1", "gh api repos/a/b/releases", "gh release --help",

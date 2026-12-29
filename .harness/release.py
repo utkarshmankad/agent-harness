@@ -4,8 +4,9 @@
   release.py try TAG            on your machine: build and test what would ship for this system; changes nothing on GitHub
   release.py check TAG          may this commit be released? (CI; writes the jobs to GITHUB_OUTPUT)
   release.py build TAG FOLDER OUT       build one module for this system
-  release.py smoke TAG FOLDER FILES     install the built files in an empty folder and run the module's smoke-test.sh
-  release.py assemble TAG FILES OUT     collect everything, with checksums and notes
+  release.py smoke TAG FOLDER FILES TESTED   install the built files in an empty folder, run the module's smoke-test.sh
+                                        and write the checksums of what was tested
+  release.py assemble TAG FILES TESTED OUT   collect everything that was tested, with checksums and notes
 
 Design rule: anything it does not understand stops the release. It never publishes anything.
 """
@@ -19,10 +20,12 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -85,19 +88,24 @@ def stem(root: Path, folder: str) -> str:
 
 
 def plan(root: Path) -> tuple:
-    """(build jobs, smoke-test jobs). Rust is built on each system; the other files run on both, so they are built once."""
+    """(build jobs, smoke-test jobs). Rust programs are built on each system. Other files run on both, so they are built once."""
     builds, tests = [], []
     for number, (folder, profile) in enumerate(modules(root).items()):
         if profile not in BUILD:
             raise Refuse(f"release.py cannot build the profile {profile!r} yet")
         if not (root / folder / SMOKE).is_file():
             raise Refuse(f"{(Path(folder) / SMOKE).as_posix()} is missing: a small script that starts the product and checks one real result")
-        for system in RUNNERS if profile == "rust" else ["linux-x86_64"]:
+        each = profile == "rust" and bool(read_cargo(root / folder)["programs"])
+        for system in RUNNERS if each else ["linux-x86_64"]:
             job = {"folder": folder, "profile": profile, "artifact": f"release-{number}-{profile}-{system}"}
             builds.append({**job, "name": f"{profile} ({folder}) on {system}", "runner": RUNNERS[system]})
-            tests += [{**job, "name": f"{profile} ({folder}) on {target}", "runner": RUNNERS[target]}
-                      for target in ([system] if profile == "rust" else RUNNERS)]
+            tests += [{**job, "name": f"{profile} ({folder}) on {target}", "runner": RUNNERS[target], "tested": tested_name(job["artifact"], target)}
+                      for target in ([system] if each else RUNNERS)]
     return builds, tests
+
+
+def tested_name(artifact: str, system: str) -> str:
+    return f"tested-{artifact}-on-{system}"
 
 
 # --------------------------------------------------------------------------- may it be released?
@@ -164,27 +172,49 @@ def build_source(run: Run, folder: Path, version: str, name: str, out: Path) -> 
     must(run.command("release source", ["git", "archive", "--format=tar.gz", f"--prefix={top}/", "-o", str(out / f"{top}.tar.gz"), "HEAD"], folder))
 
 
+def read_cargo(folder: Path) -> dict:
+    """What a Rust module ships, as Cargo itself describes the workspace. Anything that would be left out unnoticed is refused."""
+    env = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+    done = subprocess.run(["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], cwd=folder, env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise Refuse(f"cannot read the Rust project:\n{done.stderr.strip()}")
+    data = json.loads(done.stdout)
+    kinds = {p["id"]: {k for t in p["targets"] for k in t["kind"]} for p in data["packages"]}
+    private = [p for p in data["packages"] if p["publish"] == []]
+    public = [p for p in data["packages"] if p["publish"] != []]
+    if any(kinds[p["id"]] & {"cdylib", "staticlib"} for p in public or private):
+        raise Refuse("release.py cannot ship a cdylib or staticlib yet; if it is not a product of its own, set publish = false in its Cargo.toml")
+    programs = [p for p in public if "bin" in kinds[p["id"]]] or ([] if public else [p for p in private if "bin" in kinds[p["id"]]])
+    libraries = [] if programs else public
+    if not programs and not libraries:
+        raise Refuse("this Rust module has no program, and publish = false on every library, so there is nothing to release")
+    ships = [p["id"] for p in programs or libraries]
+    return {"programs": programs, "libraries": libraries, "target": Path(data["target_directory"]),
+            "left out": [p["name"] for p in data["packages"] if p["id"] not in ships]}
+
+
 def build_rust(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
-    must(run.command("release metadata", ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], folder))
-    packages = gate.PROFILES["rust"].read_metadata(run.output)
-    target = Path(json.loads(next(r for r in run.output.splitlines() if r.startswith("{")))["target_directory"])
-    programs = [p for p in packages if any("bin" in t["kind"] for t in p["targets"])]
-    for package in programs or packages:
+    cargo = read_cargo(folder)
+    programs, ships = cargo["programs"], cargo["programs"] or cargo["libraries"]
+    if cargo["left out"]:
+        print(f"note    not shipped on their own: {', '.join(cargo['left out'])}")
+    for package in ships:
         same_version(f"Cargo.toml of {package['name']}", package["version"], version)
+    chosen = [word for p in ships for word in ("-p", p["name"])]
     if not programs:  # a library ships as the file crates.io takes
-        must(run.command("release package", ["cargo", "package", "--workspace", "--locked"], folder))
-        for package in packages:
-            shutil.copy(target / "package" / f"{package['name']}-{version}.crate", out)
+        must(run.command("release package", ["cargo", "package", "--locked", *chosen], folder))
+        for package in ships:
+            shutil.copy(cargo["target"] / "package" / f"{package['name']}-{version}.crate", out)
         return
-    must(run.command("release build", ["cargo", "build", "--release", "--locked", "--workspace", "--message-format", "json-render-diagnostics"], folder))
-    ours, made = {p["id"] for p in packages}, []
+    must(run.command("release build", ["cargo", "build", "--release", "--locked", "--bins", *chosen, "--message-format", "json-render-diagnostics"], folder))
+    ours, made = {p["id"] for p in programs}, []
     for row in run.output.splitlines():
         part = json.loads(row) if row.startswith('{"reason":"compiler-artifact"') else {}
         if part.get("executable") and part["package_id"] in ours and "bin" in part["target"]["kind"]:
             made.append(Path(part["executable"]))
     wanted = {t["name"] for p in programs for t in p["targets"] if "bin" in t["kind"]}
     if {p.name for p in made} != wanted:
-        raise Refuse(f"Cargo built {sorted(p.name for p in made)}, not {sorted(wanted)}")
+        raise Refuse(f"Cargo built {sorted(p.name for p in made)}, not {sorted(wanted)}; programs with required-features cannot be released yet")
     top = f"{name}-{version}-{this_system()}"
     pack(out / f"{top}.tar.gz", top, sorted(made) + texts(run.root))
 
@@ -214,18 +244,43 @@ def build_python(run: Run, folder: Path, version: str, name: str, out: Path) -> 
 
 def build_java(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
     maven = str(folder / "mvnw") if (folder / "mvnw").exists() else "mvn"
-    must(run.command("release version", [maven, "-B", "-ntp", "-q", "help:evaluate", "-Dexpression=project.version", "-DforceStdout"], folder))
-    same_version("pom.xml", (run.output.strip().splitlines() or [""])[-1], version)
+    pom = run.fresh_dir("release pom") / "pom.xml"
+    must(run.command("release version", [maven, "-B", "-ntp", f"{gate.PROFILES['java'].HELP}:effective-pom", f"-Doutput={pom}"], folder))
+    tree = ET.parse(pom).getroot()
+    projects, wanted = [p for p in tree.iter() if p.tag.endswith("}project") or p.tag == "project"], []
+    for project in projects:
+        name, packaging = text_of(project, "artifactId"), text_of(project, "packaging") or "jar"
+        same_version(f"pom.xml of {name}", text_of(project, "version"), version)
+        if packaging == "jar":
+            wanted.append(Path(text_of(project, "build", "directory")) / f"{text_of(project, 'build', 'finalName')}.jar")
+        elif packaging != "pom":
+            raise Refuse(f"pom.xml of {name}: release.py cannot ship the packaging {packaging!r} yet")
     must(run.command("release jar", [maven, "-B", "-ntp", "clean", "package", "-DskipTests"], folder))  # the gate job runs the tests
-    jars = [p for p in sorted(folder.glob("**/target/*.jar")) if not re.search(r"^original-|-(sources|javadoc|tests|test-sources)\.jar$", p.name)]
-    if not jars or len({p.name for p in jars}) != len(jars):
-        raise Refuse(f"expected .jar files with different names in target/, got {[p.name for p in jars]}")
+    missing = [str(p) for p in wanted if not p.is_file()]
+    if missing or not wanted:
+        raise Refuse(f"Maven did not build {missing or 'any .jar'}")
+    jars = {p.resolve() for p in folder.glob("**/target/*.jar") if not re.search(r"^original-|-(sources|javadoc|tests|test-sources)\.jar$", p.name)}
+    jars = sorted(jars | {p.resolve() for p in wanted})
+    if len({p.name for p in jars}) != len(jars):
+        raise Refuse(f"two .jar files have the same name: {[p.name for p in jars]}")
     for jar in jars:
         shutil.copy(jar, out)
 
 
+def text_of(node: ET.Element, *path: str) -> str:
+    """The text of a direct child, or of a child of that child, whatever its XML namespace."""
+    for tag in path:
+        node = next((c for c in node if c.tag.rsplit("}", 1)[-1] == tag), None)
+        if node is None:
+            return ""
+    return (node.text or "").strip()
+
+
 def build_javascript(run: Run, folder: Path, version: str, name: str, out: Path) -> None:
-    same_version("package.json", json.loads((folder / "package.json").read_text(encoding="utf-8")).get("version", ""), version)
+    package = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+    if "workspaces" in package:
+        raise Refuse("release.py cannot ship npm workspaces yet; list each package as a module of its own in harness.yaml")
+    same_version("package.json", package.get("version", ""), version)
     must(run.command("release install", ["npm", "ci", "--no-audit", "--no-fund"], folder))
     must(run.command("release build", ["npm", "run", "build", "--if-present"], folder))
     must(run.command("release pack", ["npm", "pack", "--pack-destination", str(out)], folder))
@@ -268,23 +323,59 @@ def unpack(path: Path, app: Path) -> None:
                 target.chmod(member.mode & 0o777)
 
 
-def install_files(run: Run, folder: Path, files: list, app: Path) -> None:
+def install_files(run: Run, folder: Path, files: list, app: Path, venv: Path) -> None:
+    """The content of one archive goes straight into the folder. Several get a folder each, named after the file."""
+    archives = [p for p in files if p.name.endswith((".tar.gz", ".crate"))]
     for path in files:
-        unpack(path, app) if path.name.endswith((".tar.gz", ".crate")) else shutil.copy(path, app)
+        if path not in archives:
+            shutil.copy(path, app)
+        else:
+            unpack(path, app if len(archives) == 1 else app / re.sub(r"\.(tar\.gz|crate)$", "", path.name))
 
 
-def before_python(run: Run, folder: Path, app: Path) -> None:
-    """What the product needs, from the lock file, but not the product."""
+def before_python(run: Run, folder: Path, venv: Path) -> None:
+    """Everything from the lock file, but not the product."""
     _, lock = locked_python(run, folder)
-    must(run.command("release venv", [sys.executable, "-m", "venv", str(app)], folder))
-    must(run.command("release packages", [str(app / "bin/python"), "-m", "pip", "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(lock)], app))
+    must(run.command("release venv", [sys.executable, "-m", "venv", str(venv)], folder))
+    must(run.command("release packages", [str(venv / "bin/python"), "-m", "pip", "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(lock)], venv))
 
 
-def install_python(run: Run, folder: Path, files: list, app: Path) -> None:
-    must(run.command("release install", [str(app / "bin/python"), "-m", "pip", "install", "-q", "--no-index", "--no-deps", *map(str, files)], app))
+# Prints the packages that nobody who installs the wheel would get, then those that are missing.
+UNNEEDED = """
+import importlib.metadata as m, json, re, sys
+from pip._vendor.packaging.requirements import Requirement
+plain = lambda name: re.sub(r"[-_.]+", "-", name).lower()
+have = {plain(d.metadata["Name"]): d for d in m.distributions()}
+todo, seen, missing = [(plain(sys.argv[1]), "")], set(), set()
+while todo:
+    name, extra = todo.pop()
+    if (name, extra) in seen:
+        continue
+    seen.add((name, extra))
+    if name not in have:
+        missing.add(name)
+        continue
+    for text in have[name].requires or []:
+        need = Requirement(text)
+        if need.marker is None or need.marker.evaluate({"extra": extra}):
+            todo += [(plain(need.name), e) for e in ("", *need.extras)]
+print(json.dumps([sorted(set(have) - {name for name, _ in seen} - {"pip"}), sorted(missing)]))
+"""
 
 
-def install_javascript(run: Run, folder: Path, files: list, app: Path) -> None:
+def install_python(run: Run, folder: Path, files: list, app: Path, venv: Path) -> None:
+    """The wheel and only what it asks for, in the locked versions. A package from the 'dev' extra would hide a missing one."""
+    python = str(venv / "bin/python")
+    must(run.command("release install", [python, "-m", "pip", "install", "-q", "--no-index", "--no-deps", *map(str, files)], app))
+    must(run.command("release needs", [python, "-c", UNNEEDED, files[0].name.split("-")[0]], app))
+    unneeded, missing = json.loads(run.output.strip().splitlines()[-1])
+    if missing:
+        raise Refuse(f"the wheel needs {', '.join(missing)}, which the lock file does not install")
+    if unneeded:
+        must(run.command("release uninstall", [python, "-m", "pip", "uninstall", "-q", "-y", *unneeded], app))
+
+
+def install_javascript(run: Run, folder: Path, files: list, app: Path, venv: Path) -> None:
     (app / "package.json").write_text('{"private": true}\n', encoding="utf-8")
     must(run.command("release install", ["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", *map(str, files)], app))
 
@@ -292,32 +383,41 @@ def install_javascript(run: Run, folder: Path, files: list, app: Path) -> None:
 INSTALL = {"python": install_python, "javascript": install_javascript}
 
 
-def run_smoke(script: Path, root: Path, app: Path) -> tuple:
-    path = os.pathsep.join([str(app), str(app / "bin"), str(app / "node_modules/.bin"), os.environ["PATH"]])
+def run_smoke(script: Path, root: Path, app: Path, venv: Path) -> tuple:
+    path = os.pathsep.join([str(app), str(app / "node_modules/.bin"), str(venv / "bin"), os.environ["PATH"]])
     env = {k: v for k, v in os.environ.items() if not re.match(r"(GITHUB|GH|ACTIONS|RUNNER)_|(PYTHONPATH|NODE_PATH|CLASSPATH)$", k)}
-    try:
-        done = subprocess.run(["bash", "-eu", "-o", "pipefail", str(script), str(root)], cwd=app, env={**env, "PATH": path}, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=600)
-    except subprocess.TimeoutExpired:
-        return False, "it did not end within 10 minutes"
-    return done.returncode == 0, done.stdout
+    with tempfile.TemporaryFile() as log:  # not a pipe: a server left running would keep it open
+        started = subprocess.Popen(["bash", "-eu", "-o", "pipefail", str(script), str(root)], cwd=app, env={**env, "PATH": path},
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            ok, late = started.wait(timeout=600) == 0, ""
+        except subprocess.TimeoutExpired:
+            ok, late = False, "\nit did not end within 10 minutes"
+        try:
+            os.killpg(started.pid, signal.SIGKILL)  # whatever the script left running
+        except (ProcessLookupError, PermissionError):  # nothing is left; macOS says it the second way
+            pass
+        started.wait()
+        log.seek(0)
+        return ok, log.read().decode(errors="replace") + late
 
 
-def cmd_smoke(root: Path, tag: str, folder: str, built: Path) -> None:
+def cmd_smoke(root: Path, tag: str, folder: str, built: Path, tested: Path) -> None:
     version_in(tag)
     files, script, profile = sorted(p.resolve() for p in built.iterdir()), (root / folder / SMOKE).resolve(), modules(root)[folder]
     if not files or not script.is_file():
         raise Refuse(f"nothing to test, or {SMOKE} is missing")
     run, sums = Run(root), {p: digest(p) for p in files}
     with tempfile.TemporaryDirectory() as place:
-        app = Path(place).resolve() / "app"
+        empty, app, venv = (Path(place).resolve() / name for name in ("empty", "app", "venv"))
+        empty.mkdir()
         app.mkdir()
         if profile == "python":
-            before_python(run, root / folder, app)
-        if run_smoke(script, root, app)[0]:
+            before_python(run, root / folder, venv)
+        if run_smoke(script, root, empty, venv)[0]:
             raise Refuse(f"{SMOKE} passes without the product, so it proves nothing. Start the product from the current folder, as in ./my-program")
-        INSTALL.get(profile, install_files)(run, root / folder, files, app)
-        ok, output = run_smoke(script, root, app)
+        INSTALL.get(profile, install_files)(run, root / folder, files, app, venv)
+        ok, output = run_smoke(script, root, app, venv)
     print(output.rstrip())
     if not ok:
         raise Refuse(f"{SMOKE} failed on {this_system()}")
@@ -325,15 +425,23 @@ def cmd_smoke(root: Path, tag: str, folder: str, built: Path) -> None:
         if digest(path) != sums[path]:
             raise Refuse(f"the smoke test changed {path.name}")
         print(f"tested  {sums[path]}  {path.name}  on {this_system()}")
+    tested.parent.mkdir(parents=True, exist_ok=True)
+    tested.write_text(json.dumps({p.name: sums[p] for p in files}), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- collect
 
-def cmd_assemble(root: Path, tag: str, built: Path, out: Path) -> None:
+def cmd_assemble(root: Path, tag: str, built: Path, tested: Path, out: Path) -> None:
     version = version_in(tag)
-    wanted, found = {b["artifact"] for b in plan(root)[0]}, {p.name for p in built.iterdir()}
+    builds, tests = plan(root)
+    wanted, found = {b["artifact"] for b in builds}, {p.name for p in built.iterdir()}
     if wanted != found:
         raise Refuse(f"expected the builds {sorted(wanted)}, got {sorted(found)}")
+    for test in tests:  # what ships must be exactly what was started, on every system
+        proof = tested / test["tested"]
+        files = {p.name: digest(p) for p in (built / test["artifact"]).iterdir() if p.is_file()}
+        if not proof.is_file() or json.loads(proof.read_text(encoding="utf-8")) != files:
+            raise Refuse(f"the files of {test['name']} are not the ones its smoke test started")
     target, rows = out / "files", []
     target.mkdir(parents=True)
     for path in sorted(p for name in wanted for p in (built / name).iterdir()):
@@ -358,8 +466,8 @@ def cmd_try(root: Path, tag: str) -> None:
     plan(root)
     for folder in modules(root):
         with tempfile.TemporaryDirectory() as place:
-            cmd_build(root, tag, folder, Path(place))
-            cmd_smoke(root, tag, folder, Path(place))
+            cmd_build(root, tag, folder, Path(place) / "built")
+            cmd_smoke(root, tag, folder, Path(place) / "built", Path(place) / "tested")
     print(f"\n{tag} can be built and started on {this_system()}. Nothing was released.")
 
 
@@ -367,7 +475,7 @@ def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path("."))
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files")), ("assemble", ("files", "out"))):
+    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files", "tested")), ("assemble", ("files", "tested", "out"))):
         command = commands.add_parser(name)
         for word in ("tag", *more):
             command.add_argument(word, type=str if word in ("tag", "folder") else Path)

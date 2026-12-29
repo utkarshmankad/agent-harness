@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_gate  # noqa: E402
@@ -23,6 +25,11 @@ SHA = "a" * 40
 
 def gate_run(**more):
     return {"head_sha": SHA, "head_branch": "main", "event": "push", "run_number": 5, "status": "completed", "conclusion": "success", **more}
+
+
+def cargo(programs=("demo",)):
+    """Stands in for Cargo, which not every machine has."""
+    return mock.patch.object(release, "read_cargo", lambda folder: {"programs": list(programs)})
 
 
 def jobs(text):
@@ -90,14 +97,19 @@ class Check(test_gate.Project):
         self.write("api/src/main.rs", "fn main() {}\n")
         self.write("web/src/a.js", "\n")
         self.write("api/smoke-test.sh", "")
-        with self.assertRaisesRegex(release.Refuse, "web/smoke-test.sh is missing"):
+        with cargo(), self.assertRaisesRegex(release.Refuse, "web/smoke-test.sh is missing"):
             release.plan(self.dir)
         self.write("web/smoke-test.sh", "")
-        builds, tests = release.plan(self.dir)
+        with cargo():
+            builds, tests = release.plan(self.dir)
         self.assertEqual([(b["folder"], b["runner"]) for b in builds], [("api", "ubuntu-latest"), ("api", "macos-latest"), ("web", "ubuntu-latest")])
         self.assertEqual([(t["artifact"], t["runner"]) for t in tests],
                          [("release-0-rust-linux-x86_64", "ubuntu-latest"), ("release-0-rust-macos-arm64", "macos-latest"),
                           ("release-1-javascript-linux-x86_64", "ubuntu-latest"), ("release-1-javascript-linux-x86_64", "macos-latest")])
+        self.assertEqual(len({t["tested"] for t in tests}), 4)
+        with cargo(programs=()):  # a library gives the same file everywhere, so it is built once
+            builds, tests = release.plan(self.dir)
+        self.assertEqual(([b["runner"] for b in builds[:-1]], [t["runner"] for t in tests[:2]]), (["ubuntu-latest"], ["ubuntu-latest", "macos-latest"]))
 
     def test_every_profile_can_be_built(self):
         self.assertEqual(set(release.BUILD), {*release.gate.PROFILES, "source"})
@@ -110,12 +122,46 @@ class Files(test_gate.Project):
         self.write("src/main.rs", "fn main() {}\n")
         self.write("smoke-test.sh", "")
         self.write("CHANGELOG.md", "## 1.2.3\n\n- Good.\n")
-        for job in release.plan(self.dir)[0]:
-            self.write(f"built/{job['artifact']}/{job['artifact']}.tar.gz", job["name"])
+        patched = cargo()
+        patched.start()
+        self.addCleanup(patched.stop)
+        for job in release.plan(self.dir)[1]:
+            file = self.dir / f"built/{job['artifact']}/{job['artifact']}.tar.gz"
+            self.write(str(file.relative_to(self.dir)), job["name"])
+            self.write(f"tested/{job['tested']}", json.dumps({file.name: release.digest(file)}))
 
     def assemble(self):
         shutil.rmtree(self.dir / "out", ignore_errors=True)
-        release.cmd_assemble(self.dir, "v1.2.3", self.dir / "built", self.dir / "out")
+        release.cmd_assemble(self.dir, "v1.2.3", self.dir / "built", self.dir / "tested", self.dir / "out")
+
+    def test_ships_only_what_was_tested(self):
+        name = "release-0-rust-macos-arm64"
+        self.write(f"built/{name}/{name}.tar.gz", "changed after its test")
+        with self.assertRaisesRegex(release.Refuse, "not the ones its smoke test started"):
+            self.assemble()
+        self.setUp()
+        (self.dir / "tested" / release.tested_name(name, "macos-arm64")).unlink()
+        with self.assertRaisesRegex(release.Refuse, "not the ones its smoke test started"):
+            self.assemble()
+
+    def test_several_archives_do_not_overwrite_each_other(self):
+        for name in ("a-1", "b-1"):
+            (self.dir / name).write_text(name)
+            release.pack(self.dir / f"{name}.crate", "top", [self.dir / name])
+        for files, wanted in ((["a-1", "b-1"], {"a-1/a-1", "b-1/b-1"}), (["a-1"], {"a-1"})):
+            app = self.dir / f"app{len(files)}"
+            app.mkdir()
+            release.install_files(None, self.dir, [self.dir / f"{n}.crate" for n in files], app, app)
+            self.assertEqual({str(p.relative_to(app)) for p in app.rglob("*") if p.is_file()}, wanted)
+
+    def test_a_server_left_running_does_not_block(self):
+        self.write("s.sh", "sleep 77 &\necho started $!\n")
+        start = time.time()
+        ok, out = release.run_smoke(self.dir / "s.sh", self.dir, self.dir, self.dir)
+        self.assertTrue(ok, out)
+        self.assertLess(time.time() - start, 30)
+        time.sleep(0.3)
+        self.assertNotIn("sleep 77", subprocess.run(["ps", "-o", "command=", "-p", out.split()[-1]], capture_output=True, text=True).stdout)
 
     def test_checksums(self):
         self.assemble()
@@ -130,12 +176,18 @@ class Files(test_gate.Project):
         for path in (f"built/{name}/-draft=false", "built/release-9-extra/x", f"built/{name}/SHA256SUMS", f"built/{name}/a b",
                      f"built/{name}/release-0-rust-linux-x86_64.tar.gz"):
             self.write(path, "")
+            proof = self.dir / "tested" / release.tested_name(name, "macos-arm64")
+            good = proof.read_text()
+            if "extra" not in path:  # tested, and still refused
+                proof.write_text(json.dumps({**json.loads(good), Path(path).name: release.digest(self.dir / path)}))
             with self.assertRaises(release.Refuse, msg=path):
                 self.assemble()
             (self.dir / path).unlink()
+            proof.write_text(good)
             if "extra" in path:
                 (self.dir / path).parent.rmdir()
         (self.dir / f"built/{name}/{name}.tar.gz").unlink()
+        proof.write_text("{}")
         with self.assertRaisesRegex(release.Refuse, "made no file"):
             self.assemble()
         (self.dir / f"built/{name}").rmdir()
@@ -157,7 +209,7 @@ class Files(test_gate.Project):
         self.write("s.sh", "env\n")
         os.environ["GITHUB_X"] = os.environ["GH_TOKEN"] = "hidden-value"
         self.addCleanup(lambda: [os.environ.pop(k) for k in ("GITHUB_X", "GH_TOKEN")])
-        ok, out = release.run_smoke(self.dir / "s.sh", self.dir, self.dir)
+        ok, out = release.run_smoke(self.dir / "s.sh", self.dir, self.dir, self.dir)
         self.assertTrue(ok, out)
         self.assertNotIn("hidden-value", out)
 
@@ -182,6 +234,14 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs: [check, assemble]", self.jobs["draft"])
         self.assertNotRegex(self.text, r"always\(\)|!cancelled|continue-on-error")
 
+    def test_downloads_have_one_layout(self):
+        """Without this, a pattern that matches one artifact gives no folder for it."""
+        for step in re.split(r"\n {6}- ", self.text):
+            if "download-artifact@" in step:
+                self.assertEqual("pattern:" in step, "merge-multiple: true" in step, step)
+        self.assertIn('"$RUNNER_TEMP/out/$ARTIFACT"', self.text)
+        self.assertIn('"$RUNNER_TEMP/files/$ARTIFACT"', self.text)
+
     def test_input_reaches_the_shell_only_as_a_variable(self):
         for script in re.findall(r"run: (?:\|\n((?: {10}.*\n|\n)+)|(.*))", self.text):
             self.assertNotIn("${{", "".join(script))
@@ -195,9 +255,9 @@ class ReleaseWorkflow(unittest.TestCase):
         script = re.sub(r"^ {10}", "", self.text[self.text.rindex("run: |\n") + 7:], flags=re.M)
         gh = ('#!/usr/bin/env python3\nimport os, sys\nopen(os.environ["CALLS"], "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
               'if sys.argv[1] == "api": print(os.environ["TAGGED"])\n'
-              'if sys.argv[1:3] == ["release", "view"]: sys.exit(int(os.environ["NO_RELEASE"]))\n')
+              'if sys.argv[1:3] == ["release", "view"]: sys.exit(os.environ["VIEW"] or 0)\n')
         for case, more, spoil, created in (("good", {}, "", True), ("moved", {"TAGGED": "b" * 40}, "", False),
-                                           ("exists", {"NO_RELEASE": "0"}, "", False), ("changed", {}, "x", False)):
+                                           ("exists", {"VIEW": ""}, "", False), ("no answer", {"VIEW": "HTTP 502"}, "", False), ("changed", {}, "x", False)):
             place = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, place, ignore_errors=True)
             (place / "bundle/files").mkdir(parents=True)
@@ -210,7 +270,7 @@ class ReleaseWorkflow(unittest.TestCase):
                 (place / "sha256sum").write_text('#!/bin/sh\nexec shasum -a 256 -c "$3"\n')
                 (place / "sha256sum").chmod(0o755)
             env = {"PATH": f"{place}:{os.environ['PATH']}", "CALLS": str(place / "calls"), "TAG": "v1.2.3", "GH_REPO": "a/b",
-                   "COMMIT": SHA, "TAGGED": SHA, "NO_RELEASE": "1", **more}
+                   "COMMIT": SHA, "TAGGED": SHA, "VIEW": "release not found", **more}
             done = subprocess.run(["bash", "-e", "-c", script], cwd=place, env=env, capture_output=True, text=True)
             calls = (place / "calls").read_text() if (place / "calls").exists() else ""
             self.assertEqual((done.returncode == 0, "release create v1.2.3 --draft" in calls), (created, created), case + done.stderr)
@@ -225,7 +285,7 @@ class RealRelease(test_gate.Project):
     def outcomes(self, stack, smoke, path):
         self.configure(f"  .: {stack}\n")
         self.write("CHANGELOG.md", "## 1.2.3\n\n- First.\n\n## 1.2.4\n\n- Next.\n")
-        self.write("smoke-test.sh", smoke)
+        self.write("smoke-test.sh", "mkdir made-by-the-test\n" + smoke)  # fails the second time if the folder is not new
         done = self.release()
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("tested  ", done.stdout)
@@ -241,6 +301,11 @@ class RealRelease(test_gate.Project):
         self.write("smoke-test.sh", "true\n")
         self.assertIn("proves nothing", self.release().stderr)
 
+    def refuses(self, reason):
+        done = self.release()
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(reason, done.stderr)
+
     @unittest.skipUnless("rust" in E2E, "set HARNESS_E2E=rust")
     def test_rust(self):
         self.write("Cargo.toml", '[package]\nname = "demo"\nversion = "1.2.3"\nedition = "2024"\n')
@@ -248,6 +313,25 @@ class RealRelease(test_gate.Project):
         self.write("src/main.rs", 'fn main() {\n    println!("hello 42");\n}\n')
         self.sh("cargo", "generate-lockfile")
         self.outcomes("rust", "./demo | grep 'hello 42'\n", "src/main.rs")
+        package = '[package]\nname = "%s"\nversion = "0.0.9"\nedition = "2024"\npublish = %s\n'
+        project = (self.dir / "Cargo.toml").read_text()
+        self.write("Cargo.toml", project + '[workspace]\nmembers = ["xtask", "plug"]\n')
+        self.write("xtask/Cargo.toml", package % ("xtask", "false"))
+        self.write("xtask/src/main.rs", "fn main() {}\n")
+        self.write("plug/Cargo.toml", package % ("plug", "false") + '[lib]\ncrate-type = ["cdylib"]\n')
+        self.write("plug/src/lib.rs", "")
+        self.write("smoke-test.sh", "test ! -e xtask\n./demo | grep 'hello 42'\n")
+        self.sh("cargo", "generate-lockfile")
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("not shipped on their own: ", done.stdout)
+        self.write("plug/Cargo.toml", (self.dir / "plug/Cargo.toml").read_text().replace("publish = false\n", ""))
+        self.refuses("cannot ship a cdylib")
+        self.write("plug/Cargo.toml", package % ("plug", "false"))
+        self.write("xtask/Cargo.toml", (package % ("xtask", "false")).replace("publish = false\n", ""))
+        self.refuses("Cargo.toml of xtask says version '0.0.9'")
+        self.write("Cargo.toml", project)
+        self.sh("cargo", "generate-lockfile")
         self.write("src/lib.rs", "pub fn two() -> i32 {\n    2\n}\n")
         (self.dir / "src/main.rs").unlink()
         self.sh("git", "add", "-A")
@@ -267,6 +351,13 @@ class RealRelease(test_gate.Project):
         shutil.copy(ROOT / ".harness/tests/python-lock.txt", self.dir / "requirements-dev.txt")
         self.write("src/demo/__init__.py", 'def main():\n    print("hello 42")\n')
         self.outcomes("python", "demo | grep 'hello 42'\n", "src/demo/__init__.py")
+        self.write("smoke-test.sh", "demo | grep 'hello 42'\n")
+        self.write("src/demo/__init__.py", 'import pluggy\n\n\ndef main():\n    print("hello 42", pluggy.__version__)\n')
+        self.refuses("smoke-test.sh failed")  # only the dev extra brings pluggy, so users would not have it
+        project = (self.dir / "pyproject.toml").read_text()
+        self.write("pyproject.toml", project.replace('version = "1.2.3"', 'version = "1.2.3"\ndependencies = ["pluggy"]'))
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
     @unittest.skipUnless("java" in E2E, "set HARNESS_E2E=java")
     def test_java(self):
@@ -274,6 +365,16 @@ class RealRelease(test_gate.Project):
         self.write("src/main/java/demo/App.java", "package demo;\n\npublic class App {\n  public static void main(String[] args) {\n"
                    '    System.out.println("hello 42");\n  }\n}\n')
         self.outcomes("java", "java -cp demo-1.2.3.jar demo.App | grep 'hello 42'\n", "src/main/java/demo/App.java")
+        parent = ('<project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>demo</groupId>'
+                  '<artifactId>all</artifactId><version>1.2.3</version><packaging>pom</packaging><modules><module>app</module></modules></project>')
+        self.write("app/pom.xml", (self.dir / "pom.xml").read_text())
+        (self.dir / "src").rename(self.dir / "app/src")
+        self.write("pom.xml", parent)
+        self.write("smoke-test.sh", "java -cp demo-1.2.3.jar demo.App | grep 'hello 42'\n")
+        done = self.release()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.write("app/pom.xml", (self.dir / "app/pom.xml").read_text().replace("<version>1.2.3</version>", "<version>9.9.9</version>", 1))
+        self.refuses("pom.xml of demo says version '9.9.9'")
 
     @unittest.skipUnless("javascript" in E2E, "set HARNESS_E2E=javascript")
     def test_javascript(self):
@@ -281,6 +382,8 @@ class RealRelease(test_gate.Project):
         self.write("src/demo.js", '#!/usr/bin/env node\nconsole.log("hello 42");\n', executable=True)
         self.sh("npm", "install", "--package-lock-only")
         self.outcomes("javascript", "demo | grep 'hello 42'\n", "src/demo.js")
+        self.write("package.json", json.dumps({**json.loads((self.dir / "package.json").read_text()), "workspaces": ["a"]}))
+        self.refuses("npm workspaces")
 
 
 if __name__ == "__main__":

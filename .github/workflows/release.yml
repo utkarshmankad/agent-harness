@@ -61,6 +61,7 @@ jobs:
         include: ${{ fromJSON(needs.check.outputs.builds) }}
     env: &module
       FOLDER: ${{ matrix.folder }}
+      ARTIFACT: ${{ matrix.artifact }} # also the folder inside it, so that every download has the same layout
     steps:
       - *checkout
       - &python
@@ -83,7 +84,7 @@ jobs:
         with:
           node-version: "24"
       - name: Build
-        run: python3 -I .harness/release.py build "$TAG" "$FOLDER" "$RUNNER_TEMP/out"
+        run: python3 -I .harness/release.py build "$TAG" "$FOLDER" "$RUNNER_TEMP/out/$ARTIFACT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
@@ -111,7 +112,15 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/files
       - name: Start the files that will ship
-        run: python3 -I .harness/release.py smoke "$TAG" "$FOLDER" "$RUNNER_TEMP/files"
+        run: python3 -I .harness/release.py smoke "$TAG" "$FOLDER" "$RUNNER_TEMP/files/$ARTIFACT" "$RUNNER_TEMP/tested/$TESTED"
+        env:
+          TESTED: ${{ matrix.tested }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.tested }}
+          path: ${{ runner.temp }}/tested/
+          if-no-files-found: error
+          retention-days: 7
 
   assemble:
     name: Assemble
@@ -123,9 +132,15 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
+          merge-multiple: true
           path: ${{ runner.temp }}/builds
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tested-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/tested
       - name: Checksums and notes
-        run: python3 -I .harness/release.py assemble "$TAG" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/bundle"
+        run: python3 -I .harness/release.py assemble "$TAG" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/tested" "$RUNNER_TEMP/bundle"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bundle
@@ -158,8 +173,11 @@ jobs:
             echo "The tag moved while the release was built. Nothing was created." >&2
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if answer="$(gh release view "$TAG" 2>&1)"; then
             echo "A release or draft for $TAG exists already. Delete the draft first, or use a new version." >&2
+            exit 1
+          elif [[ "$answer" != *"release not found"* ]]; then
+            echo "Cannot tell whether $TAG has a release already: $answer" >&2
             exit 1
           fi
           gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file ../notes.md ./*

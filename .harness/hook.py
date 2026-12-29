@@ -20,6 +20,11 @@ from gate import is_protected  # noqa: E402
 MAIN = ("main", "master")
 SECRET = re.compile(r"(^|/)\.env(\.(?!example$)[^/]+)?$|\.(pem|key|p12|jks)$")
 WRITERS = {"rm", "mv", "cp", "tee", "truncate", "ln", "install", "dd", "patch", "chmod", "touch"}
+RELEASES = re.compile(
+    r"\bgh\b[^;|&\n]*\brelease\b[^;|&\n]*\s(create|new|edit|delete|delete-asset|upload)\b"
+    r"|\bgh\s+api\b(?=.*(/releases\b|/git/refs\b|/git/tags\b|\b(create|update|delete)(Ref|Refs|Release)\b))"
+    r"(?=.*\s-(i*[XfF]|-(method|field|raw-field|input)\b))"
+    r"|\bgit\b[^;|&\n]*\spush\b[^;|&\n]*[\s:'\"+](--tag|--follow-t|(refs/)?tags/|v\d+(\.\d|\s|['\"]|$))", re.S)
 GIT_WRITERS = {"rm", "mv", "restore", "checkout", "apply"}
 
 
@@ -75,13 +80,17 @@ def relative(path: str, root: str) -> str:
 
 
 def check_bash(command: str, root: str, on: str) -> str:
+    command = command.replace("\\\n", " ")  # a line that continues on the next one
     if re.search(r"\bgh\s+pr\s+merge\b", command) or re.search(r"\bpulls/\d+/merge\b|mergePullRequest", command):
         return "You never merge. Open the PR and stop; the owner or the autopilot merges it."
     if re.search(r"\bgh\s+(ruleset|repo\s+(edit|delete))\b|\bgh\s+api\b.*\b(rulesets|protection)\b", command):
         return "Repository settings belong to the owner."
+    if RELEASES.search(command):  # also inside bash -c '...', loops and quoted text
+        return ("Releases and version tags belong to the owner. Prepare the version and CHANGELOG.md in a PR; docs/releasing.md says how. "
+                "To only write about these commands, use the Write tool, and --body-file for a pull request.")
     for segment in re.split(r"&&|\|\||[;|\n&()`]", command):
         tokens = words(segment)
-        while tokens and (re.fullmatch(r"\w+=.*", tokens[0]) or tokens[0] in ("sudo", "env", "command", "time", "$")):
+        while tokens and (re.fullmatch(r"\w+=.*", tokens[0]) or tokens[0] in ("sudo", "env", "command", "time", "$", "then", "do", "else", "{", "!")):
             tokens = tokens[1:]
         if not tokens:
             continue
@@ -105,7 +114,7 @@ def check_bash(command: str, root: str, on: str) -> str:
                     return "Never push to main. Create a branch and open a PR."
                 if pushes_tag(tokens, rest):
                     return "A version tag starts a release, so only the owner pushes one."
-                if any(f in ("--all", "--mirror") for f in flags):
+                if any(len(f) > 3 and any(o.startswith(f) for o in ("--all", "--mirror", "--branches")) for f in flags):
                     return "Push one branch at a time."
                 if any(f in ("-f", "--force") for f in flags) or any(t.startswith("+") for t in rest):
                     return "Use --force-with-lease, on your own branch only."

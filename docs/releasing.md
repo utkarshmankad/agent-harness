@@ -11,7 +11,7 @@ Each module needs a `smoke-test.sh` in its folder, next to `Cargo.toml`, `pyproj
 ./my-program "$1/samples/basic" | grep "Files checked: 2"
 ```
 
-A script that passes without the product is refused.
+It runs first without the product, and must fail then. Whatever it leaves running, such as a server, is stopped when it ends.
 
 | Module | What ships | Built on | In the smoke test |
 |---|---|---|---|
@@ -22,7 +22,14 @@ A script that passes without the product is refused.
 | javascript | the `.tgz` from `npm pack`, after `npm run build` if there is one | Linux | the commands are on the `PATH`, `node_modules/` has the package |
 | no module (agent-harness) | the source | Linux | the unpacked source |
 
-Rust programs are tested on the system they were built for. Every other file is tested on both.
+Rust programs are tested on the system they were built for. Every other file is tested on both. If a module has several archives, each is unpacked into a folder named after it.
+
+What is not supported is refused, not left out:
+
+- **Rust:** if a workspace has programs, they ship and its libraries don't. For a helper such as `xtask`, set `publish = false` in its `Cargo.toml`. If every program has that setting, all of them ship. A `cdylib` or `staticlib`, and a program with `required-features`, cannot be released yet.
+- **Python:** the smoke test has only the packages your wheel asks for, in the locked versions. One from the `dev` extra is missing there, as it is for your users.
+- **Java:** every Maven module needs the version of the tag. Only `jar` and `pom` packaging work.
+- **JavaScript:** no npm `workspaces`. List each package as a module in `harness.yaml`.
 
 ## Cut a release
 
