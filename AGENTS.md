@@ -37,8 +37,9 @@ Only when the owner or the milestone asks for one: set the version, add its sect
 ## Superpowers
 These lines take priority over the skills:
 - Save plans to `docs/plans/mNN-slug.md`. A design belongs in `docs/design.md`, not in a file of its own.
+- After saving a plan, start on it. The approved milestone is the approval, so do not wait for a review of the plan.
 - Work on the branch in the project folder. Create a worktree only when the owner asks.
-- Use inline execution (executing-plans) unless the owner asks for subagents.
+- Use inline execution (executing-plans) unless the owner asks for subagents. Its one final reviewer is the exception.
 - The test command for `task-done` is always `./verify`.
 - When finishing a branch, always push and open a PR. Do not show the options menu.
 - Skip brainstorming for docs, settings, one-file fixes and milestones: an approved milestone is the result of it.

@@ -188,8 +188,18 @@ class AutopilotTest(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.claude), 1)
         self.assertIn("When a skill wants the user to choose", self.claude[0]["prompt"])
+        self.assertIn("Do milestone M01", self.claude[0]["prompt"])  # the first thing Claude hears of it
         calls = [json.loads(line) for line in (self.dir / "plugin-calls").read_text().splitlines()]
         self.assertEqual(calls[0], [str(self.home / "repo"), "plugin", "install", "superpowers@claude-plugins-official", "--scope", "project"])
+
+    def test_other_plugins_do_not_stop_it(self):
+        (self.mine / ".claude").mkdir()
+        self.push_main({".claude/settings.json": '{"enabledPlugins": {"mine@my-team": true, "x@claude-plugins-official": true}}'})
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "push": True, "github": {"gate": "pending"}})
+        self.tick()
+        self.assertEqual(len(self.claude), 1)
+        self.assertFalse((self.dir / "plugin-calls").exists())
+        self.assertIn("does not enable superpowers", (self.home / "autopilot.log").read_text())
 
     # ------------------------------------------------------------------ usage limits and crashes
 
@@ -230,6 +240,7 @@ class AutopilotTest(unittest.TestCase):
         self.script({"says": "BLOCKED: enough"})
         self.tick()
         self.assertIn("You were interrupted", self.claude[1]["prompt"])
+        self.assertIn("Do milestone M01", self.claude[1]["prompt"])
 
     def test_a_lost_session_starts_again(self):
         self.script({"error": "No conversation found with session ID"})

@@ -107,14 +107,19 @@ class NewProject(unittest.TestCase):
         self.assertIn("NOTE", out)
         self.assertIn("cannot reach the marketplace", out)
 
-    def test_only_official_plugins_are_installed(self):
+    def test_only_known_plugins_are_installed(self):
         self.tool("scaffold", "demo")
         (self.state / "claude-calls").unlink()
-        (self.project / ".claude/settings.json").write_text(json.dumps({"enabledPlugins": {"x@somewhere": True, "y@claude-plugins-official": False}}))
-        done = subprocess.run([sys.executable, str(self.project / ".harness/agent_plugins.py")], cwd=self.dir, env=self.env, capture_output=True, text=True)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("x@somewhere", done.stderr)
-        self.assertFalse((self.state / "claude-calls").exists())
+        run = lambda: subprocess.run([sys.executable, str(self.project / ".harness/agent_plugins.py")], cwd=self.dir, env=self.env, capture_output=True, text=True)
+        others = {"x@somewhere": True, "--config=a@claude-plugins-official": True, "other@claude-plugins-official": True}
+        for enabled, installed in (({**others, SUPERPOWERS: True}, 1), ({**others, SUPERPOWERS: False}, 0), (others, 0)):
+            (self.project / ".claude/settings.json").write_text(json.dumps({"enabledPlugins": enabled}))
+            self.assertEqual(run().returncode, 0)
+            calls = (self.state / "claude-calls").read_text().splitlines() if (self.state / "claude-calls").exists() else []
+            self.assertEqual([json.loads(c)[3] for c in calls], [SUPERPOWERS] * installed)
+            (self.state / "claude-calls").unlink(missing_ok=True)
+        (self.project / ".claude/settings.json").write_text("not json")
+        self.assertEqual(run().returncode, 1)
 
     def test_unmerged_harness_edits_are_not_used(self):
         self.git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=self.harness)

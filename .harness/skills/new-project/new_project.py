@@ -249,7 +249,7 @@ def main(argv: list) -> int:
         elif args.command == "scaffold":
             folder = scaffold(args.name, args.into)
             print(folder)
-            for problem in agent_plugins.install(folder):
+            for problem in agent_plugins.install(folder)[1]:
                 print(f"NOTE  plugin not installed: {problem}\n      Later, in that folder: python3 .harness/agent_plugins.py")
         elif args.command == "check":
             print(check(args.folder.resolve()))
