@@ -21,15 +21,15 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 ## Milestones
 
 ### M01 — Threat model and baseline tests
-- **Status:** IN_PROGRESS
+- **Status:** DONE
 - **Depends on:** —
-- **PR:** —
+- **PR:** PR #16
 
 Says what is protected and what is not, and proves both by running it. Changes one behaviour: the review found that `.gitattributes` could hide a secret from the gate, and a security finding is fixed first.
 
 **Done when:**
-- [ ] Every guarantee and every gap in the threat model names a test that exists, or says that it has none
-- [ ] Each of the six findings is confirmed or corrected against `main`
+- [x] Every guarantee and every gap in the threat model names a test that exists, or says that it has none
+- [x] Each of the six findings is confirmed or corrected against `main`
 
 ### M02 — Isolation and separate credentials
 - **Status:** PENDING
