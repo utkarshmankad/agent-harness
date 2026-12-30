@@ -26,6 +26,16 @@ The new project uses the [Superpowers](https://github.com/obra/superpowers) plug
 python3 .harness/agent_plugins.py
 ```
 
+Three short skills in `.claude/skills/` cover what the plugin does not. Claude picks them by itself:
+
+| Skill | When | What you find in the pull request |
+|---|---|---|
+| `source-driven-development` | code calls an outside service or library | the official page next to each call, and what no page confirmed |
+| `api-and-interface-design` | something is added or changed that others call | the contract in `docs/design.md`; old callers keep working |
+| `login-and-permission-checks` | login, or data that belongs to someone | a table of who may do what in `docs/design.md`, with a test for each refusal |
+
+They guide Claude. They do not check anything: only the gate can refuse a pull request.
+
 New projects always use the version on this repository's `main`, never unmerged local edits.
 
 ## The stack decides the CI stages
@@ -163,7 +173,7 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
-To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones, and add `.github/workflows/release.yml` and `docs/releasing.md`. Nothing in them is project-specific. Copy `AGENTS.md`, `.claude/settings.json` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
+To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones, and add `.github/workflows/release.yml` and `docs/releasing.md`. Nothing in them is project-specific. Copy `AGENTS.md`, `.claude/settings.json`, `.claude/skills/` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
 
 From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 

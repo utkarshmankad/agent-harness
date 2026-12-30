@@ -89,11 +89,25 @@ class NewProject(unittest.TestCase):
         self.assertIn(".harness/profiles/rust.py", files)
         self.assertTrue(os.access(self.project / "verify", os.X_OK))
         self.assertTrue(os.access(self.project / ".harness/install-tools.sh", os.X_OK))
-        self.assertFalse([f for f in files if "skills" in f or "e2e" in f or "test_new_project" in f], files)
+        self.assertFalse([f for f in files if ".harness/skills" in f or "e2e" in f or "test_new_project" in f], files)
         self.assertIn("project: demo", (self.project / "harness.yaml").read_text())
         self.assertEqual(self.git("branch", "--show-current").strip(), "harness/setup")
         self.assertIn("already exists", self.tool("scaffold", "demo", ok=False))
         self.assertIn("lowercase", self.tool("scaffold", "../Demo", ok=False))
+
+    def test_new_projects_get_the_skills(self):
+        """Claude reads name and description only, until it uses a skill. Without them the skill does not exist for it."""
+        self.tool("scaffold", "demo")
+        found = {p.parent.name: p.read_text() for p in (self.project / ".claude/skills").glob("*/SKILL.md")}
+        self.assertEqual(set(found), {"source-driven-development", "api-and-interface-design", "login-and-permission-checks"})
+        for name, text in found.items():
+            _, front, body = text.split("---\n", 2)
+            fields = dict(line.split(": ", 1) for line in front.splitlines())
+            self.assertEqual(fields["name"], name)
+            self.assertTrue(fields["description"].startswith("Use when "), name)
+            self.assertLessEqual(len(front), 1024, name)
+            self.assertLess(len(body.split()), 400, f"{name}: every word is read each time it is used")
+            self.assertIn("## Done when", body)
 
     def test_superpowers_is_installed_for_the_new_folder(self):
         """Enabling a plugin in settings.json does nothing until it is installed for that folder."""

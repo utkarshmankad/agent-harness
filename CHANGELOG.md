@@ -2,6 +2,12 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 2.8.0
+
+- **Three short skills** in `.claude/skills/`: official documentation for outside services, contracts for APIs, and login and permission checks. Claude uses them by itself.
+
+To update a project, also copy `.claude/skills/`.
+
 ## 2.7.0
 
 - **Superpowers is really on.** The rules for it were there, but no project enabled it. Now `.claude/settings.json` does, and `/new-project` and the autopilot install it for their folder. For a folder you cloned yourself, run `python3 .harness/agent_plugins.py`.
