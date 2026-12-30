@@ -45,7 +45,7 @@ The agent runs in a disposable container without any GitHub login. The autopilot
 - [ ] The container holds no GitHub login, so pushing, merging, releasing and changing settings fail (G4)
 - [ ] Nothing that touches a protected path is pushed, so no workflow of the agent ever runs on GitHub (G21). Rules for `v*` tags are prepared for the owner to apply
 - [ ] The host runs neither Git nor Claude in the agent's clone. A planted hook, filter, link or oversized file has no effect (G20)
-- [ ] The autopilot uses a token for this one repository with only the rights it needs, and refuses the owner's full login (G23). Releases need a different login, which it never has
+- [ ] The autopilot uses a token for this one repository with only the rights it needs, and refuses the owner's full login (G23). GitHub gives the right to merge together with the right to release, so rules for `v*` tags must not make an exception for this token, and what they do not stop is documented
 - [ ] The container does not hold the login for the model. If that proves impossible: how long it is valid, what it allows and how to revoke it is documented
 - [ ] Plugins and tools have fixed versions in the image (G24)
 - [ ] Nothing the agent started is left after the session (G5)

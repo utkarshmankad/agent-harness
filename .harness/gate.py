@@ -239,11 +239,13 @@ def check_secrets(run: Run) -> tuple:
         return errors, note
     if subprocess.run(["git", "rev-parse", "-q", "--verify", "HEAD"], cwd=run.root, capture_output=True).returncode:
         return [], "no commits to scan yet"
-    # The scanner reads the output of Git, and '-diff' in .gitattributes would leave a file out of it.
+    # The scanner reads what 'git log' prints. Left to itself, Git leaves out what .gitattributes marks with '-diff',
+    # files that look binary, and what was written while merging.
     empty = subprocess.run(["git", "hash-object", "-t", "tree", "--stdin"], cwd=run.root, input=b"", capture_output=True, text=False).stdout.decode().strip()
     if subprocess.run(["git", f"--attr-source={empty}", "rev-parse", "HEAD"], cwd=run.root, capture_output=True).returncode:
         return ["this Git cannot ignore .gitattributes, which can hide a secret; install Git 2.41 or newer"], ""
-    return run.command("secrets", [tool, "git", "--redact", "--no-banner", "--ignore-gitleaks-allow", "."], run.root,
+    return run.command("secrets", [tool, "git", "--redact", "--no-banner", "--ignore-gitleaks-allow",
+                                   "--log-opts=--all --full-history --text -m", "."], run.root,
                        {"GIT_ATTR_SOURCE": empty}), "whole history"
 
 

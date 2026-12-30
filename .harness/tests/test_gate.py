@@ -188,6 +188,30 @@ class Guards(Project):
         self.sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
         self.fails("FAIL  secrets")
 
+    @unittest.skipUnless(shutil.which("gitleaks"), "needs gitleaks")
+    def test_a_binary_file_or_a_merge_cannot_hide_a_secret(self):
+        secret, me = 'key = "AKIA%s"\n' % "Z7Q2M4K6P3R5T2WX", ("-c", "user.name=t", "-c", "user.email=t@example.com")
+        self.sh("git", "add", "-A")
+        self.sh("git", *me, "commit", "-qm", "x")
+        start = self.sh("git", "rev-parse", "HEAD").stdout.strip()
+        with self.subTest("one NUL byte makes a file binary"):
+            self.write("notes.md", "\0\n" + secret)
+            self.sh("git", "add", "-A")
+            self.sh("git", *me, "commit", "-qm", "y")
+            self.fails("FAIL  secrets")
+        self.sh("git", "reset", "-q", "--hard", start)
+        self.sh("git", "reflog", "expire", "--expire=now", "--all")
+        with self.subTest("written while merging"):
+            self.sh("git", "switch", "-qc", "side")
+            self.sh("git", *me, "commit", "-q", "--allow-empty", "-m", "a")
+            self.sh("git", "switch", "-q", "-")
+            self.sh("git", *me, "commit", "-q", "--allow-empty", "-m", "b")
+            self.sh("git", *me, "merge", "-q", "--no-commit", "--no-ff", "side")
+            self.write("notes.md", secret)
+            self.sh("git", "add", "-A")
+            self.sh("git", *me, "commit", "-qm", "merge")
+            self.fails("FAIL  secrets")
+
     def test_personal_data(self):
         self.write("notes.md", "ask jane.doe" + "@" + "corp.io\n")
         ok, out = self.verify()

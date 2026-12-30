@@ -167,7 +167,7 @@ To update an existing project, replace its `.harness/` (without `skills`) and `.
 
 From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 
-The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
+`./verify` needs Git 2.41 or newer. The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 
 A new vulnerability can turn a project red overnight. Upgrade the package. If that isn't possible yet, accept it (this is the only way; `.trivyignore`, `trivy.yaml`, `.gitleaksignore` and `gitleaks:allow` comments are refused) for at most 90 days in `.trivyignore.yaml`, on a `harness/*` branch:
 

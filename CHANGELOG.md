@@ -4,7 +4,7 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 
 ## 2.7.1
 
-- **Security: one line in `.gitattributes` could hide a secret from the gate.** The secret scan now ignores that file, and only the owner can approve a change to it. It needs Git 2.41 or newer.
+- **Security: three ways to hide a secret from the gate are closed.** One line in `.gitattributes`, a file that looks binary, and a change written while merging were left out of the secret scan. Only the owner can now approve a change to `.gitattributes`. The scan needs Git 2.41 or newer.
 
 To update a project, also copy `AGENTS.md`. The next run scans the whole history again, and may find a secret that was hidden before.
 

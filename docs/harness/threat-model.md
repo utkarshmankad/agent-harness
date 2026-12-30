@@ -58,7 +58,7 @@ flowchart LR
 | E13 | Only the job that creates the draft may write to GitHub, and it runs nothing of the project | `test_release.ReleaseWorkflow.test_only_the_draft_job_may_write_and_it_runs_nothing_of_the_project` |
 | E14 | A release contains exactly the files that passed the smoke test | `test_release.Files.test_ships_only_what_was_tested`, `test_release.Files.test_checksums` |
 | E15 | The smoke test gets no GitHub token | `test_release.Files.test_the_smoke_test_sees_no_github_token` |
-| E16 | `.gitattributes` cannot hide a secret from the scan (since 2.7.1) | `test_gate.Guards.test_git_attributes_cannot_hide_a_secret`, `test_gate.Protected.test_agent_settings_and_gate_files` |
+| E16 | `.gitattributes`, a file that looks binary, or a merge cannot hide a secret from the scan (since 2.7.1). The scanner still finds only the kinds of secrets it knows | `test_gate.Guards.test_git_attributes_cannot_hide_a_secret`, `test_gate.Guards.test_a_binary_file_or_a_merge_cannot_hide_a_secret`, `test_gate.Protected.test_agent_settings_and_gate_files` |
 
 E7 and E13 are checked by reading the workflow file, not by running it.
 
@@ -122,7 +122,7 @@ Mounted: the project's own clone, and the session's Claude folder so that it can
 - It never runs Git or Claude in the agent's clone. The container itself packs the commits into a bundle.
 - It treats every file from the container as hostile: a regular file, no links followed, limited in size.
 - It checks **before** it pushes. Commits that touch a protected path never reach GitHub, because a workflow there would run at once with rights of its own (G21).
-- It uses a token of its own for this one repository, not the owner's login, and passes on the logs of failed runs.
+- It uses a token of its own for this one repository, not the owner's login, and passes on the logs of failed runs. **Left over:** the right to merge also allows creating releases and tags [3]. That stays with the autopilot, never in the container.
 
 **3. Network (M02).** Only through a proxy, and only to listed names: the model, and the package registries of the project's stacks. Plugins and tools are built into the image in fixed versions, so `github.com` is not on the list. **Left over:** what the agent can read, it can send to a listed name. That is why it must not be able to read secrets.
 
