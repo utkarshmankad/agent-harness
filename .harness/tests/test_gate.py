@@ -179,6 +179,15 @@ class Guards(Project):
         self.sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
         self.fails("FAIL  secrets")
 
+    @unittest.skipUnless(shutil.which("gitleaks"), "needs gitleaks")
+    def test_git_attributes_cannot_hide_a_secret(self):
+        """'-diff' makes Git, and so the scanner, treat a file as binary."""
+        self.write("notes.md", 'key = "AKIA%s"\n' % "Z7Q2M4K6P3R5T2WX")
+        self.write(".gitattributes", "* -diff\n")
+        self.sh("git", "add", "-A")
+        self.sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x")
+        self.fails("FAIL  secrets")
+
     def test_personal_data(self):
         self.write("notes.md", "ask jane.doe" + "@" + "corp.io\n")
         ok, out = self.verify()
@@ -231,7 +240,7 @@ class Protected(unittest.TestCase):
     def test_agent_settings_and_gate_files(self):
         for path in ("CLAUDE.md", "web/claude.md", ".claude", "a/.claude/x.json", ".mcp.json", "AGENTS.md", ".harness", ".GitHub/x",
                      "AGENTS.override.md", "web/agents.override.md", ".codex/config.toml", "a/.codex", ".agents/skills/x/run.py", "a/.Agents/x",
-                     "Verify", "docs/constitution.md", ".harne\u017f\u017f/gate.py"):
+                     "Verify", "docs/constitution.md", ".gitattributes", "web/.GitAttributes", ".harne\u017f\u017f/gate.py"):
             self.assertTrue(gate.is_protected(path), path)
         for path in ("src/verify", "docs/claude.md.txt", "src/agents.py", "src/agents/a.py", "src/codex/a.py", "plan.md", ".github.md", ".harness-notes"):
             self.assertFalse(gate.is_protected(path), path)

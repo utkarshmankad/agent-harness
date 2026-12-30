@@ -2,6 +2,12 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 2.7.1
+
+- **Security: one line in `.gitattributes` could hide a secret from the gate.** The secret scan now ignores that file, and only the owner can approve a change to it. It needs Git 2.41 or newer.
+
+To update a project, also copy `AGENTS.md`. The next run scans the whole history again, and may find a secret that was hidden before.
+
 ## 2.7.0
 
 - **Superpowers is really on.** The rules for it were there, but no project enabled it. Now `.claude/settings.json` does, and `/new-project` and the autopilot install it for their folder. For a folder you cloned yourself, run `python3 .harness/agent_plugins.py`.

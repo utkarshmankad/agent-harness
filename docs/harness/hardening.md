@@ -1,6 +1,6 @@
 # Hardening plan
 
-Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one milestone, one branch (`harness/mNN-slug`), one pull request, merged by the owner. The threats and gaps (G1 to G19) are in [threat-model.md](threat-model.md).
+Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one milestone, one branch (`harness/mNN-slug`), one pull request, merged by the owner. The threats and gaps (G1 to G24) are in [threat-model.md](threat-model.md).
 
 ## Progress
 | Priority | Milestone | Status |
@@ -25,7 +25,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 - **Depends on:** —
 - **PR:** —
 
-Says what is protected and what is not, and proves both by running it. Changes no behaviour.
+Says what is protected and what is not, and proves both by running it. Changes one behaviour: the review found that `.gitattributes` could hide a secret from the gate, and a security finding is fixed first.
 
 **Done when:**
 - [ ] Every guarantee and every gap in the threat model names a test that exists, or says that it has none
@@ -41,8 +41,13 @@ The agent runs in a disposable container without any GitHub login. The autopilot
 **Done when:**
 - [ ] First, by experiment: a session in a container survives its container and is resumed in a new one
 - [ ] In a real container: host files, the environment, the controller's folder, the Docker socket and unlisted names on the network cannot be reached (G1, G2, G3)
+- [ ] The virtual machine shares only the session's folders with the Mac. Any other profile is refused
 - [ ] The container holds no GitHub login, so pushing, merging, releasing and changing settings fail (G4)
-- [ ] Settings and hooks planted in the agent's clone do not run on the host when its commits are taken over
+- [ ] Nothing that touches a protected path is pushed, so no workflow of the agent ever runs on GitHub (G21). Rules for `v*` tags are prepared for the owner to apply
+- [ ] The host runs neither Git nor Claude in the agent's clone. A planted hook, filter, link or oversized file has no effect (G20)
+- [ ] The autopilot uses a token for this one repository with only the rights it needs, and refuses the owner's full login (G23). Releases need a different login, which it never has
+- [ ] The container does not hold the login for the model. If that proves impossible: how long it is valid, what it allows and how to revoke it is documented
+- [ ] Plugins and tools have fixed versions in the image (G24)
 - [ ] Nothing the agent started is left after the session (G5)
 - [ ] No container, no image or no proxy: the autopilot stops with the reason. Only `isolation: none` on `main` uses the old way, and each session says so in the log
 - [ ] Milestone, repair, usage limit, crash and resume pass with isolation, for all four stacks
@@ -82,7 +87,9 @@ A separate stage between a green gate and a merge.
 - **PR:** —
 
 **Done when:**
-- [ ] The verdict job runs no code of the project, and its evidence names head, base, workflow and harness version. A mismatch refuses the merge (G10, G14)
+- [ ] A test of the project that attacks the gate's process, tools or result files cannot make the verdict green (G14). What stays possible is accepted by the owner in the threat model
+- [ ] The evidence names head, base, workflow and harness version, and a mismatch refuses the merge (G10)
+- [ ] Caches and dependency installation cannot carry anything into a job that is trusted
 - [ ] The autopilot checks that the run used `main`'s `gate.yml`, and reads the real rules of `main` before it merges. Weaker or unreadable rules: no merge (G11, G13)
 - [ ] `/new-project` compares the rules themselves, not the name (G12)
 - [ ] Releases carry an attestation, and an exchanged file is detected (G15)
@@ -97,6 +104,7 @@ A separate stage between a green gate and a merge.
 - [ ] More than 100 open and 200 merged pull requests and 50 runs are handled (G16, G17)
 - [ ] Every outside call has a time limit. Failures are repeated a limited number of times, with growing, slightly random pauses, and GitHub's own waiting time is respected (G18)
 - [ ] A stop at any point between two steps, followed by a restart, repeats no merge and no milestone and deletes nothing that was not merged
+- [ ] Without a finished gate run on `main` nothing new starts, and titles and commits that make GitHub skip a run are refused (G22)
 - [ ] A push during the decision, a cancelled or repeated run and a changed target never lead to a merge
 
 ### M07 — Metrics
@@ -122,6 +130,6 @@ A separate stage between a green gate and a merge.
 
 ## Needed from the owner
 1. **Before the first pull request can merge:** GitHub Actions has given this account no machine since 2026-12-30 17:49 UTC. Without it no check can run.
-2. **For M02, once:** run `claude setup-token` and store the token where M02 says. The container cannot use the login in the Mac's keychain.
+2. **For M02, once:** create a GitHub token for one repository, and perhaps a model token with `claude setup-token`. M02 will say exactly how, and where to store them.
 3. **For M02:** permission to start a separate Colima virtual machine, with its own profile. Yours stay untouched.
 4. **For M04:** the independent review uses extra model usage for every pull request.

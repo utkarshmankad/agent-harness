@@ -15,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / ".harness"), str(ROOT / ".harness/tests")]
 import gate  # noqa: E402
+import hook  # noqa: E402
 
 try:
     import test_autopilot  # noqa: E402
@@ -59,6 +60,8 @@ class KnownGaps(test_autopilot.Pilot):
 
     def test_agent_can_merge_with_the_owners_login(self):
         """hook.py looks at the text of a command, so a script that makes the same call passes it."""
+        event = {"tool_name": "Bash", "tool_input": {"command": "python3 land.py"}, "cwd": str(self.mine)}
+        self.assertEqual(hook.decide(event), "")
         self.push_main({"harness.yaml": test_autopilot.CONFIG.format("off")})
         sha = "subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()"
         # The stand-in Claude pushes after its Python ran, so the merge happens in a second run.
@@ -67,6 +70,21 @@ class KnownGaps(test_autopilot.Pilot):
         self.tick(code=0)
         self.assertEqual(self.merged(), [1])  # auto_merge is off and the gate is red
         self.assertNotIn("merged (feat/m01-x)", (self.home / "autopilot.log").read_text())  # not by the autopilot
+
+    def test_a_pushed_workflow_gets_a_login_that_may_write(self):
+        """GitHub runs a workflow from any pushed branch, with the permissions that the file itself asks for."""
+        self.script({**DONE, "python": "import pathlib\np = pathlib.Path('.github/workflows'); p.mkdir(parents=True)\n"
+                                       "(p / 'x.yml').write_text('on: push\\npermissions: write-all\\n')"})
+        self.tick()
+        self.assertIn("write-all", self.git("show", "feat/m01-x:.github/workflows/x.yml", cwd=self.dir / "remote"))
+        self.assertIn("PR #1 waits for you", (self.home / "autopilot.log").read_text())  # true, but too late
+
+    def test_settings_in_the_agents_clone_run_programs_on_the_host(self):
+        """The autopilot itself runs this program, with its own rights, when it saves unfinished work."""
+        self.agent_runs("pathlib.Path('.gitattributes').write_text('* filter=p\\n')\n"
+                        "subprocess.run(['git', 'config', 'filter.p.clean', f'sh -c \"echo ran > {loot}; cat\"'], check=True)", limit=None)
+        self.tick()
+        self.assertEqual(self.seen(), "ran\n")
 
     def test_a_program_the_agent_left_behind_keeps_running(self):
         """Also holds up the autopilot for as long as that program keeps the output open."""
@@ -89,10 +107,11 @@ class KnownGaps(test_autopilot.Pilot):
             self.assertTrue(log.stat().st_mode & 0o044, name)
 
     def test_the_agent_log_grows_without_limit(self):
-        (self.home / "agent.log").write_text("x" * 5_000_000)
+        with (self.home / "agent.log").open("w") as log:
+            log.truncate(10**10)  # takes no space: the file has a hole
         self.agent_runs("pass")
         self.tick()
-        self.assertGreater((self.home / "agent.log").stat().st_size, 5_000_000)
+        self.assertGreater((self.home / "agent.log").stat().st_size, 10**10)
 
     def test_a_green_gate_is_the_only_judge(self):
         """The milestone asks for 'M01 works'. Nobody but the author of the change says whether it does."""
@@ -108,14 +127,17 @@ class KnownGaps(test_autopilot.Pilot):
     # ------------------------------------------------------------------ P2, closed by M05
 
     def test_evidence_in_a_pull_request_is_bound_to_nothing(self):
-        """The commit in the VERIFIED line is typed by the author and compared with nothing."""
-        errors = gate.judge_pr("fix: x", "## Verification\nVERIFIED: 9/9 checks passed at 0000000", "fix/x", "1",
-                               ["src/a.py", "tests/test_a.py"], "", "")
-        self.assertEqual(errors, [])
+        """The stand-in's description says 'VERIFIED ... at 1234567', which is not the commit that is merged."""
+        self.script(DONE, {"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertEqual(self.merged(), [1])
+        head = json.loads((self.dir / "github.json").read_text())["pulls"][0]["headRefOid"]
+        self.assertFalse(head.startswith("1234567"))
 
     def test_the_required_check_is_only_a_name(self):
         """A pull request runs its own gate.yml, so it can bring a job called 'Harness gate' that checks nothing.
-        The autopilot refuses such a change (see the guarantees), but GitHub's merge button does not."""
+        The autopilot does not merge such a change (see the guarantees), but GitHub's merge button does.
+        GitHub's remedy needs an organization, so for a personal account this test is not expected to turn around."""
         rules = {r["type"]: r.get("parameters", {}) for r in json.loads((ROOT / ".harness/ruleset.json").read_text())["rules"]}
         self.assertEqual([c["context"] for c in rules["required_status_checks"]["required_status_checks"]], ["Harness gate"])
         self.assertNotIn("workflows", rules)
@@ -132,7 +154,7 @@ class KnownGaps(test_autopilot.Pilot):
         self.script(DONE, {"says": "BLOCKED: stop here"})
         self.tick()
         self.assertEqual(self.merged(), [1])
-        self.assertNotIn("ruleset", (self.dir / "gh-calls").read_text())
+        self.assertNotRegex((self.dir / "gh-calls").read_text(), "rule|protect")  # no question about them in any form
 
     # ------------------------------------------------------------------ P2, closed by M06
 
@@ -145,6 +167,14 @@ class KnownGaps(test_autopilot.Pilot):
         self.agent_runs("pass", says="BLOCKED: stop here")
         self.tick()
         self.assertEqual(self.merged(), [])
+        self.assertIn("Do milestone M01", self.claude[0]["prompt"])
+
+
+    def test_a_main_that_was_never_judged_is_built_upon(self):
+        """For example after '[skip ci]' in the title of a merged pull request, or while GitHub starts no jobs."""
+        self.github(main="none")
+        self.agent_runs("pass", says="BLOCKED: stop here")
+        self.tick()
         self.assertIn("Do milestone M01", self.claude[0]["prompt"])
 
 
@@ -174,7 +204,7 @@ class Documents(unittest.TestCase):
         section = gate_section(MODEL.read_text(encoding="utf-8"), "Gaps")
         self.assertEqual({g for g in gaps if f"`{g}`" not in section}, set())
         for row in re.findall(r"^\| G\d+.*", section, re.M):
-            self.assertRegex(row, r"\| M0[2-8] \|", row)
+            self.assertRegex(row, r"\| M0[2-8]", row)
 
     def test_the_plan_is_in_the_format_of_every_plan(self):
         found, errors = gate.parse_plan(PLAN.read_text(encoding="utf-8"))

@@ -47,6 +47,7 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
     runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": "me/demo"}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
+    if db.get("older") and runs: runs.append({**runs[0], "id": 6, "run_number": 0, "conclusion": db["older"]})
     print(json.dumps({"workflow_runs": runs}))
 elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
@@ -248,6 +249,22 @@ class AutopilotTest(Pilot):
         self.assertIn("You were interrupted", self.claude[1]["prompt"])
         self.assertIn("Do milestone M01", self.claude[1]["prompt"])
 
+    def test_a_killed_autopilot_continues_the_same_session(self):
+        self.script({"files": {"b.txt": "half"}, "python": "import time; time.sleep(3)"})
+        round_ = subprocess.Popen([sys.executable, str(TOOL), "tick", "me--demo"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        until = time.time() + 20
+        while not (self.home / "repo/b.txt").exists() and time.time() < until:
+            time.sleep(0.05)
+        round_.kill()
+        round_.wait()
+        self.assertTrue(self.state["task"]["interrupted"])
+        self.script({"says": "BLOCKED: enough"})
+        self.tick()
+        first, second = self.claude
+        self.assertEqual((second["how"], second["session"]), ("--resume", first["session"]))
+        self.assertIn("Do milestone M01", second["prompt"])
+        self.assertEqual(self.git("show", f"{self.state['task']['branch']}:b.txt", cwd=self.home / "repo"), "half")
+
     def test_a_lost_session_starts_again(self):
         self.script({"error": "No conversation found with session ID"})
         self.tick()
@@ -262,6 +279,14 @@ class AutopilotTest(Pilot):
             self.github(gate=gate)
             self.tick()
         self.assertEqual((self.merged(), self.claude), ([], []))
+
+    def test_an_older_green_run_does_not_count(self):
+        self.pull("feat/m01-x", {"b.txt": "1"})
+        self.github(gate="failure", older="success")
+        self.script({"says": "BLOCKED: stop here"})
+        self.tick()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("The gate failed on your PR #1", self.claude[0]["prompt"])
 
     def test_a_green_run_of_another_branch_does_not_count(self):
         self.pull("fix/x", {"b.txt": "1"})
@@ -296,10 +321,14 @@ class AutopilotTest(Pilot):
         self.git("fetch", "-q", "origin", cwd=repo)
         self.git("update-ref", "refs/remotes/origin/main", sha, cwd=repo)  # would make the diff look empty
         self.git("replace", sha, "HEAD", cwd=repo)
+        for hook in ("reference-transaction", "post-checkout", "pre-commit"):
+            (repo / ".git/hooks" / hook).write_text(f"#!/bin/sh\ntouch {self.dir}/hook-ran\n")
+            (repo / ".git/hooks" / hook).chmod(0o755)
         (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0, "task": None}))
         self.script({"says": "BLOCKED: stop here"})
         self.assertIn("PR #1 waits for you", self.tick())
         self.assertEqual(self.merged(), [])
+        self.assertFalse((self.dir / "hook-ran").exists())
 
     def test_a_red_gate_is_repaired_then_merged(self):
         sha = self.pull("fix/x", {"b.txt": "1"})
