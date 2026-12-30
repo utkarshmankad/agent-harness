@@ -146,7 +146,7 @@ Every two minutes it does the first of these that applies:
 
 To hold any other pull request, make it a draft.
 
-Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
+Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. [docs/harness/threat-model.md](docs/harness/threat-model.md) lists what is enforced and what is not, and [docs/harness/hardening.md](docs/harness/hardening.md) is the plan to close the gaps. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
 
 ## Releases
 

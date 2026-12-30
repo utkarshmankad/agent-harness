@@ -89,7 +89,7 @@ class NewProject(unittest.TestCase):
         self.assertIn(".harness/profiles/rust.py", files)
         self.assertTrue(os.access(self.project / "verify", os.X_OK))
         self.assertTrue(os.access(self.project / ".harness/install-tools.sh", os.X_OK))
-        self.assertFalse([f for f in files if "skills" in f or "e2e" in f or "test_new_project" in f], files)
+        self.assertFalse([f for f in files if "skills" in f or "e2e" in f or "test_new_project" in f or "security_baseline" in f or f.startswith("docs/harness/")], files)
         self.assertIn("project: demo", (self.project / "harness.yaml").read_text())
         self.assertEqual(self.git("branch", "--show-current").strip(), "harness/setup")
         self.assertIn("already exists", self.tool("scaffold", "demo", ok=False))

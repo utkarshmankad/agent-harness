@@ -32,7 +32,7 @@ elif a[:2] == ["api", "user"]: print("me")
 elif a[:2] == ["pr", "list"]:
     want = opt("--state").upper()
     rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567"}
-    print(json.dumps([{"baseRefName": "main", **rules(p["headRefName"]), **p} for p in db["pulls"] if want in ("ALL", p["state"]) and ("--base" not in a or p.get("baseRefName", "main") == opt("--base")) and ("--head" not in a or p["headRefName"] == opt("--head"))]))
+    print(json.dumps([{"baseRefName": "main", **rules(p["headRefName"]), **p} for p in sorted(db["pulls"], key=lambda p: -p.get("number", 0)) if want in ("ALL", p["state"]) and ("--base" not in a or p.get("baseRefName", "main") == opt("--base")) and ("--head" not in a or p["headRefName"] == opt("--head"))][:int(opt("--limit")) if "--limit" in a else 30]))
 elif a[:2] == ["pr", "merge"]:
     p = next(p for p in db["pulls"] if str(p["number"]) == a[2]); assert opt("--match-head-commit") == p["headRefOid"]
     tree = git("rev-parse", p["headRefOid"] + "^{tree}")
@@ -70,6 +70,8 @@ def say(**event): print(json.dumps(event), flush=True)
 if do.get("branch"):
     if subprocess.run(["git", "switch", "-q", do["branch"]], capture_output=True).returncode: git("switch", "-q", "-c", do["branch"])
 for path, text in do.get("files", {}).items(): pathlib.Path(path).write_text(text)
+for line in do.get("prints", []): print(line, flush=True)
+if do.get("python"): subprocess.run([sys.executable, "-c", do["python"]])  # whatever an agent, or code it runs, may do
 if do.get("done"): p = pathlib.Path("plan.md"); p.write_text(p.read_text().replace("### %s — x\n- **Status:** PENDING" % do["done"], "### %s — x\n- **Status:** DONE" % do["done"]).replace("[ ] " + do["done"], "[x] " + do["done"]).replace("PR of " + do["done"], "PR #%d" % (len(json.loads((home / "github.json").read_text())["pulls"]) + 1)))
 if do.get("push"):
     git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "work"); git("push", "-q", "-u", "origin", "HEAD")
@@ -87,7 +89,9 @@ MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR
 CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nmodules:\n  .: python\n"
 
 
-class AutopilotTest(unittest.TestCase):
+class Pilot(unittest.TestCase):
+    """A repository, a stand-in GitHub and a stand-in Claude. Holds no tests, so other files can build on it."""
+
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
@@ -160,6 +164,8 @@ class AutopilotTest(unittest.TestCase):
     def remote_branches(self):
         return self.git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=self.dir / "remote").split()
 
+
+class AutopilotTest(Pilot):
     # ------------------------------------------------------------------ the whole way
 
     def test_works_through_the_plan_merges_and_cleans_up(self):

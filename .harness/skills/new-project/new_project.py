@@ -25,7 +25,8 @@ import agent_plugins  # noqa: E402
 import gate  # noqa: E402
 
 # Belongs to the template itself, not to projects made from it.
-LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py", ".github/workflows/harness-e2e.yml",
+LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py",
+            ".harness/tests/test_security_baseline.py", "docs/harness/", ".github/workflows/harness-e2e.yml",
             "README.md", "CHANGELOG.md", "smoke-test.sh")
 README = """# {name}
 
