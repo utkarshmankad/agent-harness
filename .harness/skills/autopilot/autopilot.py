@@ -31,6 +31,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import agent_plugins  # noqa: E402
 import gate  # noqa: E402
 
 HOME = Path(os.environ.get("HARNESS_AUTOPILOT_HOME", "~/.local/state/agent-harness")).expanduser()
@@ -43,6 +44,9 @@ ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
+When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
+Decide implementation details yourself, and write them under "Decisions" in the pull request. If a choice would change
+the scope, the constitution or what a milestone means, use BLOCKED instead.
 Never merge. When the gate is green, the autopilot or the owner merges your pull request, and the branch is deleted.
 If CI, a scanner or a security review reports a security finding in this project's code or dependencies, confirm it and
 fix it before anything else. If it is in the gate files, describe it under "Decisions" in the pull request instead.
@@ -317,8 +321,11 @@ class Autopilot:
         pull = self.newest_pull(task)
         if pull.get("state") == "CLOSED":
             raise Blocked(f"PR #{pull['number']} for {task['name']} was closed without merging")
-        if not task["interrupted"]:
+        if task["interrupted"]:
+            request += f"\n\nThe task was: {task['request']}" if task.get("request") else ""
+        else:
             self.prepare(task)
+            task["request"] = request
         task["interrupted"] = True  # until the agent ends normally; survives a crash or a power cut
         self.save(task=task)
         outcome, detail = self.agent(task, f"{request}\n\n{RULES}")
@@ -379,6 +386,11 @@ class Autopilot:
 
     def agent(self, task: dict, prompt: str) -> tuple:
         """('done', answer), ('limit', when it ends or None) or ('error', reason)"""
+        plugins, problems = agent_plugins.install(self.repo_dir)
+        if problems:
+            return "error", "plugin not installed: " + "; ".join(problems)
+        if not plugins:
+            self.log(f"{task['name']}: .claude/settings.json does not enable superpowers, so Claude works without it")
         if task["started"]:
             session = ["--resume", task["session"]]
         else:

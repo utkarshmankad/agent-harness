@@ -55,7 +55,12 @@ else: sys.exit("unexpected gh call: %s" % a)
 # Plays the next line of script.json: what the agent does and how its run ends.
 CLAUDE = r"""#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
-home = pathlib.Path(os.environ["FAKE"]); a = sys.argv[1:]; steps = json.loads((home / "script.json").read_text())
+home = pathlib.Path(os.environ["FAKE"]); a = sys.argv[1:]
+if a[:2] == ["plugin", "install"]:
+    if os.environ.get("NO_PLUGIN"): sys.exit("cannot reach the marketplace")
+    with open(home / "plugin-calls", "a") as fh: fh.write(json.dumps([os.getcwd(), *a]) + "\n")
+    sys.exit()
+steps = json.loads((home / "script.json").read_text())
 def git(*args): subprocess.run(["git", *args], check=True, capture_output=True)
 flag = "--resume" if "--resume" in a else "--session-id"
 with open(home / "claude-calls", "a") as fh: fh.write(json.dumps({"prompt": a[1], "how": flag, "session": a[a.index(flag) + 1], "argv": a}) + "\n")
@@ -172,6 +177,30 @@ class AutopilotTest(unittest.TestCase):
         self.assertNotIn("every milestone", self.tick())  # said once
         self.assertEqual(len(self.claude), 2)
 
+    def test_plugins_are_installed_in_its_own_clone(self):
+        (self.mine / ".claude").mkdir()
+        self.push_main({".claude/settings.json": '{"enabledPlugins": {"superpowers@claude-plugins-official": true}}'})
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "push": True, "github": {"gate": "pending"}})
+        self.tick(NO_PLUGIN="1")
+        self.assertEqual(self.claude, [])  # it waits and tries again; it does not work without them
+        self.assertEqual(self.state["task"]["errors"], 1)
+        (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0}))
+        self.tick()
+        self.assertEqual(len(self.claude), 1)
+        self.assertIn("When a skill wants the user to choose", self.claude[0]["prompt"])
+        self.assertIn("Do milestone M01", self.claude[0]["prompt"])  # the first thing Claude hears of it
+        calls = [json.loads(line) for line in (self.dir / "plugin-calls").read_text().splitlines()]
+        self.assertEqual(calls[0], [str(self.home / "repo"), "plugin", "install", "superpowers@claude-plugins-official", "--scope", "project"])
+
+    def test_other_plugins_do_not_stop_it(self):
+        (self.mine / ".claude").mkdir()
+        self.push_main({".claude/settings.json": '{"enabledPlugins": {"mine@my-team": true, "x@claude-plugins-official": true}}'})
+        self.script({"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "push": True, "github": {"gate": "pending"}})
+        self.tick()
+        self.assertEqual(len(self.claude), 1)
+        self.assertFalse((self.dir / "plugin-calls").exists())
+        self.assertIn("does not enable superpowers", (self.home / "autopilot.log").read_text())
+
     # ------------------------------------------------------------------ usage limits and crashes
 
     def test_a_usage_limit_keeps_the_work_and_resumes_the_same_session(self):
@@ -211,6 +240,7 @@ class AutopilotTest(unittest.TestCase):
         self.script({"says": "BLOCKED: enough"})
         self.tick()
         self.assertIn("You were interrupted", self.claude[1]["prompt"])
+        self.assertIn("Do milestone M01", self.claude[1]["prompt"])
 
     def test_a_lost_session_starts_again(self):
         self.script({"error": "No conversation found with session ID"})

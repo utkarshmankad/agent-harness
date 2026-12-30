@@ -2,6 +2,13 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 2.7.0
+
+- **Superpowers is really on.** The rules for it were there, but no project enabled it. Now `.claude/settings.json` does, and `/new-project` and the autopilot install it for their folder. For a folder you cloned yourself, run `python3 .harness/agent_plugins.py`.
+- An approved milestone needs no brainstorming, and work stays in the project folder instead of a worktree.
+
+To update a project, also copy `.claude/settings.json`.
+
 ## 2.6.0
 
 - **Releases.** A tag such as `v1.2.3` starts `release.yml`: it checks the tag, runs the gate again, builds what ships, installs and starts exactly those files on another Linux machine, and creates a draft release with checksums. You publish it. `docs/releasing.md` explains it.

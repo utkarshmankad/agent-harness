@@ -24,7 +24,7 @@ If the statement is empty, ask for it and stop. Otherwise send one message with 
 Wait for the answers. Do not ask a second round; write any remaining guess into the constitution under `## Assumptions`.
 
 ## 2. Create the folder
-Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `harness/setup`. Work only inside that folder.
+Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `harness/setup`. If it also prints a `NOTE` about a plugin, continue, and repeat the note when you hand over. Work only inside that folder.
 
 ## 3. Write five files
 - **`docs/constitution.md`**, one page. Replace every `NEEDS CLARIFICATION`. "Must always be true" holds 3 to 7 rules a test could prove false. Add a `## Assumptions` list with everything you guessed, the riskiest first.
