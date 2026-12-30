@@ -103,6 +103,8 @@ class NewProject(unittest.TestCase):
         for name, text in found.items():
             _, front, body = text.split("---\n", 2)
             fields = dict(line.split(": ", 1) for line in front.splitlines())
+            self.assertEqual(set(fields), {"name", "description"})  # another field can switch a skill off
+            self.assertNotRegex(fields["description"], r": | #|^[^A-Za-z]")  # not valid YAML without quotes
             self.assertEqual(fields["name"], name)
             self.assertTrue(fields["description"].startswith("Use when "), name)
             self.assertLessEqual(len(front), 1024, name)

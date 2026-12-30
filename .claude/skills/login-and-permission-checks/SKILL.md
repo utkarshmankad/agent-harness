@@ -20,8 +20,8 @@ Most leaks are a missing check on one path while the paths beside it have one.
 
 3. Rules you had to choose go under "Decisions" in the pull request.
 4. Write one failing test for each refused cell. Call the real entry point, and check that the data did not change.
-5. Make the check on the server, in the query or in one shared function that all paths use. Take the user and organisation from the session, never from the input. Accept a fixed list of fields.
-6. A path from step 1 without its check is a security finding: fix it now, with its own test and its own commit, and name it in the pull request. If the fix could lock out real users, write that under "Decisions" too.
+5. Make the check on the server, in the query or in one shared function that all paths use. Take the user from the session. An organisation or id from the input counts only after you checked that this user belongs to it. A background job uses the ids stored with it. Accept a fixed list of fields.
+6. A path from step 1 without its check is a security finding, unless the plan or design makes it public. Fix it first, with its own test, on the branch that `AGENTS.md` names for security findings. If the fix could lock out real users, write that under "Decisions".
 
 For login, sessions and reset: tokens are random, expire, are stored only as hashes and stop working after logout or a password change. Answers do not reveal whether an account exists. Attempts are limited.
 

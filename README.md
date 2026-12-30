@@ -28,10 +28,10 @@ python3 .harness/agent_plugins.py
 
 Three short skills in `.claude/skills/` cover what the plugin does not. Claude picks them by itself:
 
-| Skill | When | What you find in the pull request |
+| Skill | When | What it asks Claude to leave in the pull request |
 |---|---|---|
 | `source-driven-development` | code calls an outside service or library | the official page next to each call, and what no page confirmed |
-| `api-and-interface-design` | something is added or changed that others call | the contract in `docs/design.md`; old callers keep working |
+| `api-and-interface-design` | something is added or changed that others call | the contract in `docs/design.md`, with old callers still working |
 | `login-and-permission-checks` | login, or data that belongs to someone | a table of who may do what in `docs/design.md`, with a test for each refusal |
 
 They guide Claude. They do not check anything: only the gate can refuse a pull request.
