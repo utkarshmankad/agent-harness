@@ -129,6 +129,8 @@ SECRETS = {
     "Python Final": f'PASSWORD: Final = "{MARK} x"',
     "Python Final text": f'API_KEY: Final[str] = "{MARK} x"',
     "Dockerfile": f"ENV DB_PASSWORD {MARK}",
+    "Dockerfile with quotes": f'ENV DB_PASSWORD "{MARK} x={MARK}"',
+    "Dockerfile with a sign": f"ENV DB_PASSWORD a={MARK} {MARK}",
     "fish shell": f"set -x TOKEN {MARK}",
     "command in a shell": f"TOKEN=$(echo {MARK})",
     "password as bytes": f"password=b'{MARK} {MARK}'",
@@ -731,6 +733,11 @@ class WholeAutopilot(test_autopilot.Pilot):
         for name, text in SECRETS.items():
             if not name.startswith("known") and "own line" not in name:
                 self.assertNotEqual(autopilot.Autopilot.presentable(text)[1], 0, name)
+
+    def test_a_secret_that_looks_ordinary_is_still_one_in_a_description(self):
+        for text in (f"token: ${GH}", f"token: <{GH}>", f"token: ${{{{ {GH} }}}}", "password: hunter", "password: hunter\n\nnext words", "the password: correcthorse works"):
+            with mock.patch.dict(os.environ, {"DB_PASSWORD": "correcthorse"}):
+                self.assertNotEqual(autopilot.Autopilot.presentable(text)[1], 0, text)
 
     def test_a_refusal_is_kept_without_secrets(self):
         pilot = self.pilot()

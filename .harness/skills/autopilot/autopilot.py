@@ -59,9 +59,9 @@ MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's
 MAX_LINE = 10_000_000
 THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
 
-# What follows a word such as 'token' in ordinary text: a short plain word after a colon, a variable, or a stand-in for a value.
-ORDINARY = re.compile(r"(?i)(" + common.NAME + r"[\w.-]{0,60})(?::[ \t]+`?(?-i:[A-Z]?[a-z]{1,12})(?![\w@$!%&*#/+=:-]|[ \t]*[=|\[<'\"])|[ \t]*[:=][ \t]*`?"
-                      r"(?:none|null|nil|undefined|true|false|\.\.\.|\$\{\{[^}\r\n]{0,100}\}\}|\$\{?\w{1,60}\}?|<[^<>\r\n]{1,60}>)(?![\w@$!%&*#/+=:-]))")
+# What follows a word such as 'token' in ordinary text: a sentence after a colon, a variable, or a stand-in for a value.
+ORDINARY = re.compile(r"(?i)(" + common.NAME + r"[\w.-]{0,60})(?::[ \t]+`?(?-i:[A-Z]?[a-z]{1,12}(?=[ \t]+[\w(]{1,20}\b)|(?:string|str|required|optional|missing|empty|hashed|unchanged|no|yes))(?![\w@$!%&*#/+=:-]|[ \t]*[=|\[<'\"])|[ \t]*[:=][ \t]*`?"
+                      r"(?:none|null|nil|undefined|true|false|\.\.\.|\$\{\{ ?[a-z]{1,20}\.\w{1,60} ?\}\}|(?-i:\$\{?[A-Z][A-Z0-9_]{0,60}\}?)|<[a-z -]{1,60}>)(?![\w@$!%&*#/+=:-]))")
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
 When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
@@ -649,7 +649,7 @@ class Autopilot:
     def presentable(text: str) -> tuple:
         """The text of the pull request, which GitHub may show to everybody, and the first line with a secret or 0. A cleaned
         text is never published: what the gate looks for could be missing, and the agent would not know why."""
-        plain = ORDINARY.sub(r"\1-", text)
+        plain = ORDINARY.sub(r"\1-", text) if journal.Redactor().known_out(text) == text else text
         cleaned = journal.clean(plain)
         if cleaned == plain:
             return text, 0

@@ -66,6 +66,7 @@ VALUE = (r"(?:(?:[bruf]{1,2}|[\w.]{1,60}\()?(?P<three>(?P<one>\\{0,8}[\"'])(?P=o
          # Separators belong to it, unless the next name=value begins there.
          r"|[,;&](?![\w.-]{1,40}[=:]|[\s\"'\\]|\Z)|[^\s\"',;&])+)")
 TOKEN = r"(?:gh[pousr]_|github_pat_|sk-(?=[a-z_-]{0,40}[A-Z0-9])|[sr]k_(?:live|test)_|whsec_|xox[a-z]-|xapp-|npm_|pypi-|gl(?:pat|rt|dt)-|hf_|AIza|GOCSPX-|ya29\.|dckr_pat_|SG\.)"
+TAIL = r"[\w.-]{0,60}(?![\w.-])"  # the rest of the name, all of it: trying every shorter one takes long
 KEY = r"PRIVATE KEY(?: BLOCK)?-----"
 REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for pattern, flags, replacement in (
     # Without an end: what looks like lines of a key, not the messages after it.
@@ -87,13 +88,13 @@ REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for
     (r"((?:[?&;]|\\{1,8}u0026)(?:x-(?:amz|goog)-)?(?:sig|signature|code)=)(?:[^&\s\"'\\]|\\{1,8}(?!u0026|[\"'\\]|[nrt](?![\w])))+", 1, r"\1[REDACTED]"),
     (r"(--[a-z-]{0,30}" + NAME + r"[a-z-]{0,20}\s+)(?!-)" + VALUE, 1, r"\1[REDACTED]"),
     (r"(\blogin\s+\S{1,200}\s+password\s+)\S+", 1, r"\1[REDACTED]"),
-    (r"(<[\w.:-]{0,60}" + NAME + r"[\w.-]{0,60}>)[^<]{1,4000}", 1, r"\1[REDACTED]"),
-    (r"((?:(?-i:ENV|ARG)|set[ \t]+-\w{1,4})[ \t]+\w{0,60}" + NAME + r"\w{0,60}[ \t]+)[^\s=]+", 1, r"\1[REDACTED]"),
+    (r"(<[\w.:-]{0,60}" + NAME + TAIL + r">)[^<]{1,4000}", 1, r"\1[REDACTED]"),
+    (r"((?:(?-i:ENV|ARG)|set[ \t]+-\w{1,4})[ \t]+\w{0,60}" + NAME + r"\w{0,60}[ \t]+)(?!=)[^\r\n]+", 1, r"\1[REDACTED]"),
     # name: DB_PASSWORD, and then its value; setenv("API_KEY", "...")
-    (r"(" + NAME + r"[\w.-]{0,60}" + QUOTE + r"?,?\s{0,40}(?:\\{1,8}[nr][ \t]*)?" + QUOTE + "?value" + QUOTE + r"?[ \t]*:[ \t]*)" + VALUE, 1, r"\1[REDACTED]"),
-    (r"(" + NAME + r"[\w.-]{0,60}" + QUOTE + r"[ \t]*,[ \t]*(?=" + QUOTE + "))" + VALUE, 1, r"\1[REDACTED]"),
-    (r"(" + NAME + r"[\w.-]{0,60}" + IS + ")" + VALUE, 1, r"\1[REDACTED]"),
-    (r"(" + NAME + r"[\w.-]{0,60}\([ \t]*(?=" + QUOTE + "))" + VALUE, 1, r"\1[REDACTED]"),
+    (r"(" + NAME + TAIL + QUOTE + r"?,?\s{0,40}(?:\\{1,8}[nr][ \t]*)?" + QUOTE + "?value" + QUOTE + r"?[ \t]*:[ \t]*)" + VALUE, 1, r"\1[REDACTED]"),
+    (r"(" + NAME + TAIL + QUOTE + r"[ \t]*,[ \t]*(?=" + QUOTE + "))" + VALUE, 1, r"\1[REDACTED]"),
+    (r"(" + NAME + TAIL + IS + ")" + VALUE, 1, r"\1[REDACTED]"),
+    (r"(" + NAME + TAIL + r"\([ \t]*(?=" + QUOTE + "))" + VALUE, 1, r"\1[REDACTED]"),
 )]
 
 
