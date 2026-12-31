@@ -222,6 +222,14 @@ class WithContainer(Flow):
     def test_a_branch_for_the_owner_is_not_the_agents(self):
         self.refused("branch name 'harness/x' is not allowed", {"branch": "harness/x", "files": {"b.txt": "1"}, "pull": "harness: x" + BODY})
 
+    def test_a_secret_in_a_description_does_not_reach_github(self):
+        secret = "ghp_" + "SYNTHETIC" * 4
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": f"feat(m01): x{BODY}\nused {secret}"}],
+                        ["Do milestone M02", {"says": "BLOCKED: stop here"}])
+        self.tick()
+        self.assertIn("used [REDACTED]", self.pulls()[0]["body"])
+        self.assertNotIn(secret, (self.home / "state.json").read_text())
+
     def test_no_pull_request_without_a_description(self):
         self.refused("pull-request.md is missing", {"branch": "feat/m01-x", "files": {"b.txt": "1"}})
 

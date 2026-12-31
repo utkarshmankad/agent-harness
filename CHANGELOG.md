@@ -2,6 +2,16 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.1.0
+
+- **No secrets in the autopilot's logs.** Known kinds of secrets, and the values of its own logins, are taken out of its logs, state, output and notifications, and out of the text of its pull requests. `docs/harness/threat-model.md` lists what this cannot find.
+- **`agent.log` holds one short line for each event** instead of everything the agent says. `autopilot log FOLDER --transcript` brings the full text back, with known kinds of secrets removed.
+- **The logs have limits:** 5 MB in a file, 3 older files and 30 days. `autopilot log FOLDER --mb 5 --files 3 --days 30` changes them. Only you can read them.
+- **Without a log nothing happens.** When the log cannot be written, the autopilot stops, tells you and merges nothing.
+- The gate's own logs use the same, stronger patterns.
+
+The first round deletes the old `agent.log`, because it holds everything the agent ever said. Copy it first if you still need it.
+
 ## 3.0.0
 
 - **The autopilot's agent works in a container.** It sees the project and nothing else of your computer: no files, no variables, no logins. It reaches the model and the package registries of the project's stacks, and nothing else, so it cannot search the web either.

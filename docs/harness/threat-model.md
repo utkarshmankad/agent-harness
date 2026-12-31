@@ -76,6 +76,10 @@ With `isolation: none` on `main`, the agent runs in the owner's account instead,
 | E23 | Nothing the agent started runs on after its session, also when the autopilot was killed (was G5) | `test_isolation.RealContainer.test_nothing_is_left_after_a_session`, `test_isolation.RealContainer.test_what_a_killed_autopilot_left_is_ended_before_the_next_session` |
 | E24 | Without a sound container nothing runs. Only `isolation: none` on `main` changes that, and each such session says so in the log | `test_isolation.WithContainer.test_without_a_container_nothing_runs`, `test_isolation.WithContainer.test_only_main_can_switch_the_container_off`, `test_isolation.FailsClosed.test_a_shared_folder_is_refused`, `test_isolation.FailsClosed.test_what_cannot_be_checked_is_refused` |
 | E25 | The autopilot refuses the owner's full GitHub login, and logins that others may read (was G23). Claude, its plugin and the tools have fixed versions (was G24) | `test_isolation.WithContainer.test_logins_must_be_there_private_and_of_the_right_kind`, `test_isolation.RealContainer.test_the_image_brings_the_fixed_versions` |
+| E27 | The kinds of secrets listed in `test_journal.SECRETS`, the values of the autopilot's own logins, and variables of the host whose name says they are secret, do not reach the autopilot's logs, state, output or notifications. Also not when they are split over lines, nested in JSON, or encoded in Base64 or for an address (was G6) | `test_journal.Redaction.test_no_kind_of_secret_is_left`, `test_journal.WholeAutopilot.test_no_secret_in_any_file_output_or_notification`, `test_journal.WholeAutopilot.test_nor_any_of_the_other_kinds`, `test_journal.WholeAutopilot.test_nor_when_git_or_the_autopilot_itself_fails`, `test_journal.WholeAutopilot.test_a_secret_is_not_cut_in_two_before_it_is_found`, `test_journal.WholeAutopilot.test_an_error_that_is_split_over_lines` |
+| E28 | `agent.log` holds what happened, not what was said, unless the owner asks for the transcript | `test_journal.Events.test_an_event_is_described_without_its_content`, `test_journal.WholeAutopilot.test_the_log_is_not_the_transcript`, `test_journal.WholeAutopilot.test_a_transcript_only_when_asked_and_still_redacted` |
+| E29 | Only the owner can read the autopilot's folder and logs, and their size, number and age are limited (was G7) | `test_journal.Files.test_only_the_owner_can_read_them`, `test_journal.WholeAutopilot.test_files_are_private`, `test_journal.Files.test_size_and_number_are_limited`, `test_journal.Files.test_nothing_is_older_than_the_limit` |
+| E30 | When the log cannot be written, the autopilot stops, tells the owner, and merges nothing | `test_journal.WholeAutopilot.test_without_a_log_nothing_is_merged_or_started`, `test_journal.WholeAutopilot.test_a_log_that_breaks_during_a_run_stops_it`, `test_journal.WholeAutopilot.test_a_merge_is_written_down_before_it_happens` |
 
 E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere.
 
@@ -88,13 +92,20 @@ E7 and E13 are checked by reading the workflow file, not by running it. The test
 - **The Linux packages in the image** come from Ubuntu's archive on the day it is built. Everything else is fixed by a digest, checksum, version or commit.
 - **The base images and packages are trusted** as much as the tools in CI.
 
+### What redaction cannot find
+Redaction is a net with holes. What keeps the logs clean first of all is that they do not hold what the agent says.
+- **A secret without a known form or name:** a password in a sentence, `-p secret` or `-u user:secret` on a command line, or a second word after `password:` without quotes.
+- **A secret that was changed:** reversed, compressed, encrypted, in hexadecimal, or in Base64 when its value is not known.
+- **A secret in small pieces,** such as one part in each of two messages.
+- **Values shorter than 8 characters,** because ordinary words would vanish too.
+- **What is outside these logs:** the agent's own session file in its container, the project's files, what the agent sends to the model, and GitHub's CI logs. The text of its pull requests is cleaned like a log line, its commits are not: there CI scans for secrets.
+- **Logs from before version 3.1.0.** The transcript in `agent.log` is deleted at the first new entry. `autopilot.log` stays until it is too old, and `status` cleans what it shows.
+
 ## Gaps
 Each test passes **while the gap exists**. The milestone that closes it turns the test around.
 
 | | Gap | Closed by | Shown by |
 |---|---|---|---|
-| G6 | Secrets in the agent's output reach `agent.log` and `autopilot.log` as they are, and other accounts may read both | M03 | `test_security_baseline.KnownGaps.test_secrets_reach_the_logs_which_everyone_may_read` |
-| G7 | `agent.log` grows without limit | M03 | `test_security_baseline.KnownGaps.test_the_agent_log_grows_without_limit` |
 | G8 | Nobody but the author checks whether a change does what the milestone asks | M04 | `test_security_baseline.KnownGaps.test_a_green_gate_is_the_only_judge` |
 | G9 | The author may change `docs/design.md`, which its work is judged by, and the autopilot merges that | M04 | `test_security_baseline.KnownGaps.test_the_author_may_change_the_design_it_is_judged_by` |
 | G10 | The `VERIFIED` line in a pull request names a commit that nobody compares. CI's own run is what counts | M05 | `test_security_baseline.KnownGaps.test_evidence_in_a_pull_request_is_bound_to_nothing` |
@@ -110,7 +121,7 @@ Each test passes **while the gap exists**. The milestone that closes it turns th
 | G22 | Work continues on a `main` that no gate run has judged | M06 | `test_security_baseline.KnownGaps.test_a_main_that_was_never_judged_is_built_upon` |
 
 ## The six findings of the assignment
-As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since.
+As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, and M03 G6 and G7.
 
 | Finding | Result | Gaps |
 |---|---|---|

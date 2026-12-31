@@ -1,0 +1,425 @@
+"""Tests for the autopilot's log: what may not be in it, who may read it, and how large it gets. All secrets here are made up.
+Not copied into new projects."""
+import base64
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+import urllib.parse
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+PILOT = ROOT / ".harness/skills/autopilot"
+if not PILOT.exists():
+    raise unittest.SkipTest("the autopilot lives only in the template repository")
+sys.path[:0] = [str(PILOT), str(ROOT / ".harness"), str(ROOT / ".harness/tests")]
+import autopilot  # noqa: E402
+import common  # noqa: E402
+import journal  # noqa: E402
+import test_autopilot  # noqa: E402
+
+# In parts, so that no scanner takes them for real ones. MARK is in every one, so a test can look for what is left.
+MARK = "SYNTHETIC"
+GH = "ghp_" + MARK * 4
+PEM = "PRIVATE KEY" + "-" * 5
+KNOWN = MARK + "/known+value=" + "z9Q"
+SECRETS = {
+    "bearer header": f"Authorization: Bearer {MARK}abc.def",
+    "basic header": f"authorization: Basic {MARK}Zm9v",
+    "header in JSON": json.dumps({"Authorization": f"Basic {MARK}Zm9v"}),
+    "header in JSON in JSON": json.dumps(json.dumps({"Authorization": f"Basic {MARK}Zm9v"})),
+    "header on two lines": f"Authorization:\n  Bearer {MARK}abc",
+    "cookie": f"Set-Cookie: session={MARK}; Path=/",
+    "api key header": f"x-api-key: {MARK}abc",
+    "GitHub token": f"remote: {GH} rejected",
+    "fine-grained GitHub token": "using github_pat_" + "11" + MARK * 5 + "_x",
+    "Anthropic key": "key sk-ant-" + "api03-" + MARK * 4,
+    "OpenAI key": "key sk-" + "proj-" + MARK * 4,
+    "AWS key id": "AKIA" + "SYNTHETIC" + "ABCDEFG",
+    "Slack token": "xoxb-" + "12345-" + MARK * 2,
+    "npm token": "npm_" + MARK * 4,
+    "PyPI token": "pypi-" + "AgEI" + MARK * 4,
+    "Google key": "AIza" + MARK * 3 + "abcdefgh",
+    "GitLab token": "glpat-" + MARK * 2 + "ab",
+    "JSON web token": "eyJ" + MARK + ".eyJ" + MARK + "." + MARK,
+    "password": f"password={MARK}",
+    "password in JSON": json.dumps({"db_password": f"{MARK} with spaces {MARK}"}),
+    "password in JSON in JSON": json.dumps(json.dumps({"db_password": f"{MARK} with spaces {MARK}"})),
+    "quoted password": f"password: 'two words {MARK}'",
+    "option": f"mysql --password {MARK}x --host db",
+    "password with a quote in it": json.dumps({"password": f'{MARK}"{MARK}'}),
+    "password with a quote in it, in JSON in JSON": json.dumps(json.dumps({"password": f'{MARK}"{MARK}'})),
+    "digest header": f'Authorization: Digest username="x", response="{MARK}"',
+    "token at the start of a line in JSON": json.dumps({"t": f"first\n{GH}"}),
+    "address with login": f"postgres://admin:{MARK}@" + "db.example/x",
+    "address with token only": f"https://{MARK}abcdefgh@" + "github.com/x",
+    "address with parameter": f"https://a.example/x?access_token={MARK}&page=2",
+    "private key": f"-----BEGIN OPENSSH {PEM}\n{MARK}\n{MARK}\n-----END OPENSSH {PEM}",
+    "private key in JSON": json.dumps({"k": f"-----BEGIN {PEM}\n{MARK}\n{MARK}\n-----END {PEM}"}),
+    "private key that is cut off": f"-----BEGIN RSA {PEM}\n{MARK}\n{MARK}",
+    "GitHub token over two lines": GH[:14] + "\n" + GH[14:],
+    "GitHub token over two lines in JSON": json.dumps({"t": GH[:14] + "\n" + GH[14:]}),
+    "known value": f"it is {KNOWN}.",
+    "known value over two lines": KNOWN[:12] + "\n" + KNOWN[12:],
+    "known value in an address": "https://a.example/?q=" + urllib.parse.quote(KNOWN, safe=""),
+    "known value in base64": base64.b64encode(KNOWN.encode()).decode(),
+}
+
+
+def left(text):
+    """What of a secret can still be read."""
+    text = re.sub(r"\s|\\+n", "", text)
+    encoded = base64.b64encode(KNOWN.encode()).decode()[:10]
+    return [part for part in (MARK, MARK[:5], MARK[4:], encoded, "z9Q", "Zm9v") if part in text]
+
+
+class Redaction(unittest.TestCase):
+    def test_no_kind_of_secret_is_left(self):
+        for name, text in SECRETS.items():
+            for around in ("{}", "before {} after", "x\n{}\ny"):
+                with self.subTest(name), mock.patch.dict(os.environ, {"MY_DEPLOY_TOKEN": KNOWN}):
+                    clean = journal.Redactor().clean(around.format(text))
+                    self.assertEqual(left(clean), [], clean)
+                    self.assertIn("[REDACTED]", clean)
+
+    def test_the_gates_own_logs_use_the_same_patterns(self):
+        for name, text in SECRETS.items():
+            if not name.startswith("known"):
+                with self.subTest(name):
+                    self.assertEqual(left(common.redact(text)), [], common.redact(text))
+
+    def test_ordinary_text_stays_readable(self):
+        for text in ("PR #12: gate green, merged (feat/m01-login)", "M01: the agent stopped with an error: 3 tests failed in tests/test_token.py",
+                     "commit 3f786850e387550fdab836ed7e6dc881de23001b", "see https://github.com/me/demo/pull/3", "branch fix/password-reset",
+                     "VERIFIED: 10/10 checks passed at 1234567", "npm run build", "session 6cd741da-4466-44db-b313-1097eccab8e6", "git" + "@example.com:src/a.py"):
+            self.assertEqual(journal.Redactor().clean(text), text)
+
+    def test_short_or_harmless_variables_are_not_taken_for_secrets(self):
+        with mock.patch.dict(os.environ, {"MY_TOKEN": "on", "EDITOR": "nano-editor", "API_KEY_FILE": "/etc/keys/file"}, clear=True):
+            self.assertEqual(journal.Redactor().clean("turn it on in nano-editor"), "turn it on in nano-editor")
+
+    def test_hostile_text_does_not_slow_it_down(self):
+        for text in ("a" * 100_000, "password" * 12_000, "https://" * 12_000, ("-----BEGIN " + PEM) * 3_000, "ghp_" * 25_000,
+                     "\\" * 100_000, "authorization " * 8_000, "\n" * 100_000, "eyJ" * 30_000, "password:" + " " * 100_000, "a-" * 50_000):
+            begin = time.monotonic()
+            journal.Redactor([KNOWN]).clean(text)
+            self.assertLess(time.monotonic() - begin, 3, text[:20])
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp()) / "home/me--demo"
+        self.addCleanup(shutil.rmtree, self.dir.parents[1], ignore_errors=True)
+        self.dir.mkdir(parents=True)
+
+    def journal(self, **limits):
+        return journal.Journal(self.dir, limits)
+
+    def test_only_the_owner_can_read_them(self):
+        self.addCleanup(os.umask, os.umask(0))
+        (self.dir / "autopilot.log").write_text("2026-01-01 00:00:00  old\n")
+        (self.dir / "autopilot.log.1").write_text("older\n")
+        for path in (self.dir, self.dir / "autopilot.log", self.dir / "autopilot.log.1"):
+            path.chmod(0o777)
+        log = self.journal()
+        log.write("autopilot.log", "x")
+        log.write("agent.log", "x")
+        for path in self.dir.iterdir():
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600", path.name)
+        self.assertEqual(oct(self.dir.stat().st_mode & 0o777), "0o700")
+
+    def test_size_and_number_are_limited(self):
+        log = self.journal(mb=0.01, files=2)
+        for n in range(1500):
+            log.write("agent.log", f"{n} " + "x" * 80)
+        sizes = {p.name: p.stat().st_size for p in self.dir.iterdir()}
+        self.assertEqual(set(sizes), {"agent.log", "agent.log.1", "agent.log.2"})
+        self.assertLessEqual(max(sizes.values()), 10_000)
+        self.assertIn("1499 ", (self.dir / "agent.log").read_text())
+
+    def test_a_huge_old_file_is_dropped_not_kept(self):
+        with (self.dir / "agent.log").open("w") as file:
+            file.truncate(10**10)  # takes no space: the file has a hole
+        self.journal(mb=1, files=3).write("agent.log", "x")
+        self.assertLess(sum(p.stat().st_size for p in self.dir.iterdir()), 1000)
+
+    def test_a_transcript_of_an_older_version_is_not_kept(self):
+        (self.dir / "agent.log").write_text(json.dumps({"type": "user", "content": GH}) + "\n")
+        self.journal().write("agent.log", "x")
+        self.assertEqual(left("".join(p.read_text() for p in self.dir.iterdir())), [])
+
+    def test_nothing_is_older_than_the_limit(self):
+        log, day, now = self.journal(days=10), 86400, time.time()
+        for age in range(40, -1, -1):
+            with mock.patch.object(journal.time, "time", return_value=now - age * day):
+                log.write("agent.log", f"day {age}.")
+            os.utime(self.dir / "agent.log", (now - age * day,) * 2)
+        ages = sorted(int(a) for p in self.dir.iterdir() for a in re.findall(r"day (\d+)\.", p.read_text()))
+        self.assertLessEqual(ages[-1], 10)
+        self.assertGreaterEqual(ages[-1], 4)
+
+    def test_one_event_is_one_short_line_without_control_characters(self):
+        self.journal().write("autopilot.log", "a\nb\r\x1b[31mred\x07\u202e\u2028 " + "x" * 5000)
+        text = (self.dir / "autopilot.log").read_text()
+        self.assertEqual(len(text.splitlines()), 1)
+        self.assertNotRegex(text, "[\x00-\x09\x0b-\x1f\x7f\u202e\u2028]")
+        self.assertLess(len(text), 700)
+
+    def test_a_link_is_not_followed(self):
+        target = self.dir.parent / "victim"
+        target.write_text("mine")
+        (self.dir / "agent.log").symlink_to(target)
+        with self.assertRaises(journal.Unwritable):
+            self.journal().write("agent.log", "x")
+        self.assertEqual(target.read_text(), "mine")
+
+    def test_senseless_limits_are_refused(self):
+        for limits in ({"mb": 0}, {"mb": -1}, {"files": -1}, {"days": 0}, {"mb": "x"}, {"other": 1}, {"mb": float("nan")}, {"files": 1.5},
+                       {"mb": 10**6}, {"transcript": "yes"}, {"mb": True}):
+            with self.assertRaises(ValueError, msg=limits):
+                self.journal(**limits)
+
+
+class Events(unittest.TestCase):
+    def test_an_event_is_described_without_its_content(self):
+        said = {"type": "assistant", "message": {"content": [{"type": "text", "text": f"the word is {MARK}"},
+                                                             {"type": "tool_use", "name": "Bash", "input": {"command": f"echo {MARK}"}}]}}
+        got = {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "content": MARK * 10}]}}
+        end = {"type": "result", "subtype": "success", "num_turns": 12, "duration_ms": 65000, "total_cost_usd": 0.5, "result": MARK}
+        self.assertEqual([journal.describe(e) for e in (said, got, end)],
+                         ["writes 21 characters; uses Bash", "gets an error, 90 characters", "ends: success, 12 turns, 65 s, $0.50"])
+
+    def test_anything_can_arrive(self):
+        for event in (None, 1, "x", [], {}, {"type": None}, {"type": "assistant", "message": None}, {"type": "assistant", "message": {"content": [None, 1, {"type": 5}]}},
+                      {"type": "user", "message": {"content": MARK}}, {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": MARK}]}]}},
+                      {"type": "result", "num_turns": MARK, "duration_ms": MARK, "total_cost_usd": MARK, "subtype": [MARK]}, {"type": MARK + " x"},
+                      {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": MARK + "!"}]}},
+                      {"type": "result", "duration_ms": float("inf"), "num_turns": float("nan")}):
+            self.assertEqual(left(journal.describe(event)), [], event)
+
+
+class WholeAutopilot(test_autopilot.Pilot):
+    """Everything the agent says is hostile, and everything the autopilot leaves behind is searched."""
+
+    def assertNoSecret(self, *outputs):
+        found = {str(p.relative_to(self.home)): p.read_text(errors="replace") for p in self.home.rglob("*")
+                 if p.is_file() and not {"repo", "control"} & set(p.parts)}
+        notes = self.dir / "notified"
+        found["notifications"] = notes.read_text() if notes.exists() else ""
+        for name, text in {**found, **{f"output {n}": t for n, t in enumerate(outputs)}}.items():
+            self.assertEqual(left(text), [], f"{name}: {text[-600:]}")
+
+    def again(self, **changes):
+        (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0, **changes}))
+
+    def pilot(self):
+        patch = mock.patch.object(autopilot, "HOME", self.dir / "home")
+        patch.start()
+        self.addCleanup(patch.stop)
+        return autopilot.Autopilot("me--demo")
+
+    def test_no_secret_in_any_file_output_or_notification(self):
+        self.leaves_nothing(list(SECRETS)[::2])
+
+    def test_nor_any_of_the_other_kinds(self):
+        self.leaves_nothing(list(SECRETS)[1::2])
+
+    def leaves_nothing(self, names):
+        for name, secret in ((name, SECRETS[name]) for name in names):
+            with self.subTest(name):
+                self.script({"prints": [json.dumps({"type": "user", "message": {"content": secret}}), secret], "error": f"it broke: {secret}"},
+                            {"says": f"I looked.\nBLOCKED: {secret}"})
+                first = self.round(MY_DEPLOY_TOKEN=KNOWN)
+                self.again()
+                second = self.round(MY_DEPLOY_TOKEN=KNOWN)
+                self.assertIn("FOR YOU: stopped", second.stdout)
+                self.assertTrue((self.dir / "notified").read_text())
+                self.assertNoSecret(first.stdout, first.stderr, second.stdout, second.stderr)
+                self.again(blocked=None, task=None)
+
+    def test_nor_when_git_or_the_autopilot_itself_fails(self):
+        done = self.round(OFFLINE=f"push to https://x:{GH}@" + "github.com failed")
+        self.assertIn("will retry", (self.home / "autopilot.log").read_text())
+        self.assertNoSecret(done.stdout, done.stderr)
+        (self.dir / "github.json").write_text(json.dumps({"pulls": [{"state": "OPEN", "headRefName": "x"}], "runs": {}, "main": "success"}))
+        done = self.round(code=1)
+        self.assertIn("the autopilot itself failed", self.state["blocked"])
+        self.assertIn("in step", (self.home / "autopilot.log").read_text())  # enough to find the mistake
+        self.assertNoSecret(done.stdout, done.stderr)
+
+    def test_a_crash_with_a_secret_in_it(self):
+        pilot = self.pilot()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(autopilot.Autopilot, "step", side_effect=KeyError(GH)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            self.assertEqual(autopilot.main(["tick", pilot.key]), 1)
+        self.assertNoSecret(out.getvalue())
+        self.assertIn("KeyError", self.state["blocked"])
+
+    def test_a_secret_is_not_cut_in_two_before_it_is_found(self):
+        self.pilot()
+        for size in (450, 480, 495):
+            with self.assertRaises(autopilot.Stop) as caught:
+                autopilot.run([sys.executable, "-c", f"import sys; sys.exit({GH!r} + ' ' + 'x' * {size})"])
+            self.assertEqual(left(str(caught.exception)), [], size)
+
+    def test_an_error_that_is_split_over_lines(self):
+        """Claude's own error output arrives line by line, and only the last line is shown."""
+        for name in ("GitHub token over two lines", "private key that is cut off", "header on two lines", "known value over two lines"):
+            with self.subTest(name):
+                self.script({"dies": SECRETS[name]})
+                done = self.round(MY_DEPLOY_TOKEN=KNOWN)
+                self.assertRegex(done.stdout, r"stopped with an error: .*\[REDACTED\]")
+                self.assertNoSecret(done.stdout, done.stderr)
+                self.again(task=None)
+
+    def test_each_way_out_cleans_for_itself(self):
+        pilot = self.pilot()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
+            pilot.notify(f"see {GH}")
+            pilot.stopped(f"see {GH}")
+        self.assertIn("see [REDACTED]", self.state["blocked"])
+        self.assertNoSecret(out.getvalue())
+
+    def test_the_request_is_kept_without_secrets(self):
+        self.script({"says": "BLOCKED: x"})
+        pilot = self.pilot()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(autopilot.Blocked):
+            pilot.choose_login()
+            pilot.boxed = False
+            autopilot.run(["gh", "repo", "clone", "me/demo", pilot.control])
+            pilot.work(pilot.task_for("M01"), f"The title is wrong: {GH}")
+        self.assertIn("The title is wrong", self.state["task"]["request"])
+        self.assertNoSecret()
+
+    def test_its_own_logins_are_known_in_every_form(self):
+        self.pilot()
+        login = "sk-ant-oat" + MARK + "abcdefgh"
+        path = self.dir / "home/claude-token"
+        path.write_text(login + "\n")
+        path.chmod(0o600)
+        self.addCleanup(journal.KNOWN.clear)
+        autopilot.stored("claude-token", "sk-ant-oat", "the login for Claude")
+        for before in ("", "x", "xy"):
+            encoded = base64.b64encode((before + login).encode()).decode()
+            self.assertNotIn(encoded[8:30], journal.clean(f"got {encoded}"))
+
+    def test_the_agent_does_not_go_on_without_a_log(self):
+        self.script({"prints": ["x"], "python": "import time; time.sleep(20)"})
+        pilot, begin, real = self.pilot(), time.monotonic(), journal.Journal.write
+
+        def breaks(log, name, text, *args):
+            if text.startswith("prints"):
+                raise journal.Unwritable("cannot write the log: disk full")
+            return real(log, name, text, *args)
+        started = []
+        popen = autopilot.subprocess.Popen
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(journal.Journal, "write", breaks), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(autopilot.subprocess, "Popen", side_effect=lambda *a, **k: started.append(popen(*a, **k)) or started[-1]):
+            pilot.tick()
+        agent = next(p for p in started if "claude" in p.args)
+        self.assertNotEqual(agent.wait(10), 0)
+        self.assertLess(time.monotonic() - begin, 15)
+        self.assertIn("disk full", self.state["blocked"])
+
+    def test_an_endless_crash_log_is_dropped(self):
+        with (self.home / "crash.log").open("w") as file:
+            file.truncate(10**9)
+        self.script({"says": "BLOCKED: x"})
+        self.tick()
+        self.assertFalse((self.home / "crash.log").exists())
+
+    def test_limits_are_not_changed_during_a_round(self):
+        pilot = self.pilot()
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), pilot.lock(), contextlib.redirect_stderr(errors):
+            self.assertEqual(autopilot.main(["log", str(self.mine), "--mb", "2"]), 1)
+        self.assertIn("working right now", errors.getvalue())
+
+    def test_status_shows_no_secret(self):
+        self.again(blocked=f"see {GH}")
+        (self.home / "autopilot.log").write_text(f"2026-01-01 00:00:00  from an older version: {GH}\n")
+        out = io.StringIO()
+        self.pilot()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
+            self.assertEqual(autopilot.main(["status", str(self.mine)]), 0)
+        self.assertIn("BLOCKED: see", out.getvalue())
+        self.assertEqual(left(out.getvalue()), [])
+
+    def test_the_log_is_not_the_transcript(self):
+        self.script({"prints": [json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "my plan is long " * 50}, {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}})], "says": "BLOCKED: x"})
+        self.tick()
+        text = (self.home / "agent.log").read_text()
+        self.assertIn("uses Bash", text)
+        self.assertNotIn("my plan", text)
+        self.assertLess(max(map(len, text.splitlines())), 700)
+
+    def test_a_transcript_only_when_asked_and_still_redacted(self):
+        self.again(log={"transcript": True})
+        self.script({"prints": [json.dumps({"type": "user", "message": {"content": f"my plan, password={MARK}"}})], "says": "BLOCKED: x"})
+        self.tick()
+        self.assertIn("my plan", (self.home / "agent.log").read_text())
+        self.assertNoSecret()
+
+    def test_files_are_private(self):
+        self.script({"says": "BLOCKED: x"})
+        self.tick()
+        for path in (self.home, self.home.parent):
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o700", path)
+        for name in ("autopilot.log", "agent.log", "state.json", "lock"):
+            self.assertEqual(oct((self.home / name).stat().st_mode & 0o777), "0o600", name)
+
+    def test_without_a_log_nothing_is_merged_or_started(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        self.script({"says": f"BLOCKED: {GH}"})
+        (self.home / "autopilot.log").mkdir()  # cannot be written
+        done = self.round()
+        self.assertEqual((self.merged(), self.claude), ([], []))
+        self.assertIn("cannot write the log", self.state["blocked"])
+        self.assertNoSecret(done.stdout, done.stderr)
+        self.round()
+        self.assertEqual((self.dir / "notified").read_text().count("cannot write the log"), 1)
+
+    def test_a_log_that_breaks_during_a_run_stops_it(self):
+        self.script({"python": "import pathlib\nlog = pathlib.Path.cwd().parent / 'agent.log'\nlog.unlink(missing_ok=True); log.mkdir()",
+                     "prints": [json.dumps({"type": "user", "message": {"content": GH}})] * 3, "branch": "feat/m01-x", "done": "M01", "push": True})
+        done = self.round()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("cannot write the log", self.state["blocked"])
+        self.assertNoSecret(done.stdout, done.stderr)
+
+    def test_a_merge_is_written_down_before_it_happens(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        pilot, real = self.pilot(), journal.Journal.write
+
+        def full_disk(log, name, text, *args):
+            if "merg" in text:
+                raise journal.Unwritable("cannot write the log: disk full")
+            return real(log, name, text, *args)
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(journal.Journal, "write", full_disk), contextlib.redirect_stdout(io.StringIO()):
+            pilot.tick()
+        self.assertEqual(self.merged(), [])
+        self.assertIn("disk full", self.state["blocked"])
+
+    def test_limits_can_be_set_and_wrong_ones_are_refused(self):
+        self.pilot()
+        errors = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            self.assertEqual(autopilot.main(["log", str(self.mine), "--mb", "2", "--files", "1", "--days", "3"]), 0)
+            self.assertEqual(self.state["log"], {"mb": 2, "files": 1, "days": 3, "transcript": False})
+            self.assertEqual(autopilot.main(["log", str(self.mine), "--mb", "0"]), 1)
+        self.assertIn("mb", errors.getvalue())
+        self.assertEqual(self.state["log"]["mb"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,7 +7,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 |---|---|---|
 | P0 Isolation and credentials | M02 | DONE |
 | P1 Independent acceptance | M04 | PENDING |
-| P1 Logging | M03 | PENDING |
+| P1 Logging | M03 | IN_PROGRESS |
 | P2 CI evidence | M05 | PENDING |
 | P2 Pagination and recovery | M06 | PENDING |
 | P2 Metrics | M07 | PENDING |
@@ -53,7 +53,7 @@ The agent runs in a disposable container without any GitHub login. The autopilot
 - [x] Milestone, repair, usage limit, crash and resume pass with isolation, for all four stacks
 
 ### M03 — Logging
-- **Status:** PENDING
+- **Status:** IN_PROGRESS
 - **Depends on:** M02
 - **PR:** —
 

@@ -36,14 +36,27 @@ def owned_files(root: Path, name: str, cfg: dict, extensions: tuple) -> list:
             if p.endswith(extensions) and not p.startswith(NOT_PRODUCT) and owner_of(p, cfg["modules"]) == name]
 
 
-REDACT = [
-    (re.compile(r"(?i)(authorization\s*[:=]\s*)(?:bearer|basic)?\s*\S+"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"), "[REDACTED]"),
-    (re.compile(r"(?i)(\w+://)[^:/@\s]+:[^@\s]+@"), r"\1[REDACTED]@"),
-    (re.compile(r"(?i)\b([\w.-]*(?:password|passwd|secret|token|api[_-]?key)[\w.-]*)(\"?\s*[:=]\s*\"?)[^\s\",;&]+"),
-     r"\1\2[REDACTED]"),
-]
+# Between two characters of a secret that was split over lines, also as \n inside JSON.
+BREAK = r"(?:[ \t]{0,40}(?:\r?\n|\\{1,8}[nr])[ \t]{0,40})?"
+SPACE = r"(?:\s|\\{1,8}[nrt])*"
+QUOTE = r"(?:\\{0,8}[\"'])"
+# Where a token may begin. In JSON the n of \n stands right before it.
+START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrtbf]))"
+NAME = r"(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?|_auth\b)"
+# In quotes up to the same quote, however deep the JSON is nested. Without quotes up to a space.
+VALUE = (r"(?:(?P<quote>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=quote)).){0,1000}?(?<!\\)(?P=quote)|[^\r\n]*)|[^\s\"',;&]+)")
+REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for pattern, flags, replacement in (
+    (r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)", 0, "[REDACTED]"),
+    (r"((?:authorization|cookie|x-api-key)" + QUOTE + "?" + SPACE + "[:=]" + SPACE + QUOTE + "?)(?:(?:bearer|basic|digest|token)" + SPACE + r")?"
+     r"(?:=" + QUOTE + r"[^\"'\r\n]*[\"']?|[^\r\n\"'\\])+", 1, r"\1[REDACTED]"),
+    (r"\bbearer\s+[A-Za-z0-9._~+/=-]+", 1, "Bearer [REDACTED]"),
+    (START + r"(?:gh[pousr]_|github_pat_|sk-|[sr]k_(?:live|test)_|xox[a-z]-|xapp-|npm_|pypi-|glpat-|hf_|AIza)(?:[A-Za-z0-9_-]" + BREAK + "){16,}", 0, "[REDACTED]"),
+    (START + "(?:AKIA|ASIA)(?:[A-Z0-9]" + BREAK + "){12,}", 0, "[REDACTED]"),
+    (START + r"eyJ(?:[\w-]" + BREAK + r"){2,1000}\.(?:[\w-]" + BREAK + r")+\.(?:[\w-]" + BREAK + ")*", 0, "[REDACTED]"),
+    (r"://(?:[^:/@\s\"']{0,200}:[^@\s\"']{1,1000}|[^/@\s\"']{1,1000})@", 0, "://[REDACTED]@"),
+    (r"(--[a-z-]{0,30}" + NAME + r"[a-z-]{0,20}\s+)(?!-)" + VALUE, 1, r"\1[REDACTED]"),
+    (r"(" + NAME + r"[\w.-]{0,60}" + QUOTE + "?" + SPACE + "[:=]" + SPACE + ")" + VALUE, 1, r"\1[REDACTED]"),
+)]
 
 
 def redact(text: str) -> str:
