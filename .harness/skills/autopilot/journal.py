@@ -20,6 +20,7 @@ LIMITS = {"mb": 5, "files": 3, "days": 30, "transcript": False}
 RANGE = {"mb": (0.01, 1000), "files": (0, 100), "days": (1, 3650)}
 SHORT, LONG = 500, 100_000  # characters in a line: an event, and a line of a transcript
 SECRET_NAME = re.compile(r"(?i)(?:token|secret|passw(?:or)?d|passphrase|api_?key|access_?key|private_?key|credentials?|_key|_pat|auth)$")
+CUT = 4096                  # longer than the longest usual secret, a private key
 KNOWN: set = set()  # secrets this process has read
 
 
@@ -59,6 +60,12 @@ def clean(text) -> str:
     return Redactor().clean(str(text))
 
 
+def ending(text: str, looked_at: int = 2_000_000) -> str:
+    """The end of a long text. Where the text was cut, half a secret may stand that nothing recognises, so that part goes."""
+    cleaned = clean(text[-looked_at:])
+    return cleaned[CUT:] if len(text) > looked_at else cleaned
+
+
 def one_line(text: str) -> str:
     """Without characters that move the cursor, change colours or hide text."""
     return re.sub(" {2,}", " ", "".join(c if c.isprintable() else " " for c in text)).strip()
@@ -90,7 +97,7 @@ class Journal:
         raw = str(text)
         text = clean(raw[:2 * LONG])
         if len(raw) > 2 * LONG:
-            text = text[:-4096]  # a secret that was cut in two is not recognised
+            text = text[:-CUT]  # a secret that was cut in two is not recognised
         text = one_line(text)
         text = text if len(text) <= longest else text[:longest] + " ..."
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))}  {text}"

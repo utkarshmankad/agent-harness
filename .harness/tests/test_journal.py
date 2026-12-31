@@ -330,6 +330,37 @@ class WholeAutopilot(test_autopilot.Pilot):
         self.assertLess(time.monotonic() - begin, 15)
         self.assertIn("disk full", self.state["blocked"])
 
+    def test_redaction_cannot_hide_that_the_agent_stopped(self):
+        """What is decided is decided on the answer itself. Otherwise 'token:' in the line before would swallow the word."""
+        for before in ("token:\n\n", "password:\n", f"-----BEGIN {PEM}\n", 'secret: "\n', "Cookie:\n"):
+            with self.subTest(before):
+                self.script({"branch": "feat/m01-x", "files": {"b.txt": "1"}, "says": f"I need the owner.\n{before}BLOCKED: may I?"})
+                self.tick()
+                self.assertIn("M01: ", self.state["blocked"] or "")
+                self.again(blocked=None, task=None)
+
+    def test_redaction_cannot_hide_a_usage_limit(self):
+        self.script({"error": "password:\nhit your session limit"})
+        self.assertIn("usage limit reached", self.tick())
+
+    def test_the_cut_off_beginning_of_a_long_error_is_not_shown(self):
+        key = "\n".join([MARK * 7] * 50)
+        for text in (f"-----BEGIN {PEM}\n{key}\n" + "x" * 1_000 + " \n" * 6_000, f"-----BEGIN {PEM}\n{key}\n" + "-----END " + PEM + "\n" + "\n" * 18_000):
+            self.script({"dies": text})
+            done = self.round()
+            self.assertIn("stopped with an error", done.stdout)
+            self.assertNoSecret(done.stdout, done.stderr)
+            self.again(task=None)
+
+    def test_an_event_too_long_to_read_is_not_taken_for_an_error(self):
+        pilot = self.pilot()
+        self.script({"dies": json.dumps({"type": "user", "message": {"content": "my plan " * 50}})})
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(autopilot, "MAX_LINE", 100), contextlib.redirect_stdout(out):
+            pilot.tick()
+        self.assertIn("stopped with an error: exit code 3", out.getvalue())
+        self.assertNotIn("my plan", out.getvalue())
+
     def test_an_endless_crash_log_is_dropped(self):
         with (self.home / "crash.log").open("w") as file:
             file.truncate(10**9)

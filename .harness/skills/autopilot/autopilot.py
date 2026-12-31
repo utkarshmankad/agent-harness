@@ -55,7 +55,6 @@ ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
 MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
 MAX_LINE = 10_000_000
-LOG = 2_000_000             # characters of a command's output that are looked at for a message
 THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
@@ -116,7 +115,7 @@ def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | Non
     done = subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                           env={**os.environ, **LOGIN, **(env or {})})
     if check and done.returncode:
-        raise Stop(f"'{journal.clean(' '.join(map(str, argv[:5])))}' failed: {journal.clean((done.stderr or done.stdout)[-LOG:]).strip()[-500:]}")
+        raise Stop(f"'{journal.clean(' '.join(map(str, argv[:5])))}' failed: {journal.ending(done.stderr or done.stdout).strip()[-500:]}")
     return done
 
 
@@ -459,13 +458,14 @@ class Autopilot:
                 raise Blocked(f"the agent failed {MAX_ERRORS} times in a row: {detail}")
             return False
         task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused="")
-        if work and not re.search(r"^\W*BLOCKED:", detail, re.M):
+        blocked = re.search(r"^\W*BLOCKED:", detail, re.M)  # in the answer itself: cleaning it could take the word out
+        if work and not blocked:
             task["publish"] = work
             self.publish_saved(task)
         self.save(task=task)
-        reason = re.search(r"^\W*BLOCKED:\W*(.+)$", detail, re.M)
-        if reason:
-            raise Blocked(f"{task['name']}: {reason.group(1).strip()}")
+        if blocked:
+            reason = re.search(r"^\W*BLOCKED:\W*(.+)$", journal.clean(detail), re.M)
+            raise Blocked(f"{task['name']}: {reason.group(1).strip() if reason else 'the agent stopped, and its reason looks like a secret'}")
         self.log(f"{task['name']}: the agent finished (attempt {task['attempts']})")
         return True
 
@@ -530,7 +530,7 @@ class Autopilot:
         if not self.boxed:
             return f"`gh run view {run_id} --log-failed`"
         text = run(["gh", "run", "view", run_id, "-R", self.repo, "--log-failed"], check=False).stdout
-        self.files = {"failed.log": journal.clean(text[-LOG:])[-200_000:] or "GitHub gave no log for this run.\n"}
+        self.files = {"failed.log": journal.ending(text)[-200_000:] or "GitHub gave no log for this run.\n"}
         return "/work/task/failed.log"
 
     def prepare_box(self, task: dict) -> None:
@@ -689,7 +689,7 @@ class Autopilot:
         if shutil.which("caffeinate"):
             argv = ["caffeinate", "-i", *argv]  # an idle Mac must not fall asleep halfway
         self.log(f"{task['name']}: Claude {'continues' if session[0] == '--resume' else 'starts'}, session {task['session']}")
-        result, resets, limited, loose = None, None, False, ""
+        result, resets, limited, loose, long = None, None, False, "", False
         self.journal.write("agent.log", f"--- {task['name']}, session {task['session']}")
         process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -700,7 +700,9 @@ class Autopilot:
                 try:
                     event = json.loads(line)
                 except (ValueError, RecursionError):  # an error message, perhaps with half a secret in each line
-                    loose = (loose + line)[-LOG // 100:]
+                    if not long and len(line) < MAX_LINE:  # otherwise a piece of an event
+                        loose = (loose + line)[-30_000:]
+                    long = not line.endswith("\n")
                     self.journal.write("agent.log", f"prints {len(line)} characters")
                     continue
                 if self.journal.limits["transcript"]:
@@ -725,8 +727,8 @@ class Autopilot:
                 process.terminate()
             if end:
                 end()  # also ends everything the agent started
-        answer = journal.clean((result or {}).get("result") or "")
-        tail = ([line for line in journal.clean(loose).splitlines() if line.strip()] or [""])[-1].strip()
+        answer = str((result or {}).get("result") or "")  # as it is: decisions are made on it
+        tail = ([line for line in journal.ending(loose, 20_000).splitlines() if line.strip()] or [""])[-1].strip()
         if result and not result.get("is_error"):
             return "done", answer
         if limited or re.search(r"hit your .*limit", answer):
@@ -734,7 +736,7 @@ class Autopilot:
         reason = answer or tail or f"exit code {process.returncode}"
         if "No conversation found" in reason + tail:  # start again; the branch and its commits are still there
             task.update(session=str(uuid.uuid4()), started=False)
-        return "error", reason[:300]
+        return "error", journal.clean(reason)[:300]
 
     # ------------------------------------------------------------------ branches
 
