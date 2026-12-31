@@ -19,7 +19,9 @@ import common  # noqa: E402
 LIMITS = {"mb": 5, "files": 3, "days": 30, "transcript": False}
 RANGE = {"mb": (0.01, 1000), "files": (0, 100), "days": (1, 3650)}
 SHORT, LONG = 500, 100_000  # characters in a line: an event, and a line of a transcript
-SECRET_NAME = re.compile(r"(?i)(?:token|secret|passw(?:or)?d|passphrase|api_?key|access_?key|private_?key|credentials?|_key|_pat|auth)$")
+SECRET_NAME = re.compile(r"(?i)token|secret|passw|passphrase|(?:api|access|private|account)_?key|credential|(?<!config)_key(?:_|$)|_pat(?:_|$)|auth(?!or)|(?:^|_)(?:pass|pwd)(?:_|$)")
+# In a line for a person: what may announce a secret, up to the end of the line.
+ANNOUNCED = re.compile(r"((?:" + common.NAME + r"|authorization|cookie)[\w.-]{0,60}\s{0,3}[:=>\"'()\[\]{,|-]).+", re.I)
 CUT = 4096                  # longer than the longest usual secret, a private key
 KNOWN: set = set()  # secrets this process has read
 
@@ -33,22 +35,27 @@ def remember(value: str) -> str:
     return value
 
 
+def spaced(form: str) -> str:
+    """A pattern for a value with spaces, where each of them may have become something else, such as a line break."""
+    return r"(?:\s|\\{1,8}[nrt]){1,40}".join(common.BREAK.join(map(re.escape, word)) for word in form.split())
+
+
 class Redactor:
     """Takes out what looks like a secret, and every value known to be one, also when it is split over lines or encoded."""
 
     def __init__(self, values=()):
         named = [v for k, v in os.environ.items() if SECRET_NAME.search(k) and not (v.startswith("/") and os.path.exists(v))]
-        forms = set()
-        for value in {re.sub(r"\s", "", v) for v in (*values, *KNOWN, *named)}:
+        forms, encoded = set(), set()
+        for value in {v.strip() for v in (*values, *KNOWN, *named)}:
             if len(value) < 8:
                 continue  # such as 'on' or 'true': it would take ordinary words out
             quoted, raw = urllib.parse.quote(value, safe=""), value.encode("utf-8", "replace")
-            forms |= {value, json.dumps(value)[1:-1], quoted, re.sub("%..", lambda m: m.group().lower(), quoted)}
+            forms |= {value, json.dumps(value)[1:-1], quoted, urllib.parse.quote(value), urllib.parse.quote_plus(value), re.sub("%..", lambda m: m.group().lower(), quoted)}
             for shift in range(3):  # Base64 looks different for each of the three places where the value can begin
                 whole = base64.b64encode(b"\0" * shift + raw).decode().rstrip("=")
                 text = whole[(0, 2, 3)[shift]:len(whole) - (1 if (shift + len(raw)) % 3 else 0)]
-                forms |= {text, text.replace("+", "-").replace("/", "_")}
-        self.known = [re.compile(common.BREAK.join(map(re.escape, form))) for form in sorted(forms, key=len, reverse=True)]
+                encoded |= {text, text.replace("+", "-").replace("/", "_")}
+        self.known = [re.compile(spaced(form) + (r"(?:[\w+/-]?={1,2})?" if form in encoded else "")) for form in sorted(forms | encoded, key=len, reverse=True)]
 
     def clean(self, text: str) -> str:
         for pattern in self.known:
@@ -71,8 +78,16 @@ def one_line(text: str) -> str:
     return re.sub(" {2,}", " ", "".join(c if c.isprintable() else " " for c in text)).strip()
 
 
+def brief(text) -> str:
+    """One line for a person. After a word such as 'password:' nothing more is shown: it need not be exact, so it is careful."""
+    return ANNOUNCED.sub(r"\1 [REDACTED]", one_line(clean(text)))
+
+
 def number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:  # a whole number with hundreds of digits
+        return False
 
 
 def checked(limits: dict) -> dict:
@@ -98,7 +113,7 @@ class Journal:
         text = clean(raw[:2 * LONG])
         if len(raw) > 2 * LONG:
             text = text[:-CUT]  # a secret that was cut in two is not recognised
-        text = one_line(text)
+        text = one_line(text) if longest > SHORT else brief(text)
         text = text if len(text) <= longest else text[:longest] + " ..."
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time()))}  {text}"
         data = (line + "\n").encode("utf-8", "replace")
@@ -142,7 +157,7 @@ class Journal:
         old = {int(p.name[len(name) + 1:]): p for p in self.dir.glob(name + ".*") if re.fullmatch(r"[1-9]\d{0,8}", p.name[len(name) + 1:])}
         for n, file in sorted(old.items()):
             info = file.lstat()
-            if n > keep or info.st_size > size or time.time() - info.st_mtime > half or not stat.S_ISREG(info.st_mode):
+            if n > keep or info.st_size > size or abs(time.time() - info.st_mtime) > half or not stat.S_ISREG(info.st_mode):
                 file.unlink()
                 del old[n]
             else:
@@ -176,7 +191,7 @@ class Journal:
         for name in ("autopilot.log.1", "autopilot.log"):
             if (self.dir / name).is_file():
                 text += (self.dir / name).read_text(encoding="utf-8", errors="replace")[-LONG:]
-        return [one_line(line) for line in clean(text).splitlines()[-lines:]]
+        return [brief(line) for line in clean(text).splitlines()[-lines:]]
 
 
 def describe(event) -> str:
@@ -184,7 +199,7 @@ def describe(event) -> str:
     def size(content) -> int:
         if isinstance(content, str):
             return len(content)
-        return sum(size(p.get("text")) for p in content if isinstance(p, dict)) if isinstance(content, list) else 0
+        return sum(len(p["text"]) for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)) if isinstance(content, list) else 0
 
     def word(value, otherwise: str) -> str:
         return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z][\w.-]{0,60}", value) else otherwise

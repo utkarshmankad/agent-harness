@@ -165,10 +165,10 @@ class Flow(test_autopilot.Pilot):
         self.assertEqual(self.git("show", "refs/agent/feat/m01-x:b.txt", cwd=self.home / "control"), "half")
         real = autopilot.Autopilot.publish
 
-        def then_green(pilot, task, branch, sha, text):
+        def then_green(pilot, task, *work):
             if task["attempts"] == 2:
                 self.github(gate="success")
-            return real(pilot, task, branch, sha, text)
+            return real(pilot, task, *work)
         with mock.patch.object(autopilot.Autopilot, "publish", then_green):
             out = self.tick(again=True)
         self.assertIn("every milestone in plan.md is done", out)
@@ -223,12 +223,19 @@ class WithContainer(Flow):
         self.refused("branch name 'harness/x' is not allowed", {"branch": "harness/x", "files": {"b.txt": "1"}, "pull": "harness: x" + BODY})
 
     def test_a_secret_in_a_description_does_not_reach_github(self):
+        """The text is not changed behind the agent's back: that could take out the evidence the gate looks for."""
         secret = "ghp_" + "SYNTHETIC" * 4
-        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": f"feat(m01): x{BODY}\nused {secret}"}],
+        self.refused("pull-request.md, line 3, holds what looks like a secret", {
+            "branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": f"feat(m01): x\n\nused {secret}{BODY}"})
+        self.assertNotIn(secret, (self.home / "state.json").read_text())
+
+    def test_a_description_that_only_mentions_secrets_is_published_as_it_is(self):
+        text = "- the refresh token:\n\n### Handling of the password:\n\nAuthorization:\n"
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": f"feat(m01): x\n\n{text}{BODY}"}],
                         ["Do milestone M02", {"says": "BLOCKED: stop here"}])
         self.tick()
-        self.assertIn("used [REDACTED]", self.pulls()[0]["body"])
-        self.assertNotIn(secret, (self.home / "state.json").read_text())
+        self.assertEqual(self.merged(), [1])
+        self.assertIn(text, self.pulls()[0]["body"])
 
     def test_no_pull_request_without_a_description(self):
         self.refused("pull-request.md is missing", {"branch": "feat/m01-x", "files": {"b.txt": "1"}})

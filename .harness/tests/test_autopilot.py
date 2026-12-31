@@ -84,6 +84,7 @@ def say(**event): print(json.dumps(event), flush=True)
 if do.get("branch"):
     if subprocess.run(["git", "switch", "-q", do["branch"]], capture_output=True).returncode: git("switch", "-q", "-c", do["branch"])
 for path, text in do.get("files", {}).items(): pathlib.Path(path).write_text(text)
+if do.get("stubborn"): import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)
 for line in do.get("prints", []): print(line, flush=True)
 if do.get("python"): subprocess.run([sys.executable, "-c", do["python"]])  # whatever an agent, or code it runs, may do
 if "dies" in do: print(do["dies"], flush=True); sys.exit(3)  # without a result, like a crash
