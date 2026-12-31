@@ -649,7 +649,10 @@ class Autopilot:
     def presentable(text: str) -> tuple:
         """The text of the pull request, which GitHub may show to everybody, and the first line with a secret or 0. A cleaned
         text is never published: what the gate looks for could be missing, and the agent would not know why."""
-        plain = ORDINARY.sub(r"\1-", text) if journal.Redactor().known_out(text) == text else text
+        def excuse(match) -> str:  # but not a token that is written like a variable
+            value = match.group()[len(match.group(1)):]
+            return match.group(1) + "-" if common.redact(value) == value else match.group()
+        plain = ORDINARY.sub(excuse, text) if journal.Redactor().known_out(text) == text else text
         cleaned = journal.clean(plain)
         if cleaned == plain:
             return text, 0

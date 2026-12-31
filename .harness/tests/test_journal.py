@@ -735,7 +735,8 @@ class WholeAutopilot(test_autopilot.Pilot):
                 self.assertNotEqual(autopilot.Autopilot.presentable(text)[1], 0, name)
 
     def test_a_secret_that_looks_ordinary_is_still_one_in_a_description(self):
-        for text in (f"token: ${GH}", f"token: <{GH}>", f"token: ${{{{ {GH} }}}}", "password: hunter", "password: hunter\n\nnext words", "the password: correcthorse works"):
+        aws = "AKIA" + "SYNTHETIC" + "ABCDEFG"
+        for text in (f"token: ${aws}", f"token=${{{aws}}}", f"token: ${{{{ secrets.{GH} }}}}", f"token: ${{{{ {aws.lower()[:4]}.{aws} }}}}", f"token: ${GH}", f"token: <{GH}>", f"token: ${{{{ {GH} }}}}", "password: hunter", "password: hunter\n\nnext words", "the password: correcthorse works"):
             with mock.patch.dict(os.environ, {"DB_PASSWORD": "correcthorse"}):
                 self.assertNotEqual(autopilot.Autopilot.presentable(text)[1], 0, text)
 
