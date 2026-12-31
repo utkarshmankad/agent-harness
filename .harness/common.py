@@ -46,7 +46,8 @@ NAME = r"(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|access[_-]?key|pri
 # In quotes up to the same quote, however deep the JSON is nested. Without quotes up to a space.
 VALUE = (r"(?:(?P<quote>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=quote)).){0,1000}?(?<!\\)(?P=quote)|[^\r\n]*)"
          # A quote inside, as in b'...' or Secret('...'), but not the one that ends the string around it.
-         r"|(?:\\{0,8}\"(?=[^\s,:;&}\])])[^\"\r\n]*\"?|\\{0,8}'(?=[^\s,:;&}\])])[^'\r\n]*'?|[^\s\"',;&])+)")
+         # It ends at a line break, also at one that is written as \n.
+         r"|(?:\\{0,8}(?P<inner>[\"'])(?![\s,:;&}\])]|\\{1,8}[nrt\"']|\Z)(?:(?!(?P=inner)|\\{1,8}[nr])[^\r\n])*(?P=inner)?|[^\s\"',;&])+)")
 REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for pattern, flags, replacement in (
     (r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|\Z)", 0, "[REDACTED]"),
     (r"((?:authorization|cookie|x-api-key)" + QUOTE + "?" + SPACE + "[:=]" + SPACE + "(?:[bruf]{0,2}" + QUOTE + ")?)(?:(?:bearer|basic|digest|token)" + SPACE + r")?"
