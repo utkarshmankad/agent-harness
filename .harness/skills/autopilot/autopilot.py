@@ -60,6 +60,8 @@ ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
 MAX_REVIEW = 2 * 60 * 60
 MAX_TEST = 30 * 60
+MAX_DIFF = 2_000_000
+MAX_TURNS = 4               # of the reviewer in one review: a test, then its verdict or a better test
 MAX_TRIES = 3               # reviews without a usable answer, for one change
 MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
 MAX_LINE = 10_000_000
@@ -518,7 +520,7 @@ class Autopilot:
             raise Blocked(f"PR #{number} could not be reviewed in {MAX_TRIES} tries. Merge it yourself, or run resume to try again")
         kept["tries"] += 1  # before it starts, so that a crash counts too
         self.save(reviews={**dict(list(reviews.items())[-20:]), str(number): kept})
-        need_test = bool(milestone) or any(gate.is_source(p) and not gate.is_test(p) for p in changed)
+        need_test = bool(milestone) or not all(p.endswith(".md") for p in changed)
         self.log(f"PR #{number}: the independent review starts, for {sha[:12]} on main {base[:12]}")
         try:
             why = self.review(number, sha, ask, own, script, len(acceptance.criteria(milestone)), need_test, bool(milestone))
@@ -543,43 +545,56 @@ class Autopilot:
             code, output = self.try_test(number, sha, test)
             if code:
                 return f"{path}, a test of the owner, fails with exit code {code}.\n\nIts output ends with:\n{output}"
-        box = self.new_box(sha, {"review.md": ask, "reviewer.sh": script})
+        box, test, files = None, "", {"review.md": ask, "reviewer.sh": script, "request.md": acceptance.FIRST}
         try:
-            names = self.registries()
-            argv, end = box.session(["bash", "/work/task/reviewer.sh"], stored("claude-token", "sk-ant-oat", "the login for Claude"), names)
-            outcome, detail = self.follow(f"review of PR #{number}", argv, self.dir, isolation.environment(), end, MAX_REVIEW, plain=True)
-            if outcome == "limit":
-                raise UsageLimit(detail)
-            if outcome == "error":
-                raise acceptance.Unclear(f"the reviewer stopped with an error: {detail}")
-            verdict, test = box.verdict()
+            for turn in range(MAX_TURNS):
+                box = self.new_box(sha, files, box)
+                argv, end = box.session(["bash", "/work/task/reviewer.sh"], stored("claude-token", "sk-ant-oat", "the login for Claude"), self.registries())
+                outcome, detail = self.follow(f"review of PR #{number}", argv, self.dir, isolation.environment(), end, MAX_REVIEW, plain=True)
+                if outcome == "limit":
+                    raise UsageLimit(detail)
+                if outcome == "error":
+                    raise acceptance.Unclear(f"the reviewer stopped with an error: {detail}")
+                verdict, wrote = box.verdict()
+                if turn and wrote == test:  # it has seen how this very test ended
+                    break
+                test, results = wrote, []
+                if need_test and not test.strip():
+                    raise acceptance.Unclear("the reviewer wrote no test")
+                if test.strip():
+                    box.sweep()
+                    results = [self.try_test(number, commit, test) for commit in (sha, "")]
+                files = {**files, "request.md": acceptance.AGAIN, "acceptance.sh": test, "result.txt": "\n\n".join(
+                    f"{which} the change: exit code {code}. The output ends with:\n{output}" for which, (code, output) in zip(("With", "Without"), results)) or "No test."}
+            else:
+                raise acceptance.Unclear(f"the reviewer changed its test {MAX_TURNS - 1} times")
         finally:
-            box.drop()
+            if box:
+                box.drop()
         findings = acceptance.read(verdict, count)
         if findings:
             return "\n\n".join(findings)
-        if not test.strip():
-            if need_test:
-                raise acceptance.Unclear("the reviewer accepts the change without a test")
-            return ""
-        code, output = self.try_test(number, sha, test)
-        if code:
+        if results and results[0][0]:
+            code, output = results[0]
             return f"The reviewer's own test fails with exit code {code}.\n\nIts output ends with:\n{output}\n\nThe test:\n{test}"
-        if proof and not self.try_test(number, "", test)[0]:
+        if proof and not results[1][0]:
             raise acceptance.Unclear("the reviewer's test also passes without the change, so it proves nothing")
         return ""
 
     def registries(self) -> list:
         return sorted({n for stack in self.modules.values() for n in isolation.REGISTRIES[stack]})
 
-    def new_box(self, sha: str, files: dict) -> isolation.Box:
-        """A container that has never seen the author's, with the change as one commit without the author's words. Without `sha`: main."""
-        box, ref = isolation.Box(self.key, uuid.uuid4().hex, isolation.ready()), "harness-review"
+    def new_box(self, sha: str, files: dict, old: isolation.Box | None = None) -> isolation.Box:
+        """A container that has never seen the author's, or one more turn in the same one. With the change as one commit without the author's words. Without `sha`: main."""
+        box, ref = old or isolation.Box(self.key, uuid.uuid4().hex, isolation.ready()), "harness-review"
         new = self.git("rev-parse", "origin/main")
         with tempfile.TemporaryDirectory() as folder:
             if sha:
                 tree = self.tree_with_plan(sha, self.git("rev-parse", "-q", "--verify", "origin/main:plan.md", check=False), folder)
                 new = self.git("commit-tree", tree, "-p", "origin/main", "-m", "the change to review")
+                if "review.md" in files:
+                    diff = self.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "origin/main", new)
+                    files = {**files, "change.diff": diff if len(diff) < MAX_DIFF else diff[:MAX_DIFF] + "\n[cut here: read the files]\n"}
             self.git("update-ref", f"refs/remotes/origin/{ref}", new)
             bundle = Path(folder, "github")
             try:
@@ -587,18 +602,22 @@ class Autopilot:
             finally:
                 self.git("update-ref", "-d", f"refs/remotes/origin/{ref}")
             try:
-                box.prepare({"branch": ref, "interrupted": False, "files": files, "name": "agent-harness", "email": "agent-harness@localhost"}, bundle.read_bytes())
+                box.prepare({"branch": ref, "interrupted": bool(old), "files": files, "name": "agent-harness", "email": "agent-harness@localhost"}, bundle.read_bytes())
             except BaseException:
                 box.drop()
                 raise
         return box
 
     def try_test(self, number: int, sha: str, test: str) -> tuple:
-        """(exit code, end of the output) of a test in a container of its own, which has no login for the model."""
-        box = self.new_box(sha, {"acceptance.sh": test})
+        """(exit code, end of the output) of a test in a container of its own, which has no login for the model.
+
+        The test is an argument and not a file, so that the code it starts cannot rewrite the rest of it."""
+        if len(test.encode()) > 100_000:  # Linux takes no longer argument
+            raise acceptance.Unclear("a test is longer than 100 kB")
+        box = self.new_box(sha, {})
         late, tail = threading.Event(), b""
         try:
-            argv, end = box.session(["bash", "/work/task/acceptance.sh"], "none", self.registries())
+            argv, end = box.session(["bash", "-c", test], "none", self.registries())
             process = subprocess.Popen(argv, cwd=self.dir, env=isolation.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
             def stop() -> None:

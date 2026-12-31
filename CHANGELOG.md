@@ -4,7 +4,7 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 
 ## 3.2.0
 
-- **A second session checks every change before the autopilot merges it.** It judges by the milestone, the constitution and the design on `main`, does not see what the author says about the work, and has to write a test. The autopilot runs that test itself: it must pass with the change and, for a milestone, fail without it.
+- **A second session checks every change before the autopilot merges it.** It judges by the milestone, the constitution and the design on `main`, does not see what the author says about the work, and has to write a test. The autopilot runs that test itself and shows the reviewer the result: it must pass with the change and, for a milestone, fail without it.
 - **A result counts for exactly one commit, one `main` and one set of criteria.** Without a usable result nothing is merged.
 - **Your own acceptance tests:** `docs/acceptance/m01.sh` and so on. Only you can change them.
 - **A pull request that changes `docs/design.md` waits for you,** because work is judged by it.

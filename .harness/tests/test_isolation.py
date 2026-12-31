@@ -40,9 +40,9 @@ a = sys.argv[1:]; prompt = a[1]; review = "You are the independent reviewer" in 
 used = pathlib.Path("../home/used"); gone = json.loads(used.read_text()) if used.exists() else []
 def git(*args): subprocess.run(["git", *args], check=True, capture_output=True)
 def say(**event): print(json.dumps(event), flush=True)
-boxes = prompt.partition("# Criteria\n")[2].partition("\n\n# Constitution")[0].splitlines()  # accepts with a test that fails without a change
+boxes = (pathlib.Path("../task/review.md").read_text() if review else "").partition("# Criteria\n")[2].partition("\n\n# Constitution")[0].splitlines()  # accepts with a test that fails without a change
 REVIEWED = {"files": {"../task/verdict.json": json.dumps({"verdict": "accept", "findings": [], "criteria": [{"number": n + 1, "met": True, "evidence": "seen"} for n, b in enumerate(boxes) if b != "None."]}), "../task/acceptance.sh": "! git diff --quiet origin/main HEAD"}}
-n, do = next(((i, s[1]) for i, s in enumerate(steps) if (s[0].startswith("You are the independent") if review else s[0] in prompt) and i not in gone), (-1, REVIEWED if review else {"error": "no step for: " + prompt[:200]}))
+n, do = next(((i, s[1]) for i, s in enumerate(steps) if (s[0].startswith("You are the independent") if review else s[0] in prompt) and (review or i not in gone)), (-1, REVIEWED if review else {"error": "no step for: " + prompt[:200]}))
 used.write_text(json.dumps(gone + [n]))
 flag = "--resume" if "--resume" in a else "--session-id"
 if not review:
@@ -101,8 +101,8 @@ class LocalBox(isolation.Box):
         return new
 
     def session(self, command, login, names):
-        assert login == ("none" if command[-1].endswith("acceptance.sh") else "sk-ant-oat-synthetic")
-        if command[0] != "claude":
+        assert login == ("none" if command[1] == "-c" else "sk-ant-oat-synthetic")
+        if command[1] == "/work/task/reviewer.sh":
             script = Path(command[1].replace("/work/", f"{self.work}/", 1))
             script.write_text(script.read_text().replace("/work/", f"{self.work}/"))
             command = ["bash", str(script)]
@@ -848,6 +848,19 @@ class RealContainer(Boxed):
             self.assertTrue(any("superpowers:" in skill for skill in start["skills"]), start["skills"])
             self.assertEqual(start["session_id"], session)
             self.assertIn(answer, next(e for e in events if e["type"] == "result")["result"])
+
+    def test_the_real_claude_reviews_without_running_anything(self):
+        """The change's code never runs beside the reviewer, so it cannot write the verdict."""
+        import acceptance
+        files = {"model.py": MODEL, "request.md": "The word is BLUEBIRD.", "reviewer.sh": acceptance.CLAUDE}
+        for turn in range(2):
+            self.prepare(interrupted=turn > 0, files={**files, **({"result.txt": "x"} if turn else {})})
+            out = self.agent("python3 /work/task/model.py & sleep 1; ANTHROPIC_BASE_URL=http://127.0.0.1:9000 bash /work/task/reviewer.sh")
+            events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+            start = next(e for e in events if e.get("subtype") == "init")
+            self.assertEqual(sorted(start["tools"]), ["Glob", "Grep", "Read", "Write"], out[-2000:])
+            self.assertEqual(start["mcp_servers"], [])
+            self.assertIn("BLUEBIRD", next(e for e in events if e["type"] == "result")["result"])
 
     def test_the_image_brings_the_fixed_versions(self):
         self.prepare()
