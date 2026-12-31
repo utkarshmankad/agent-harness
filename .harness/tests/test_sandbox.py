@@ -69,9 +69,11 @@ class Rules(unittest.TestCase):
         (self.dir / "bin/trivy").write_text("#!/bin/sh\nfor last; do :; done\n{ echo \"$*\"; echo; cat \"$last/lock\"; [ -L \"$last/lock\" ] && echo link; } > \"$SEEN\"\n"
                                             "while [ $# -gt 0 ]; do [ \"$1\" = --output ] && echo '{\"Results\": []}' > \"$2\"; shift; done\n")
         (self.dir / "bin/trivy").chmod(0o755)
+        (self.dir / "temp").mkdir()
         run = common.Run(self.dir)
-        with mock.patch.dict(os.environ, {"PATH": f"{self.dir}/bin:{os.environ['PATH']}", "HARNESS_SANDBOX": box, "SEEN": str(self.dir / "seen")}), mock.patch("builtins.print"):
+        with mock.patch.dict(os.environ, {"PATH": f"{self.dir}/bin:{os.environ['PATH']}", "HARNESS_SANDBOX": box, "RUNNER_TEMP": str(self.dir / "temp"), "SEEN": str(self.dir / "seen")}), mock.patch("builtins.print"):
             run.begin()
+            self.assertNotIn(self.dir / ".harness", run.clean.parents)  # a test tool would run the tests in the copy too
             (self.dir / "app/lock").rename(self.dir / "app/moved")
             (self.dir / "app/other").write_text("good 2.0")
             (self.dir / "app/lock").symlink_to(self.dir / "app/other")

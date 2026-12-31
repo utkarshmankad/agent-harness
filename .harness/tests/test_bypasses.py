@@ -23,6 +23,10 @@ AT = "@"  # a decorator at the start of a line, kept apart so that the personal-
 class Bypasses(Project):
     """Builds one good project, then judges a copy of it for each case, a few at a time."""
 
+    def setUp(self):
+        super().setUp()
+        self.env.pop("HARNESS_SANDBOX", None)  # several gates at once on one machine; the box is for one. test_gate.py has the real one
+
     def copy(self, name):
         folder = self.dir.parent / f"{self.dir.name}-{name}"
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)

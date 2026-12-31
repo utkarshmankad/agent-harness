@@ -318,6 +318,10 @@ class Downloads(unittest.TestCase):
 class RealRelease(test_gate.Project):
     """Builds, installs and starts a small product, then plants a wrong version, a broken product and a useless smoke test."""
 
+    def setUp(self):
+        super().setUp()
+        self.env.pop("HARNESS_SANDBOX", None)  # release.yml builds without it
+
     def release(self, tag="v1.2.3"):
         return self.sh(sys.executable, "-I", ".harness/release.py", "try", tag)
 

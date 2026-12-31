@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -151,7 +152,8 @@ class Run:
         """Before any code of the project runs."""
         self.before = fingerprint(self.root)
         if sandbox.wanted():
-            self.clean = self.fresh_dir("clean copy")
+            # Outside the project: a test tool would run the tests in the copy as well.
+            self.clean = Path(tempfile.mkdtemp(prefix="harness-clean-", dir=os.environ["RUNNER_TEMP"])).resolve()
             for path in self.before:
                 (self.clean / path).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(self.root / path, self.clean / path)
