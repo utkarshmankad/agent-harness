@@ -10,10 +10,12 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,6 +23,7 @@ TOOLS = HERE.parents[1] / "install-tools.sh"
 PROFILE = "agent-harness"
 SHARED = {"virtiofs", "9p", "fuse.sshfs", "nfs", "nfs4", "cifs"}  # how a virtual machine sees the Mac's folders
 MAX_ANSWER = 300 * 1024 * 1024
+HANDOVER = 900  # seconds for handing files in or out
 REGISTRIES = {
     "python": ("pypi.org", "files.pythonhosted.org"),
     "javascript": ("registry.npmjs.org",),
@@ -117,42 +120,63 @@ class Box:
         return ["--label", self.label, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
                 "--tmpfs", "/tmp:exec,size=2g", "--pids-limit", "2048", "--memory", "5g", "--memory-swap", "5g", "--init", "--rm"]
 
-    def inside(self, command: str, order: dict, data: bytes = b"") -> subprocess.Popen:
-        argv = ["docker", "run", "-i", *self.limits(), "--network", "none", "-v", f"{self.name}:/work", "-e", "HOME=/work/home",
-                self.image, "python3", "-I", "/opt/harness/inside.py", command]
-        process = subprocess.Popen(argv, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    def exchange(self, command: str, order: dict, data: bytes = b"") -> bytes:
+        """Hand something in, and read the answer. Bounded in size and time, because the agent may have changed everything there."""
+        process = self.inside(command)
+        late = threading.Event()
+
+        def give_up():
+            late.set()
+            process.kill()
+            docker("container", "rm", "-f", f"{self.name}-files", check=False)
+        timer = threading.Timer(HANDOVER, give_up)
+        timer.start()
         try:
-            process.stdin.write(json.dumps(order).encode() + b"\n" + data)
-            process.stdin.close()
-        except BrokenPipeError:
-            pass
-        return process
+            with process.stdout as output:
+                try:
+                    process.stdin.write(json.dumps(order).encode() + b"\n" + data)
+                    process.stdin.close()
+                except OSError:
+                    pass  # it ended early; the exit code says so
+                answer = output.read(MAX_ANSWER + 1)
+            if len(answer) > MAX_ANSWER:
+                give_up()
+                raise Unavailable(f"the agent's work is larger than {MAX_ANSWER // 1024 // 1024} MB")
+            code = process.wait()
+        finally:
+            timer.cancel()
+        if late.is_set() or code:
+            raise Unavailable(f"the container could not {command} the files" + (f" in {HANDOVER} seconds" if late.is_set() else ""))
+        return answer
+
+    def inside(self, command: str) -> subprocess.Popen:
+        argv = ["docker", "run", "-i", *self.limits(), "--name", f"{self.name}-files", "--network", "none", "-v", f"{self.name}:/work", "-e", "HOME=/work/home",
+                self.image, "python3", "-I", "/opt/harness/inside.py", command]
+        return subprocess.Popen(argv, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def prepare(self, order: dict, bundle: bytes) -> None:
         self.sweep()
         docker("volume", "create", "--label", self.label, self.name)
-        process = self.inside("prepare", order, bundle)
-        with process.stdout as output:
-            output.read(1000)
-        if process.wait(600):
-            raise Unavailable("the container could not take over the branches")
+        self.exchange("prepare", order, bundle)
 
     def session(self, claude: list, login: str, names: list) -> tuple:
         """(command that runs Claude in the container, function that ends it with everything it started)"""
         docker("network", "create", "--internal", "--label", self.label, "-o",
                "com.docker.network.bridge.gateway_mode_ipv4=isolated", self.name)
+        docker("network", "create", "--label", self.label, f"{self.name}-out")  # the proxy shares its way out with nobody
+        secret = secrets.token_urlsafe(32)
         # The login goes through stdin: arguments and variables of a container can be read from outside it.
-        self.proxy = subprocess.Popen(["docker", "run", "-i", *self.limits(), "--name", f"{self.name}-proxy", self.image, "python3", "-I",
+        self.proxy = subprocess.Popen(["docker", "run", "-i", *self.limits(), "--name", f"{self.name}-proxy", "--network", f"{self.name}-out", self.image, "python3", "-I",
                                        "/opt/harness/proxy.py", *names], env=environment(), stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        self.proxy.stdin.write(login.encode() + b"\n")
+        self.proxy.stdin.write(f"{login}\n{secret}\n".encode())
         self.proxy.stdin.flush()
         if self.proxy.stdout.readline(100) != b"ready\n":
             raise Unavailable("the proxy did not start")
         docker("network", "connect", "--alias", "proxy", self.name, f"{self.name}-proxy")
         settings = {
             "HOME": "/work/home", "CLAUDE_CONFIG_DIR": "/work/session", "ANTHROPIC_BASE_URL": "http://proxy:8080",
-            "CLAUDE_CODE_OAUTH_TOKEN": "added-by-the-proxy", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_OAUTH_TOKEN": secret, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "HTTPS_PROXY": "http://proxy:3128", "https_proxy": "http://proxy:3128", "NO_PROXY": "proxy,localhost,127.0.0.1",
             "no_proxy": "proxy,localhost,127.0.0.1", "RUSTUP_HOME": "/work/home/.rustup", "CARGO_HOME": "/work/home/.cargo",
         }
@@ -163,16 +187,7 @@ class Box:
 
     def collect(self, order: dict) -> tuple:
         """(what the container says about itself, a bundle of commits). Nothing in it may be believed unchecked."""
-        process = self.inside("collect", order)
-        with process.stdout as output:
-            answer = output.read(MAX_ANSWER + 1)
-        if len(answer) > MAX_ANSWER:
-            process.kill()
-            process.wait()
-            self.sweep()
-            raise Unavailable(f"the agent's work is larger than {MAX_ANSWER // 1024 // 1024} MB")
-        if process.wait(600):
-            raise Unavailable("the container could not hand over the work")
+        answer = self.exchange("collect", order)
         head, _, bundle = answer.partition(b"\n")
         try:
             said = json.loads(head)

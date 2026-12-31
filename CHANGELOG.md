@@ -2,6 +2,16 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.0.0
+
+- **The autopilot's agent works in a container.** It sees the project and nothing else of your computer: no files, no variables, no logins. It reaches the model and the package registries of the project's stacks, and nothing else, so it cannot search the web either.
+- **The agent cannot push.** It hands its commits to the autopilot, which checks them first. A commit that touches the gate never reaches GitHub.
+- **Two logins of its own.** The autopilot uses a GitHub token for one repository instead of your login, and a separate Claude login. `autopilot login FOLDER` explains and stores both.
+- Without a working container the autopilot stops and says why. `isolation: none` in `harness.yaml` on `main` brings the old way back, and every session then says so in the log.
+- `.harness/ruleset-tags.json` stops anybody from moving or deleting a `v*` tag, once you apply it.
+
+**Before you update,** let the autopilot finish or push its open work: the new version does not use the old clone in `repo`, but does not delete it either. README.md, "Autopilot", has the steps. To go back, set `isolation: none`. The project's own gate must have this version first, because an older one does not know the line.
+
 ## 2.7.1
 
 - **Security: three ways to hide a secret from the gate are closed.** One line in `.gitattributes`, a file that looks binary, and a change written while merging were left out of the secret scan. Only the owner can now approve a change to `.gitattributes`. The scan needs Git 2.41 or newer.

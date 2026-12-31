@@ -53,12 +53,13 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
 elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
 elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
-elif a[:2] == ["pr", "create"]:
-    number = len(db["pulls"]) + 1; body = pathlib.Path(opt("--body-file")).read_text()
-    db["pulls"].append({"number": number, "title": opt("--title"), "body": body, "headRefName": opt("--head"), "headRefOid": tip(opt("--head")), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save()
-    print("https://github.com/me/demo/pull/%d" % number)
-elif a[:2] == ["pr", "edit"]:
-    next(p for p in db["pulls"] if str(p["number"]) == a[2]).update(title=opt("--title"), body=pathlib.Path(opt("--body-file")).read_text()); save()
+elif a[1] == "repos/me/demo/pulls":
+    number = len(db["pulls"]) + 1; field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
+    db["pulls"].append({"number": number, "title": field("title"), "body": pathlib.Path(field("body")[1:]).read_text(), "headRefName": field("head"), "headRefOid": tip(field("head")), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save()
+    print(json.dumps({"number": number}))
+elif a[:3] == ["api", "-X", "PATCH"]:
+    field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
+    next(p for p in db["pulls"] if str(p["number"]) == a[3].split("/")[-1]).update(title=field("title"), body=pathlib.Path(field("body")[1:]).read_text()); save()
 else: sys.exit("unexpected gh call: %s" % a)
 """
 # Plays the next line of script.json: what the agent does and how its run ends.

@@ -65,7 +65,7 @@ If you cannot continue without a decision from the owner, end your answer with o
 
 
 BOXED = """You work in a container. You have no GitHub login and no `gh`: do not try to push. Only the package registries of
-this project's stacks can be reached. This replaces the steps of AGENTS.md about pushing and opening the pull request:
+this project's stacks can be reached: no web pages and no web search. This replaces the steps of AGENTS.md about pushing and opening the pull request:
 - Commit your finished work on a branch with the right name.
 - Write the pull request to /work/task/pull-request.md: the title on the first line, an empty line, then the description
   with every section of the template. Write it again whenever title or description must change.
@@ -419,7 +419,9 @@ class Autopilot:
         if not task.get("branch"):
             return {}
         pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "all", "--head", task["branch"],
-                                "--json", "number,state"]).stdout)
+                                "--json", "number,state,author,isCrossRepository"]).stdout)
+        # Anybody can open a pull request from a fork whose branch has the same name.
+        pulls = [p for p in pulls if not p["isCrossRepository"] and p["author"]["login"] == self.state["login"]]
         return max(pulls, key=lambda p: p["number"], default={})
 
     def prepare(self, task: dict) -> None:
@@ -531,12 +533,11 @@ class Autopilot:
             description = Path(folder, "body.md")
             description.write_text(body, encoding="utf-8")
             if pull.get("state") != "OPEN":
-                url = run(["gh", "pr", "create", "-R", self.repo, "--base", "main", "--head", branch, "--title", title,
-                           "--body-file", description]).stdout.strip()
-                pull = {"number": int(url.rsplit("/", 1)[1])}
+                pull = json.loads(run(["gh", "api", f"repos/{self.repo}/pulls", "-f", "base=main", "-f", f"head={branch}", "-f", f"title={title}",
+                                       "-F", f"body=@{description}"]).stdout)
                 self.log(f"PR #{pull['number']}: opened for {branch}")
             elif title and body:
-                run(["gh", "pr", "edit", pull["number"], "-R", self.repo, "--title", title, "--body-file", description])
+                run(["gh", "api", "-X", "PATCH", f"repos/{self.repo}/pulls/{pull['number']}", "-f", f"title={title}", "-F", f"body=@{description}"])
         self.fill_in_number(branch, sha, pull["number"])
         self.git("update-ref", "-d", f"refs/agent/{branch}")
         return ""
@@ -680,6 +681,11 @@ def start(folder: Path) -> str:
     if missing:
         raise Stop(f"not installed: {', '.join(missing)}")
     key = register(folder)
+    if Autopilot(key).state["isolation"] == "container":  # better now, while the owner is looking
+        github_login(key)
+        stored("claude-token", "sk-ant-oat", "the login for Claude")
+        print("Checking the container. The first time this builds it, which takes a few minutes.", flush=True)
+        isolation.ready()
     AGENTS.mkdir(parents=True, exist_ok=True)
     with plist(key).open("wb") as file:
         plistlib.dump({

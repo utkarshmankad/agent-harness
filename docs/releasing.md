@@ -65,4 +65,5 @@ A draft that you never published can go: `gh release delete v1.2.3 --cleanup-tag
 
 - A Linux program needs a glibc at least as new as the one on GitHub's `ubuntu-latest`.
 - An npm package installs the newest dependencies its `package.json` allows, not the ones in your lock file.
+- `.harness/ruleset-tags.json` of the template stops anybody from moving or deleting a `v*` tag. Import it under Settings, Rules, Rulesets. After that `--cleanup-tag` above no longer works.
 - Whoever may push to the repository can push a tag. A tag that is not on `main` would run its own copy of `release.yml`, so protect tags in the repository settings when others have access.

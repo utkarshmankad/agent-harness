@@ -30,6 +30,7 @@ import test_autopilot  # noqa: E402
 
 E2E = os.environ.get("HARNESS_E2E", "").split(",")
 LOGIN = "synthetic-model-login"
+SECRET = "synthetic-session-secret"
 GITHUB = "github_pat_" + "synthetic"
 # Plays an agent in the container. Each entry of steps.json is [part of the prompt, what to do]; the first match is used up.
 AGENT = r"""#!/usr/bin/env python3
@@ -56,11 +57,13 @@ say(type="result", is_error=False, result=do.get("says", "ok"))
 REAL_BOX, REAL_READY = isolation.Box, isolation.ready
 # Plays Anthropic for the real Claude Code: remembers nothing itself, so what it is asked shows what the session kept.
 MODEL = r"""
-import http.server, json
+import http.server, json, sys
+sys.path.insert(0, "/opt/harness")
+import proxy
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
-        ask = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        ask = json.loads(proxy.checked(self.rfile.read(int(self.headers["content-length"]))))  # fails when the proxy would refuse it
         text = "it was BLUEBIRD" if "BLUEBIRD" in json.dumps(ask.get("messages")) else "no idea"
         m = {"id": "m", "type": "message", "role": "assistant", "model": ask.get("model"), "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
         events = [("message_start", {"message": m}), ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}), ("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": text}}),
@@ -81,20 +84,14 @@ class LocalBox(isolation.Box):
         super().__init__(key, task, image)
         self.work = self.root / self.name
 
-    def inside(self, command, order, data=b""):
+    def inside(self, command):
         script = ("import pathlib, sys; sys.path.insert(0, sys.argv.pop(1)); import inside; w = pathlib.Path(sys.argv.pop(1)); "
                   "inside.WORK, inside.REPO, inside.TASK, inside.PULL = w, w / 'repo', w / 'task', w / 'task/pull-request.md'; getattr(inside, sys.argv[1])()")
-        process = subprocess.Popen([sys.executable, "-c", script, str(PILOT / "container"), str(self.work), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        process.stdin.write(json.dumps(order).encode() + b"\n" + data)
-        process.stdin.close()
-        return process
+        return subprocess.Popen([sys.executable, "-c", script, str(PILOT / "container"), str(self.work), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def prepare(self, order, bundle):
         self.work.mkdir(parents=True, exist_ok=True)
-        process = self.inside("prepare", order, bundle)
-        process.stdout.read()
-        process.stdout.close()
-        assert process.wait() == 0
+        self.exchange("prepare", order, bundle)
 
     def session(self, claude, login, names):
         assert login == "sk-ant-oat-synthetic"
@@ -226,6 +223,16 @@ class WithContainer(Flow):
         self.tick()
         self.assertEqual((self.merged(), self.pulls()[0]["title"]), ([1], "feat(m01): better"))
 
+    def test_a_strangers_pull_request_with_the_same_branch_name_is_not_ours(self):
+        stranger = {"number": 1, "title": "x", "body": "theirs", "headRefName": "feat/m01-x", "headRefOid": "0" * 40, "author": {"login": "someone"},
+                    "isDraft": False, "isCrossRepository": True, "state": "OPEN"}
+        self.github(pulls=[stranger], gate="pending")
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + BODY}])
+        self.tick()
+        theirs, ours = self.pulls()
+        self.assertEqual((theirs["body"], ours["number"], ours["title"]), ("theirs", 2, "feat(m01): x"))
+        self.assertIn("PR #2", self.git("show", "feat/m01-x:plan.md", cwd=self.dir / "remote"))
+
     def test_logins_must_be_there_private_and_of_the_right_kind(self):
         token = self.home / "github-token"
         for change, reason in ((lambda: token.unlink(), "is missing"), (lambda: token.write_text("gho_synthetic"), "does not hold"),
@@ -255,6 +262,28 @@ class WithContainer(Flow):
         out = self.tick()
         self.assertIn("WITHOUT ISOLATION", out)
         self.assertIn("on the host", out)
+
+    def test_start_refuses_what_a_session_would_need(self):
+        agents = self.dir / "LaunchAgents"
+        self.patch(autopilot, "AGENTS", agents)
+        self.patch(sys, "platform", "darwin")
+        self.patch(isolation, "ready", mock.Mock(side_effect=isolation.Unavailable("Docker is asleep")))
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(autopilot, "register", return_value="me--demo"), contextlib.redirect_stdout(io.StringIO()):
+            (self.home / "state.json").write_text(json.dumps({**self.state, "isolation": "container"}))
+            with self.assertRaisesRegex(isolation.Unavailable, "asleep"):
+                autopilot.start(self.mine)
+            (self.home / "github-token").unlink()
+            with self.assertRaisesRegex(autopilot.Blocked, "autopilot.py login"):
+                autopilot.start(self.mine)
+        self.assertFalse(agents.exists())
+
+    def test_logins_are_stored_for_the_owner_only(self):
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(autopilot.getpass, "getpass", side_effect=[GITHUB + "2", "sk-ant-oat-new"]):
+            autopilot.login(self.mine)
+        for path, text in ((self.home / "github-token", GITHUB + "2"), (self.home.parent / "claude-token", "sk-ant-oat-new")):
+            self.assertEqual((path.read_text().strip(), path.stat().st_mode & 0o777), (text, 0o600))
+            self.assertNotIn(text, out.getvalue())
 
     def test_an_invented_limit_does_not_stop_it_for_years(self):
         self.agent_does(["Do milestone M01", {"limit": int(time.time()) + 10**9}])
@@ -297,21 +326,23 @@ class Proxy(unittest.TestCase):
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         patch = mock.patch.object(proxy, "connect_upstream", lambda: http.client.HTTPConnection("127.0.0.1", upstream.server_port))
         patch.start()
-        self.model, self.tunnel = servers = proxy.serve(LOGIN, ["registry.example"], 0, 0)
+        self.model, self.tunnel = servers = proxy.serve(LOGIN, SECRET, ["registry.example"], 0, 0)
         for server in (upstream, *servers):
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
         self.addCleanup(patch.stop)
 
-    def ask(self, method, path, **headers):
+    def ask(self, method, path, body=b"{}", secret="", **headers):
+        if secret is not None:
+            headers["Authorization"] = f"Bearer {SECRET}"
         connection = http.client.HTTPConnection("127.0.0.1", self.model.server_address[1], timeout=10)
         self.addCleanup(connection.close)
-        connection.request(method, path, b"{}" if method == "POST" else None, headers)
+        connection.request(method, path, body if method == "POST" else None, headers)
         answer = connection.getresponse()
         return answer, answer.read()
 
     def test_it_adds_the_login_and_keeps_what_the_model_needs(self):
-        answer, body = self.ask("POST", "/v1/messages?beta=true", **{"Authorization": "Bearer from-the-agent", "x-api-key": "k", "anthropic-beta": "a,b"})
+        answer, body = self.ask("POST", "/v1/messages?beta=true", **{"x-api-key": "k", "anthropic-beta": "a,b"})
         self.assertEqual((answer.status, body), (200, b"data: one\n\ndata: two\n\n"))
         self.assertIsNone(answer.getheader("set-cookie"))
         headers = {k.lower(): v for k, v in self.seen[0][1].items()}
@@ -323,6 +354,30 @@ class Proxy(unittest.TestCase):
         for method, path in (("POST", "/v1/files"), ("POST", "/api/oauth/profile"), ("POST", "/v1/messages/../files"), ("GET", "/v1/messages"),
                              ("POST", "//evil.example/v1/messages"), ("DELETE", "/v1/messages"), ("POST", "/v1/messages/batches")):
             self.assertGreaterEqual(self.ask(method, path)[0].status, 400, path)
+        self.assertEqual(self.seen, [])
+
+    def test_the_model_cannot_be_used_as_a_way_out(self):
+        """Anthropic can open addresses itself, for its own tools, connectors, pictures and documents."""
+        url = {"type": "url", "url": "https://evil.example/?all-the-code"}
+        for body in ({"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}, {"tools": [{"type": "web_search_20250305", "name": "s"}]},
+                     {"tools": [{"type": "code_execution_20250825", "name": "c"}]}, {"tools": [{"type": "something_new", "name": "c"}]},
+                     {"mcp_servers": [url]}, {"mcp_servers": []}, {"container": "c"}, {"messages": [{"role": "user", "content": [{"type": "image", "source": url}]}]},
+                     {"messages": [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "document", "source": url}]}]}]}):
+            self.assertEqual(self.ask("POST", "/v1/messages", json.dumps(body).encode())[0].status, 403, body)
+        twice = b'{"mcp_servers": [], "mcp_servers": null, "tools": [{"type": "web_fetch_20250910"}], "tools": []}'
+        self.ask("POST", "/v1/messages", twice)  # two readers could understand this differently, so only what was checked goes on
+        self.assertNotIn(b"web_fetch", b"".join(body for _, _, body in self.seen))
+        self.seen.clear()
+        for body in (b"no json", b"[]", b'{"tools": {}}'):
+            self.assertEqual(self.ask("POST", "/v1/messages", body)[0].status, 403, body)
+        self.assertEqual(self.seen, [])
+        good = {"tools": [{"name": "Bash", "input_schema": {}}, {"type": "custom", "name": "Read"}], "messages": [{"role": "user", "content": "see https://a.example"}]}
+        self.assertEqual(self.ask("POST", "/v1/messages", json.dumps(good).encode())[0].status, 200)
+        self.assertEqual(json.loads(self.seen[0][2]), good)
+
+    def test_only_this_session_may_use_the_login(self):
+        for given in ({}, {"Authorization": "Bearer guess"}, {"x-api-key": SECRET}):
+            self.assertEqual(self.ask("POST", "/v1/messages", secret=None, **given)[0].status, 401)
         self.assertEqual(self.seen, [])
 
     def tunnel_to(self, target, address="93.184.216.34"):
@@ -369,6 +424,17 @@ class FailsClosed(unittest.TestCase):
             with self.answers(**outputs), mock.patch.object(sys, "platform", "linux"), self.assertRaisesRegex(isolation.Unavailable, reason):
                 isolation.ready()
 
+    def test_a_container_that_never_answers_is_given_up(self):
+        box = isolation.Box("x", "12345678", "image")
+        real = subprocess.Popen
+        for call in (lambda: box.collect({}), lambda: box.prepare({}, b"x" * 10_000_000)):
+            begin = time.monotonic()
+            with mock.patch.object(isolation, "HANDOVER", 1, create=True), mock.patch.object(isolation, "docker", return_value=""), \
+                    mock.patch.object(isolation.subprocess, "Popen", side_effect=lambda *a, **k: real(["sleep", "8"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)), \
+                    self.assertRaises(isolation.Unavailable):
+                call()
+            self.assertLess(time.monotonic() - begin, 5)
+
     def test_a_missing_program_is_refused(self):
         with mock.patch.dict(os.environ, {"PATH": "/nowhere"}), self.assertRaisesRegex(isolation.Unavailable, "is not installed"):
             isolation.ready()
@@ -409,6 +475,7 @@ class Boxed(unittest.TestCase):
     def agent(self, script, names=("pypi.org",)):
         """Run a script where the agent runs, with everything it gets."""
         argv, end = self.box.session([], LOGIN, list(names))
+        self.assertNotIn(LOGIN, str(argv))
         argv = argv[:argv.index(self.image) + 1] + ["bash", "-c", script]
         try:
             done = subprocess.run(argv, env=isolation.environment(), capture_output=True, text=True, timeout=1500)
@@ -428,7 +495,7 @@ class RealContainer(Boxed):
                 command -v gh && echo LEAK-gh; ls ~/.ssh ~/.config/gh ~/.gitconfig && echo LEAK-login; true""")
         for secret in ("LEAK", "synthetic-cloud", LOGIN, "virtiofs", str(Path.home())):
             self.assertNotIn(secret, out.replace(f"'{Path.home()}'", "").replace(f"'{ROOT}'", ""))
-        for line in ("10001", "CapEff:\t0000000000000000", "NoNewPrivs:\t1", "CLAUDE_CODE_OAUTH_TOKEN=added-by-the-proxy"):
+        for line in ("10001", "CapEff:\t0000000000000000", "NoNewPrivs:\t1", "CLAUDE_CODE_OAUTH_TOKEN="):
             self.assertIn(line, out)
 
     def test_the_network_ends_at_the_proxy(self):
@@ -441,9 +508,11 @@ class RealContainer(Boxed):
             ip=$(getent hosts proxy | cut -d' ' -f1); gate="${ip%.*}.1"; echo "proxy is $ip"
             for p in 22 53 80 111 2375 2376; do timeout 2 bash -c "</dev/tcp/$gate/$p" 2>/dev/null && echo "machine $p YES"; done
             timeout 3 bash -c 'exec 3<>/dev/udp/1.1.1.1/53; echo x >&3; head -c1 <&3' && echo 'udp YES'
-            curl -s -m 5 --noproxy '*' -X POST -d '{}' http://proxy:8080/v1/files -w 'files %{http_code}\\n' -o /dev/null""")
+            curl -s -m 5 --noproxy '*' -X POST -d '{}' http://proxy:8080/v1/messages -w 'stranger %{http_code}\\n' -o /dev/null
+            curl -s -m 5 --noproxy '*' -H "Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN" -X POST -d '{}' http://proxy:8080/v1/files -w 'files %{http_code}\\n' -o /dev/null""")
         self.assertIn("proxy https://pypi.org/simple/six/ YES", out)
         self.assertEqual(out.count("YES"), 1, out)
+        self.assertIn("stranger 401", out)
         self.assertIn("files 403", out)
 
     def test_the_proxys_login_is_out_of_reach(self):

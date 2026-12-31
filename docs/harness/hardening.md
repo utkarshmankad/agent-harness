@@ -5,7 +5,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 ## Progress
 | Priority | Milestone | Status |
 |---|---|---|
-| P0 Isolation and credentials | M02 | PENDING |
+| P0 Isolation and credentials | M02 | IN_PROGRESS |
 | P1 Independent acceptance | M04 | PENDING |
 | P1 Logging | M03 | PENDING |
 | P2 CI evidence | M05 | PENDING |
@@ -32,7 +32,7 @@ Says what is protected and what is not, and proves both by running it. Changes o
 - [x] Each of the six findings is confirmed or corrected against `main`
 
 ### M02 — Isolation and separate credentials
-- **Status:** PENDING
+- **Status:** IN_PROGRESS
 - **Depends on:** M01
 - **PR:** —
 
@@ -41,7 +41,7 @@ The agent runs in a disposable container without any GitHub login. The autopilot
 **Done when:**
 - [ ] First, by experiment: a session in a container survives its container and is resumed in a new one
 - [ ] In a real container: host files, the environment, the controller's folder, the Docker socket and unlisted names on the network cannot be reached (G1, G2, G3)
-- [ ] The virtual machine shares only the session's folders with the Mac. Any other profile is refused
+- [ ] The virtual machine shares no folder with the Mac. One that does is refused
 - [ ] The container holds no GitHub login, so pushing, merging, releasing and changing settings fail (G4)
 - [ ] Nothing that touches a protected path is pushed, so no workflow of the agent ever runs on GitHub (G21). Rules for `v*` tags are prepared for the owner to apply
 - [ ] The host runs neither Git nor Claude in the agent's clone. A planted hook, filter, link or oversized file has no effect (G20)

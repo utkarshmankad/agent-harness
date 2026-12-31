@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [python, java, javascript, rust]
+        profile: [python, java, javascript, rust, isolation]
     env:
       HARNESS_E2E: ${{ matrix.profile }}
     steps:
@@ -38,5 +38,6 @@ jobs:
         with:
           node-version: "24"
       - name: Install pinned tools
+        if: ${{ matrix.profile != 'isolation' }} # the container brings its own
         run: .harness/install-tools.sh guards && .harness/install-tools.sh "$HARNESS_E2E"
       - run: python3 -m unittest discover -s .harness/tests -k Real -v

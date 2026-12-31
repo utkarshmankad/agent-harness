@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """The agent's only way out. Runs in a container of its own, next to the agent's.
 
-Port 8080 passes model requests on to Anthropic and adds the login, which the agent never sees.
+Port 8080 passes model requests on to Anthropic and adds the login, which the agent never sees. It refuses requests that
+make Anthropic open an address, because that would be a way out.
 Port 3128 opens a connection to the listed names, and to nothing else. It cannot see what is sent there.
-Started with the names as arguments and the login as the first line of stdin. Ends when stdin closes.
+Started with the names as arguments, and on stdin the login and the secret that only this session's agent knows, a line each.
+Ends when stdin closes.
 """
+import hmac
 import http.client
 import http.server
 import ipaddress
+import json
 import os
 import re
 import select
@@ -23,12 +27,39 @@ MAX_REQUEST = 64 * 1024 * 1024
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
 
 
+TOOLS = re.compile(r"(custom|bash_\d+|text_editor_\d+|memory_\d+|tool_search_tool_[a-z0-9_]+)\Z")  # these open no address
+
+
+def checked(body):
+    """The request, written again so that only what was read here goes on. ValueError when it could open an address."""
+    ask = json.loads(body)
+    if not isinstance(ask, dict) or not isinstance(ask.get("tools", []), list):
+        raise ValueError("not a model request")
+    for field in ("mcp_servers", "container"):
+        if ask.get(field) is not None:
+            raise ValueError(f"'{field}' is not allowed here")
+    for tool in ask.get("tools", []):
+        if not isinstance(tool, dict) or not TOOLS.match(str(tool.get("type") or "custom")):
+            raise ValueError("a tool that runs at Anthropic is not allowed here")
+    todo = [ask.get("messages"), ask.get("system")]
+    while todo:
+        part = todo.pop()
+        if isinstance(part, dict):
+            source = part.get("source")
+            if isinstance(source, dict) and source.get("type") not in ("base64", "text", "content"):
+                raise ValueError("a picture or document by address is not allowed here")
+            todo += part.values()
+        elif isinstance(part, list):
+            todo += part
+    return json.dumps(ask).encode()
+
+
 def connect_upstream():
     return http.client.HTTPSConnection(UPSTREAM, timeout=900, context=ssl.create_default_context())
 
 
 class Model(http.server.BaseHTTPRequestHandler):
-    login = ""
+    login = secret = ""
 
     def log_message(self, *args):
         pass
@@ -41,11 +72,16 @@ class Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         size = self.headers.get("content-length", "")
+        if not self.secret or not hmac.compare_digest(self.headers.get("authorization", "").encode(), f"Bearer {self.secret}".encode()):
+            return self.refuse(401, "not the agent of this session")
         if self.path.split("?")[0] not in PATHS:
             return self.refuse(403, "the agent-harness proxy passes on model requests only")
         if not re.fullmatch(r"\d{1,9}", size) or int(size) > MAX_REQUEST:
             return self.refuse(413, "missing length, or too large")
-        body = self.rfile.read(int(size))
+        try:
+            body = checked(self.rfile.read(int(size)))
+        except (ValueError, RecursionError) as exc:
+            return self.refuse(403, f"refused by the agent-harness proxy: {str(exc)[:200]}")
         drop = HOP | {"host", "content-length", "authorization", "x-api-key", "cookie"} \
             | {h.strip().lower() for h in self.headers.get("connection", "").split(",")}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in drop}
@@ -120,8 +156,8 @@ class Server(socketserver.ThreadingTCPServer):
         pass  # a closed connection is no news
 
 
-def serve(login, names, model_port=8080, tunnel_port=3128):
-    Model.login, Tunnel.names = login, frozenset(n.lower() for n in names)
+def serve(login, secret, names, model_port=8080, tunnel_port=3128):
+    Model.login, Model.secret, Tunnel.names = login, secret, frozenset(n.lower() for n in names)
     servers = [Server(("", model_port), Model), Server(("", tunnel_port), Tunnel)]
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -129,7 +165,7 @@ def serve(login, names, model_port=8080, tunnel_port=3128):
 
 
 if __name__ == "__main__":
-    serve(sys.stdin.readline().strip(), sys.argv[1:])
+    serve(sys.stdin.readline().strip(), sys.stdin.readline().strip(), sys.argv[1:])
     print("ready", flush=True)
     sys.stdin.read()
     os._exit(0)
