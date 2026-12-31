@@ -5,7 +5,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 ## Progress
 | Priority | Milestone | Status |
 |---|---|---|
-| P0 Isolation and credentials | M02 | IN_PROGRESS |
+| P0 Isolation and credentials | M02 | DONE |
 | P1 Independent acceptance | M04 | PENDING |
 | P1 Logging | M03 | PENDING |
 | P2 CI evidence | M05 | PENDING |
@@ -32,25 +32,25 @@ Says what is protected and what is not, and proves both by running it. Changes o
 - [x] Each of the six findings is confirmed or corrected against `main`
 
 ### M02 — Isolation and separate credentials
-- **Status:** IN_PROGRESS
+- **Status:** DONE
 - **Depends on:** M01
-- **PR:** —
+- **PR:** PR #17
 
 The agent runs in a disposable container without any GitHub login. The autopilot pushes and opens pull requests for it.
 
 **Done when:**
-- [ ] First, by experiment: a session in a container survives its container and is resumed in a new one
-- [ ] In a real container: host files, the environment, the controller's folder, the Docker socket and unlisted names on the network cannot be reached (G1, G2, G3)
-- [ ] The virtual machine shares no folder with the Mac. One that does is refused
-- [ ] The container holds no GitHub login, so pushing, merging, releasing and changing settings fail (G4)
-- [ ] Nothing that touches a protected path is pushed, so no workflow of the agent ever runs on GitHub (G21). Rules for `v*` tags are prepared for the owner to apply
-- [ ] The host runs neither Git nor Claude in the agent's clone. A planted hook, filter, link or oversized file has no effect (G20)
-- [ ] The autopilot uses a token for this one repository with only the rights it needs, and refuses the owner's full login (G23). GitHub gives the right to merge together with the right to release, so rules for `v*` tags must not make an exception for this token, and what they do not stop is documented
-- [ ] The container does not hold the login for the model. If that proves impossible: how long it is valid, what it allows and how to revoke it is documented
-- [ ] Plugins and tools have fixed versions in the image (G24)
-- [ ] Nothing the agent started is left after the session (G5)
-- [ ] No container, no image or no proxy: the autopilot stops with the reason. Only `isolation: none` on `main` uses the old way, and each session says so in the log
-- [ ] Milestone, repair, usage limit, crash and resume pass with isolation, for all four stacks
+- [x] First, by experiment: a session in a container survives its container and is resumed in a new one
+- [x] In a real container: host files, the environment, the controller's folder, the Docker socket and unlisted names on the network cannot be reached (G1, G2, G3)
+- [x] The virtual machine shares no folder with the Mac. One that does is refused
+- [x] The container holds no GitHub login, so pushing, merging, releasing and changing settings fail (G4)
+- [x] Nothing that touches a protected path is pushed, so no workflow of the agent ever runs on GitHub (G21). Rules for `v*` tags are prepared for the owner to apply
+- [x] The host runs neither Git nor Claude in the agent's clone. A planted hook, filter, link or oversized file has no effect (G20)
+- [x] The autopilot uses a token for this one repository with only the rights it needs, and refuses the owner's full login (G23). GitHub gives the right to merge together with the right to release, so rules for `v*` tags must not make an exception for this token, and what they do not stop is documented
+- [x] The container does not hold the login for the model. If that proves impossible: how long it is valid, what it allows and how to revoke it is documented
+- [x] Plugins and tools have fixed versions in the image (G24)
+- [x] Nothing the agent started is left after the session (G5)
+- [x] No container, no image or no proxy: the autopilot stops with the reason. Only `isolation: none` on `main` uses the old way, and each session says so in the log
+- [x] Milestone, repair, usage limit, crash and resume pass with isolation, for all four stacks
 
 ### M03 — Logging
 - **Status:** PENDING
