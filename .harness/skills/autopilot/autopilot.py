@@ -524,7 +524,7 @@ class Autopilot:
             if kept.get("files") == files and kept.get("accepted") is False:
                 kept = {**kept, "for": spec, "head": sha}  # the same files get no second opinion, whatever the author calls them
             else:
-                earlier = "\n\n".join(filter(None, [kept.get("earlier"), kept.get("why")]))[:60_000]
+                earlier = acceptance.so_far(kept)
                 kept = {"for": spec, "files": files, "head": sha, "base": base, "tries": 0, "limits": 0, "earlier": earlier}
         if "accepted" in kept:
             return {**kept, "fresh": False}
@@ -1253,7 +1253,7 @@ def main(argv: list) -> int:
             if task:
                 task.update(attempts=0, errors=0)
             pilot.save(blocked=None, wait_until=0, task=task, reviews={
-                n: r if r.get("accepted") else {"earlier": "\n\n".join(filter(None, [r.get("earlier"), r.get("why")]))} for n, r in pilot.state.get("reviews", {}).items()})
+                n: r if r.get("accepted") else {"earlier": acceptance.so_far(r)} for n, r in pilot.state.get("reviews", {}).items()})
             print("It continues within two minutes.")
         else:
             run(["launchctl", "bootout", f"gui/{os.getuid()}/{plist(pilot.key).stem}"], check=False)

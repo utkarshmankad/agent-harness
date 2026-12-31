@@ -439,6 +439,14 @@ class Rules(unittest.TestCase):
         self.assertTrue(gate.is_protected("docs/acceptance/m01.sh"))
         self.assertEqual(autopilot.held("feat/m01-x", ["src/a.py", "plan.md", "docs/plans/m01-x.md"]), "")
 
+    def test_long_output_pushes_no_finding_out(self):
+        kept = {}
+        for n in range(6):
+            kept = {"earlier": acceptance.so_far({**kept, "why": f"finding {n}\n" + "| noise\n" * 5000})}
+        for n in range(6):
+            self.assertIn(f"finding {n}\n", kept["earlier"])
+        self.assertLess(len(kept["earlier"]), 70_000)
+
     def test_settings(self):
         config = gate.parse_config(self.CONFIG)
         self.assertEqual((config["acceptance"], config["reviewer"]), (True, ""))

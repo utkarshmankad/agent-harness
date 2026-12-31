@@ -102,6 +102,11 @@ def report(results: list) -> str:
                      + [f"What the test printed {which}, as a JSON string: {json.dumps(output)}" for which, _, output in both]) or "There is no test."
 
 
+def so_far(kept: dict) -> str:
+    """What earlier reviews found. Each is cut by itself, where the output of a test comes last, so that none pushes another out."""
+    return "\n\n".join(filter(None, [kept.get("earlier"), kept.get("why", "")[:10_000]]))
+
+
 def quoted(output: str) -> str:
     """What a program printed, so that no line of it can pass for the words of a reviewer."""
     return "What it printed, each line after a bar:\n" + "\n".join("| " + line for line in output.splitlines())
