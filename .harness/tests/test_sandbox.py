@@ -86,6 +86,21 @@ class Rules(unittest.TestCase):
         self.assertTrue(seen.endswith("\nbad 1.0"), seen)
         self.assertNotIn(".trivyignore.yaml", seen)
 
+    def test_the_scanner_takes_no_settings_from_code_of_the_project(self):
+        """Its home folder can name a program to start, for example in .docker/config.json."""
+        handed, home, outside = self.dir / "handed", self.dir / "home", self.dir / "outside"
+        for path in ("g/a/1/a-1.pom", ".docker/config.json", ".m2/settings.xml", "g/a/1/a-1.jar"):
+            (handed / path).parent.mkdir(parents=True, exist_ok=True)
+            (handed / path).write_text("x")
+        outside.mkdir()
+        (outside / "secret.pom").write_text("secret")
+        (handed / "link.pom").symlink_to(outside / "secret.pom")
+        (handed / "folder").symlink_to(outside)
+        gate.PROFILES["java"].descriptions(handed, home)
+        self.assertEqual([str(p.relative_to(home)) for p in home.rglob("*") if not p.is_dir()], [".m2/repository/g/a/1/a-1.pom"])
+        source = (ROOT / ".harness/profiles/java.py").read_text(encoding="utf-8")
+        self.assertIn('{"KEEP": str(handed)}, handed)', source)  # the box gets this folder, never the home of the scanner
+
     def test_without_the_box_the_scanner_can_be_misled(self):
         """On your own machine it reads the folder itself. This also shows that the attack above is one."""
         seen = self.scanned("")

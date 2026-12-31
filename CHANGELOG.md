@@ -8,7 +8,7 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 - **A gate run counts only for its commit and its `main`.** GitHub writes both into the name of the run, and the log keeps them.
 - **In CI, code of the project is shut off from the gate.** It cannot become administrator, use Docker, stop the gate, or write outside its own module.
 - **Releases of public repositories are signed by GitHub,** and `release.py verify v1.2.3 FOLDER` detects an exchanged file.
-- **No caches between CI runs.** Java builds download their packages each time.
+- **No caches between CI runs.** Java builds download their packages each time, and build once more for the package scan.
 - `/new-project` reads the rules back instead of believing their name.
 
 **Before you update:**

@@ -28,10 +28,21 @@ ANNOTATIONS = r"(?:@(?!interface\b)[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*|pu
 
 
 SCAN = ["fs", "--skip-dirs", "**/target"]
-# Compiles, and copies the descriptions of all packages that this needed to a folder that the scanner can read.
+# Builds, and hands out the descriptions of all packages that this needed.
 COLLECT = """"$0" "$@" || exit 1
-cd ~/.m2/repository 2>/dev/null || exit 0
-mkdir -p "$KEEP/.m2/repository" && find . -name '*.pom' -type f -exec cp --parents -t "$KEEP/.m2/repository" {} +"""
+cd ~/.m2/repository || { echo "Maven must keep its packages in ~/.m2/repository, or they cannot be scanned"; exit 1; }
+find . -name '*.pom' -type f -exec cp --parents -t "$KEEP" {} +"""
+
+
+def descriptions(handed: Path, home: Path) -> None:
+    """Copy only plain package descriptions into a home folder that code of the project never could write to. The scanner takes
+    settings from its home folder, and some of them name programs that it starts."""
+    for folder, _, names in os.walk(handed):  # does not follow links
+        for path in (Path(folder) / n for n in names if n.endswith(".pom")):
+            if path.is_file() and not path.is_symlink():
+                target = home / ".m2" / "repository" / path.relative_to(handed)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
 
 
 def layout(path: str, shown: str) -> list:
@@ -215,11 +226,12 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     before = run.before
     if sandbox.wanted():
         # Before the tests can run: what Maven downloads stays in the box, and the scanner needs the descriptions of the packages.
-        home = run.fresh_dir(f"{label} home")
-        errors = run.command(f"{label} packages", ["bash", "-c", COLLECT, maven, "-B", "-ntp", "test-compile"], folder, {"KEEP": str(home)}, home)
+        handed, home = run.fresh_dir(f"{label} handed out"), run.fresh_dir(f"{label} home")
+        errors = run.command(f"{label} packages", ["bash", "-c", COLLECT, maven, "-B", "-ntp", "package", "-DskipTests"], folder, {"KEEP": str(handed)}, handed)
         if errors:
             run.record(f"{label}: vulnerable dependencies", errors)
         else:
+            descriptions(handed, home)
             check_dependencies(run, label, SCAN + [str(folder)], False, home)
     errors = run.command(f"{label} build", [maven, "-B", "-ntp", *goals], folder)
 

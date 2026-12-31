@@ -262,7 +262,7 @@ def fingerprint(root: Path) -> dict:
 def rewritten(root: Path, before: dict) -> list:
     """Tests that update their own expected results always pass."""
     after = fingerprint(root)
-    return [f"{path}: running the tests changed this file; they may not update what they expect"
+    return [f"{path}: building or testing changed this file; tests may not update what they expect"
             for path in sorted(before) if after.get(path) != before[path]]
 
 
