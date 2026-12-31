@@ -42,18 +42,20 @@ BREAK = r"(?:[ \t]{0,40}(?:\r?\n|\\{1,8}[nr])[ \t]{0,40})?"
 SPACE = r"[ \t]*(?:(?:\r?\n|\\{1,8}[nr])[ \t]+)?"
 QUOTE = r"(?:\\{0,8}[\"'])"
 REST = r"[^\r\n]*"
+COLOUR = re.compile(r"\x1b\[[0-9;]{0,20}m")  # may stand between a name and its value
 MORE = REST + r"(?:\r?\n" + REST + "){0,20}"  # when a quote is never closed
 # Where a token may begin. In JSON the n of \n stands right before it.
 START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrtbf]))"
-NAME = (r"(?:passw(?:or)?d|passphrase|secret|token|(?:api|access|private|account)[_-]?key|credentials?|[_-]pass(?![a-z])|[_-]pwd\b|_auth\b"
+NAME = (r"(?:passw(?:or)?d|passphrase|secret|token|(?:api|access|private|account)[_-]?key|credentials?|[_-]pass(?![a-z])|[_-]pwd\b|\bpwd\b(?!=/)|_auth\b"
         r"|(?<=[\"'])auth(?=\\{0,8}[\"']))")
 TYPE = r"(?::[ \t]*&?(?:Optional\[)?(?:str|string|bytes|any|SecretStr)\]?(?:[ \t]*\|[ \t]*(?:None|null|undefined))?[ \t]*=)"
-IS = r"(?:" + QUOTE + r"?\]?[ \t]*(?:" + TYPE + r"|:=|===?|=>|[:=])" + SPACE + r"(?:\[[ \t]*)?)"
+IS = r"(?:" + QUOTE + r"?\]?[ \t]*(?:" + TYPE + r"|:=|===?|=>|[:=])" + SPACE + ")"
 # Without quotes up to a space. In quotes up to the same quote, however deep the JSON is nested. What looks like code, such as
 # b'...', Secret('...') or 'a'+'b', to the end of the line or beyond: rather too much than a part of the secret.
 VALUE = (r"(?:(?:[bruf]{1,2}|[\w.]{1,60}\()?(?P<three>(?P<one>\\{0,8}[\"'])(?P=one){2})(?:.{0,4000}?(?P=three)" + REST + "|" + MORE + ")"
          r"|(?:[bruf]{1,2}|[\w.]{1,60}\()(?P<code>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=code)).){0,1000}?(?<!\\)(?P=code)" + REST + "|" + MORE + ")"
          r"|(?P<quote>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=quote)).){0,1000}?(?<!\\)(?P=quote)(?:(?=[\w+(]|[\"'][^\s,:;}\])])" + REST + ")?|" + REST + ")"
+         r"|\[[^\]\r\n]*\]?"  # a list
          # A block of YAML: every line that is indented.
          r"|[|>][-+\d]{0,2}[ \t]*(?:\r?\n[ \t]+[^\r\n]*){1,50}"
          # A quote inside, but not the one that ends the string around it. It ends at a line break, also at one that is written as \n.
@@ -67,14 +69,15 @@ REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for
      r"|(?:\s*(?:\\{1,8}[nr])?(?:[A-Za-z0-9+/=]{9,}|[A-Za-z0-9+/=]+(?=[ \t]*(?:\r?\n|\Z))|(?:Proc-Type|DEK-Info): [^\r\n]*))*)", 0, "[REDACTED]"),
     (r"((?:authorization|cookie|x-api-key)" + QUOTE + r"?\]?[ \t]*(?::=|===?|=>|[:=]|,(?=[ \t]*" + QUOTE + "))" + SPACE + r"(?:\[[ \t]*)?(?:[bruf]{0,2}" + QUOTE + ")?)"
      r"(?:\s*(?:bearer|basic|digest|token)(?:\s|\\{1,8}[nrt])+)?"
-     r"(?:=" + QUOTE + r"[^\"'\r\n]*[\"']?|[^\r\n\"'\\])+", 1, r"\1[REDACTED]"),
-    (r"\bbearer\s+[A-Za-z0-9._~+/=-]+", 1, "Bearer [REDACTED]"),
+     r"(?:=" + QUOTE + r"[^\"'\r\n]*[\"']?|[^\r\n\"'\\])+(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]+(?=\s|\Z))?", 1, r"\1[REDACTED]"),
+    (r"\bbearer(?:\s|\\{1,8}[nrt])+[A-Za-z0-9._~+/=-]+", 1, "Bearer [REDACTED]"),
     (START + r"(?:gh[pousr]_|github_pat_|sk-|[sr]k_(?:live|test)_|whsec_|xox[a-z]-|xapp-|npm_|pypi-|gl(?:pat|rt|dt)-|hf_|AIza|GOCSPX-|ya29\.|dckr_pat_|SG\.)"
      r"(?:[A-Za-z0-9_-]" + BREAK + r"){16,}(?:\.[\w-]+)*", 0, "[REDACTED]"),
-    (START + "(?:AKIA|ASIA)(?:[A-Z0-9]" + BREAK + "){12,}", 0, "[REDACTED]"),
+    (START + "(?:AKIA|ASIA)(?:[A-Z0-9]" + BREAK + r"){12,}(?:[ \t]*,[ \t]*[A-Za-z0-9/+=]+)?", 0, "[REDACTED]"),
     (START + r"eyJ(?:[\w-]" + BREAK + r"){2,1000}\.(?:[\w-]" + BREAK + r")+(?:\.(?:[\w-]" + BREAK + ")*)?", 0, "[REDACTED]"),
     (r"(hooks\.slack\.com/)[\w/-]+", 1, r"\1[REDACTED]"),
-    (r"://(?:[^:/@\s\"']{0,200}:[^\s\"']{1,500}|[^/@\s\"']{1,1000})@", 0, "://[REDACTED]@"),
+    (r"://(?:[^:/@\s\"']{0,200}:[^\s\"]{1,500}|[^/@\s\"']{1,1000})@", 0, "://[REDACTED]@"),
+    (r"([?&](?:sig|signature|code)=)[^&\s\"']+", 1, r"\1[REDACTED]"),
     (r"(--[a-z-]{0,30}" + NAME + r"[a-z-]{0,20}\s+)(?!-)" + VALUE, 1, r"\1[REDACTED]"),
     (r"(\blogin\s+\S{1,200}\s+password\s+)\S+", 1, r"\1[REDACTED]"),
     (r"(<[\w.:-]{0,60}" + NAME + r"[\w.-]{0,60}>)[^<]{1,4000}", 1, r"\1[REDACTED]"),
@@ -86,6 +89,7 @@ REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for
 
 
 def redact(text: str) -> str:
+    text = COLOUR.sub("", text)
     for pattern, replacement in REDACT:
         text = pattern.sub(replacement, text)
     return text

@@ -92,6 +92,14 @@ SECRETS = {
     "SendGrid": "SG." + MARK * 2 + "." + MARK * 3,
     "Slack address": "https://hooks.slack.com/services/T0/B0/" + MARK * 2,
     "long bytes": f"password=b'{'x y' * 1000}{MARK} x'",
+    "second in a JSON list": json.dumps({"tokens": ["a1", f"{MARK} x"]}),
+    "quote in the password of an address": "postgres://me:" + f"a'{MARK}@" + "db/x",
+    "pwd": f"Server=x;pwd={MARK}",
+    "signed address": f"https://a.example/x?sv=1&sig={MARK}",
+    "coloured": f"\x1b[1mpassword\x1b[0m: \x1b[32m{MARK}",
+    "header on two lines, the second time": f"Authorization: Basic abc\n  {MARK}",
+    "bearer over lines in JSON": json.dumps(f"bearer\n{MARK}abc"),
+    "AWS keys as a table": "AKIA" + "SYNTHETIC" + f"ABCDEFG,{MARK}",
     "password as bytes": f"password=b'{MARK} {MARK}'",
     "password in a call": f"password=SecretStr('{MARK} {MARK}')",
     "bytes that begin with a line break": f"password=b'\\n{MARK} {MARK}'",
@@ -162,7 +170,7 @@ class Redaction(unittest.TestCase):
 
     def test_ordinary_text_stays_readable(self):
         for text in ("PR #12: gate green, merged (feat/m01-login)", "M01: the agent stopped with an error: 3 tests failed in tests/test_token.py",
-                     "commit 3f786850e387550fdab836ed7e6dc881de23001b", "see https://github.com/me/demo/pull/3", "branch fix/password-reset",
+                     "commit 3f786850e387550fdab836ed7e6dc881de23001b", "see https://github.com/me/demo/pull/3", "PWD=/Users/me/demo", "branch fix/password-reset",
                      "VERIFIED: 10/10 checks passed at 1234567", "npm run build", "session 6cd741da-4466-44db-b313-1097eccab8e6", "git" + "@example.com:src/a.py"):
             self.assertEqual(journal.Redactor().clean(text), text)
 
