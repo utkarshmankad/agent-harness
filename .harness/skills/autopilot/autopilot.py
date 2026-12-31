@@ -514,9 +514,10 @@ class Autopilot:
                 raise Blocked(f"{path} on main belongs to no milestone. Your own tests are called docs/acceptance/m01.sh and so on")
         reviewer, only_tests = self.config["reviewer"], self.config["acceptance"] == "tests"
         mine = f"docs/acceptance/{name.lower()}.sh" if milestone else ""
-        if only_tests and (mine not in own if mine else not own):
-            return {"owner": f"there is no {mine or 'finished milestone with a test in docs/acceptance/'}, and harness.yaml says acceptance: tests"}
-        script = "no model" if only_tests or changed and all(acceptance.DOCUMENTS.fullmatch(p) for p in changed) else \
+        documents = bool(changed) and all(acceptance.DOCUMENTS.fullmatch(p) for p in changed)
+        if only_tests and not documents and mine not in own:
+            return {"owner": (f"there is no {mine}" if mine else "the change belongs to no milestone, so no test is about it") + ", and harness.yaml says acceptance: tests"}
+        script = "no model" if only_tests or documents else \
             self.show(base, reviewer) if "/" in reviewer else acceptance.command(reviewer)
         if not script.strip():
             raise Blocked(f"harness.yaml names a reviewer that main does not have: {reviewer}")
@@ -547,7 +548,7 @@ class Autopilot:
         need_test = bool(milestone) or not all(p.endswith(".md") for p in changed)
         self.log(f"PR #{number}: the independent {'check' if script == 'no model' else 'review'} starts, for {sha[:12]} on main {base[:12]}")
         try:
-            why = self.own_tests(number, sha, own, mine if only_tests else "")
+            why = self.own_tests(number, sha, own, mine if only_tests and not documents else "")
             if not why and script != "no model":
                 why = self.review(number, sha, {"review.md": ask, "reviewer.sh": script, **({"earlier.md": kept["earlier"]} if kept["earlier"] else {})}, len(acceptance.criteria(milestone)), need_test, bool(milestone))
         except acceptance.Unclear as exc:

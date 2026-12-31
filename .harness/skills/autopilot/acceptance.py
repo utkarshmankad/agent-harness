@@ -16,8 +16,8 @@ CLAUDE = """if [ -e /work/task/result.txt ]; then how=--resume; else how=--sessi
 exec claude -p "$(cat /work/task/request.md)" $how 5e551011-0000-4000-8000-000000000000 --model sonnet --effort medium --output-format stream-json --verbose \\
   --restricted --strict-mcp-config --tools Read,Grep,Glob,Write --add-dir /work/task --permission-mode acceptEdits --permission-prompts none
 """
-# Changes to nothing else need no model. Other Markdown can be part of the product, such as a prompt.
-DOCUMENTS = re.compile(r"docs/.*\.md|README\.md|CHANGELOG\.md")
+# Changes to nothing else need no model. Other Markdown can be part of the product, such as a prompt, and docs/plans/ instructs the agent.
+DOCUMENTS = re.compile(r"docs/(?!(?i:plans)/).*\.md|README\.md|CHANGELOG\.md")
 OWN_TEST = re.compile(r"docs/acceptance/m(\d\d)\.sh")
 
 FIRST = """You are the independent reviewer of a change. Read /work/task/review.md: it says what to do and what the change is judged by.

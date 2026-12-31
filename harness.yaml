@@ -23,7 +23,7 @@ isolation: container
 
 # Who checks that a change does what its milestone asks, before the autopilot merges it?
 # on    = a second session that did not write it, with a test of its own. Also when the line is missing. Needs the container.
-# tests = only your own tests in docs/acceptance/. Uses no model. Without a test for the milestone, the pull request waits for you.
+# tests = only your own tests in docs/acceptance/. Uses no model. A pull request without a test for its milestone waits for you.
 # off   = nobody but the author.
 acceptance: on
 

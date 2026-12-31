@@ -73,7 +73,7 @@ class Acceptance(test_isolation.Flow):
                 self.assertEqual((self.merged(), self.turns()), ([], 2))
 
     def test_documentation_needs_no_model(self):
-        for path, turns in (("docs/a.md", 0), ("README.md", 0), ("prompts/a.md", 1), ("docs/run.sh", 1)):
+        for path, turns in (("docs/a.md", 0), ("README.md", 0), ("prompts/a.md", 1), ("docs/plans/m02-x.md", 1), ("docs/Plans/m02-x.md", 1), ("docs/run.sh", 1)):
             with self.subTest(path):
                 self.doCleanups()
                 self.setUp()
@@ -98,6 +98,19 @@ class Acceptance(test_isolation.Flow):
         out = self.judged(work(), review(error="not asked"))
         self.assertIn("PR #1 waits for you: there is no docs/acceptance/m01.sh", out)
         self.assertEqual(self.merged(), [])
+
+    def test_nor_do_old_tests_decide_about_a_change_without_a_milestone(self):
+        self.only_tests()
+        plan = (self.mine / "plan.md").read_text().replace("PENDING", "DONE", 1).replace("[ ] M01", "[x] M01")
+        self.on_main("plan.md", plan)
+        self.on_main("docs/acceptance/m01.sh", "exit 0\n")
+        for branch, path, merged in (("fix/x", "b.txt", []), ("docs/x", "docs/a.md", [1])):
+            with self.subTest(branch):
+                self.pull(branch, {path: "1"}, title=f"{branch[:-2]}: x")
+                self.agent_does(["Do milestone", {"says": "BLOCKED: stop here"}])
+                out = self.tick()
+                self.assertEqual(self.merged(), merged)
+                self.assertEqual("PR #1 waits for you: the change belongs to no milestone" in out, not merged)
 
     def test_a_test_of_the_owner_that_passes_without_the_change_decides_nothing(self):
         self.only_tests()
