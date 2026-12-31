@@ -836,6 +836,7 @@ class RealFlow(Flow):
             patch.start()
             self.addCleanup(patch.stop)
         self.patch(isolation, "environment", lambda env=isolation.environment(): dict(env))
+        (self.dir / "bin/caffeinate").unlink()  # a stand-in that Linux would look for
         label = f"label=agent-harness.project={self.home.name}"
         self.addCleanup(lambda: [isolation.docker("volume", "rm", "-f", v, check=False) for v in isolation.docker("volume", "ls", "-q", "--filter", label).split()])
 
