@@ -559,7 +559,7 @@ class Autopilot:
         for path, test in own.items():
             code, output = self.try_test(number, sha, test)
             if code:
-                return f"{path}, a test of the owner, fails with exit code {code}.\n\nIts output ends with:\n{output}"
+                return f"{path}, a test of the owner, fails with exit code {code}.\n\n{acceptance.quoted(output)}"
         box, test, files = None, "", {**given, "request.md": acceptance.FIRST}
         try:
             for turn in range(MAX_TURNS):
@@ -590,7 +590,7 @@ class Autopilot:
             return "\n\n".join(findings)
         if results and results[0][0]:
             code, output = results[0]
-            return f"The reviewer's own test fails with exit code {code}.\n\nIts output ends with:\n{output}\n\nThe test:\n{test}"
+            return f"The reviewer's own test fails with exit code {code}.\n\n{acceptance.quoted(output)}\n\nThe test:\n{test}"
         if proof and not results[1][0]:
             raise acceptance.Unclear("the reviewer's test also passes without the change, so it proves nothing")
         return ""
