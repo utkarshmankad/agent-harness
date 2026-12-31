@@ -171,7 +171,7 @@ def check_bug_settings(run: Run, label: str, folder: Path, maven: str, paths: li
             for word in re.findall(r"(?:spotbugs|jacoco)\.[\w.]+", path.read_text(encoding="utf-8")) if path.is_file() else []:
                 errors.append(f"{path.relative_to(run.root).as_posix()}: {word} may not be set")
     out = run.fresh_dir(f"{label} settings") / "pom.xml"
-    failed = run.command(f"{label} settings", [maven, "-B", "-ntp", f"{HELP}:effective-pom", f"-Doutput={out}"], folder)
+    failed = run.command(f"{label} settings", [maven, "-B", "-ntp", f"{HELP}:effective-pom", f"-Doutput={out}"], folder, out=out.parent)
     if failed or not out.exists():
         return errors + (failed or ["Maven did not show its settings"])
     root = ET.fromstring(re.sub(r"\sxmlns=\"[^\"]*\"", "", out.read_text(encoding="utf-8")))

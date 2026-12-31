@@ -7,10 +7,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
+sys.path.insert(0, str(HARNESS))
+import sandbox  # noqa: E402
 # Scripts for the harness and for agents. They are not part of the product, and only a harness/* branch may change them.
 NOT_PRODUCT = (".harness/", ".claude/", ".codex/", ".agents/")
 
@@ -142,13 +145,18 @@ class Run:
         out.mkdir(parents=True)
         return out
 
-    def command(self, label: str, argv: list, cwd: Path, env: dict | None = None) -> list:
-        """Run a command, keep a redacted log, return errors."""
-        log = self.log_path(label)
+    def command(self, label: str, argv: list, cwd: Path, env: dict | None = None, out: Path | None = None, ours: bool = False) -> list:
+        """Run a command, keep a redacted log, return errors.
+
+        In CI it is shut off from the gate (sandbox.py), unless it is 'ours': a tool of the gate that runs nothing of the project.
+        'out' is the folder where it may leave reports for the gate."""
+        log, env, given = self.log_path(label), {**os.environ, **(env or {})}, {"stdin": subprocess.DEVNULL}
         try:
-            done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
-                                  text=True, errors="replace")
+            start = argv
+            if sandbox.wanted() and not ours:
+                start, order = sandbox.wrap(argv, cwd, env, self.root, cwd, out, HARNESS)
+                given = {"input": order}
+            done = subprocess.run(start, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, errors="replace", **given)
         except OSError as exc:
             self.output = ""
             return [f"could not run {argv[0]}: {exc.strerror}"]
@@ -187,7 +195,7 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> Non
     errors = run.command(f"{label} trivy", [
         tool, scan[0], "--config", str(HARNESS / "trivy.yaml"),
         "--ignorefile", str(ignore) if ignore.is_file() else "", "--scanners", "vuln", "--list-all-pkgs",
-        "--format", "json", "--output", str(out), *scan[1:]], run.root)
+        "--format", "json", "--output", str(out), *scan[1:]], run.root, ours=True)
     if errors or not out.exists():
         run.record(name, errors or ["the scanner wrote no report"])
         return

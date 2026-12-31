@@ -7,6 +7,7 @@
   release.py smoke TAG FOLDER FILES TESTED   install the built files in an empty folder, run the module's smoke-test.sh
                                         and write the checksums of what was tested
   release.py assemble TAG FOUND OUT     collect everything that was tested, with checksums and notes
+  release.py verify TAG FILES   for downloaded files: are they complete, unchanged, and made by release.yml from this tag?
 
 Design rule: anything it does not understand stops the release. It never publishes anything.
 """
@@ -463,18 +464,44 @@ def cmd_try(root: Path, tag: str) -> None:
     print(f"\n{tag} can be built and started on {this_system()}. Nothing was released.")
 
 
+def cmd_verify(root: Path, tag: str, files: Path) -> None:
+    version_in(tag)
+    commit = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"], cwd=root, capture_output=True, text=True).stdout.strip()
+    if not commit:
+        raise Refuse(f"this clone does not know the tag {tag}; run git fetch --tags")
+    sums = files / "SHA256SUMS"
+    rows = [re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9_.+-]*)", row) for row in sums.read_text(encoding="utf-8").splitlines()] if sums.is_file() else []
+    if not rows or None in rows:
+        raise Refuse("SHA256SUMS is missing or not understood")
+    wanted = {row[2]: row[1] for row in rows}
+    have = {p.name for p in files.iterdir()} - {"SHA256SUMS"}
+    if have != set(wanted):
+        raise Refuse(f"SHA256SUMS names other files than are here: {sorted(have ^ set(wanted))}")
+    must([f"{name} is not the file that SHA256SUMS names" for name in sorted(wanted) if digest(files / name) != wanted[name]])
+    asked = subprocess.run(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=root, capture_output=True, text=True)
+    if asked.returncode:
+        raise Refuse(f"cannot ask GitHub for the repository: {asked.stderr.strip()}")
+    repo = asked.stdout.strip()
+    for name in ("SHA256SUMS", *sorted(wanted)):
+        done = subprocess.run(["gh", "attestation", "verify", str(files / name), "--repo", repo, "--signer-workflow", f"{repo}/.github/workflows/release.yml",
+                               "--source-ref", f"refs/tags/{tag}", "--source-digest", commit, "--deny-self-hosted-runners"], capture_output=True, text=True)
+        if done.returncode:
+            raise Refuse(f"nothing proves that release.yml made {name} from {tag}: {(done.stderr or done.stdout).strip()[-300:]}")
+    print(f"{len(wanted)} file(s) were made by release.yml of {repo} from {tag}, commit {commit}")
+
+
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path("."))
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files", "tested")), ("assemble", ("found", "out"))):
+    for name, more in (("try", ()), ("check", ()), ("build", ("folder", "out")), ("smoke", ("folder", "files", "tested")), ("assemble", ("found", "out")), ("verify", ("files",))):
         command = commands.add_parser(name)
         for word in ("tag", *more):
             command.add_argument(word, type=str if word in ("tag", "folder") else Path)
     args = vars(parser.parse_args(argv))
     root, command = args.pop("root").resolve(), args.pop("command")
     try:
-        {"try": cmd_try, "check": cmd_check, "build": cmd_build, "smoke": cmd_smoke, "assemble": cmd_assemble}[command](root, *args.values())
+        {"try": cmd_try, "check": cmd_check, "build": cmd_build, "smoke": cmd_smoke, "assemble": cmd_assemble, "verify": cmd_verify}[command](root, *args.values())
     except (Refuse, gate.ConfigError) as exc:
         print(f"REFUSED  {exc}", file=sys.stderr)
         return 1

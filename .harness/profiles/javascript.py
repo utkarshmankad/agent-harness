@@ -195,7 +195,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         "--reporter=json", f"--outputFile.json={places}", "--includeTaskLocation", "--retry=0",
         "--allowOnly=false", "--dangerouslyIgnoreUnhandledErrors=false", "--coverage.ignoreClassMethods=-", "--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json-summary",
         f"--coverage.reportsDirectory={out}", "--coverage.clean=false", "--coverage.reportOnFailure",
-        "--coverage.include=src/**"], folder)
+        "--coverage.include=src/**"], folder, out=out)
     errors += [f"{p}: onUnhandledError can hide an error" for p in files if SETTINGS.fullmatch(p)
                and "onUnhandledError" in (folder / p).read_text(encoding="utf-8")]
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}

@@ -285,7 +285,7 @@ def lint(run: Run, label: str, folder: Path, python: Path, files: list) -> list:
         report = out / f"{name}.json"
         failed = run.command(f"{label} lint {name}", [
             *ruff, *more, "--ignore-noqa", "--no-respect-gitignore", "--exit-zero", "--output-format", "json",
-            "--output-file", str(report), *files], folder)
+            "--output-file", str(report), *files], folder, out=out)
         if failed or not report.exists():
             errors += failed or [f"Ruff wrote no {name} report"]
             continue
@@ -332,7 +332,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     errors = run.command(f"{label} tests", [
         str(python), "-m", "pytest", "tests", "-q", "-p", "harness_pytest", f"--junitxml={junit}", "--cov=src", "--cov-branch",
         f"--cov-config={HARNESS / 'profiles' / 'python.coveragerc'}", f"--cov-report=json:{cover}", "--cov-fail-under=0"], folder,
-        {"PYTHONPATH": plugins, "HARNESS_PYTEST": str(out)})
+        {"PYTHONPATH": plugins, "HARNESS_PYTEST": str(out)}, out)
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}
     missing = judge_ran(folder, files, sorted(out.glob("ran-*.json")))
     run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + missing + rewritten(run.root, before) + errors, f"{totals['run']} ran")

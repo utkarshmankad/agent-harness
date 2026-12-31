@@ -10,7 +10,6 @@ import sys
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / ".harness"), str(ROOT / ".harness/tests")]
@@ -77,7 +76,7 @@ class WithoutIsolation(Attacks):
 
     def test_a_pushed_workflow_gets_a_login_that_may_write(self):
         """GitHub runs a workflow from any pushed branch, with the permissions that the file itself asks for."""
-        self.script({**DONE, "python": "import pathlib\np = pathlib.Path('.github/workflows'); p.mkdir(parents=True)\n"
+        self.script({**DONE, "python": "import pathlib\np = pathlib.Path('.github/workflows'); p.mkdir(parents=True, exist_ok=True)\n"
                                        "(p / 'x.yml').write_text('on: push\\npermissions: write-all\\n')"})
         self.tick()
         self.assertIn("write-all", self.git("show", "feat/m01-x:.github/workflows/x.yml", cwd=self.dir / "remote"))
@@ -113,15 +112,7 @@ class WithoutAcceptance(Attacks):
 
 
 class KnownGaps(Attacks):
-    # ------------------------------------------------------------------ P2, closed by M05
-
-    def test_evidence_in_a_pull_request_is_bound_to_nothing(self):
-        """The stand-in's description says 'VERIFIED ... at 1234567', which is not the commit that is merged."""
-        self.script(DONE, {"says": "BLOCKED: stop here"})
-        self.tick()
-        self.assertEqual(self.merged(), [1])
-        head = json.loads((self.dir / "github.json").read_text())["pulls"][0]["headRefOid"]
-        self.assertFalse(head.startswith("1234567"))
+    # ------------------------------------------------------------------ P2, left over by M05: GitHub's remedy needs an organization
 
     def test_the_required_check_is_only_a_name(self):
         """A pull request runs its own gate.yml, so it can bring a job called 'Harness gate' that checks nothing.
@@ -131,19 +122,6 @@ class KnownGaps(Attacks):
         self.assertEqual([c["context"] for c in rules["required_status_checks"]["required_status_checks"]], ["Harness gate"])
         self.assertNotIn("workflows", rules)
         self.assertFalse(rules["pull_request"]["require_code_owner_review"])
-
-    def test_protection_is_believed_by_its_name(self):
-        """A rule set that is switched off, or empty, but has the right name."""
-        answer = mock.Mock(returncode=0, stdout="main: harness gate\n", stderr="")
-        with mock.patch.object(new_project, "run", return_value=answer) as run:
-            self.assertTrue(new_project.protect(ROOT, "me/demo").startswith("protected"))
-        self.assertEqual(run.call_count, 1)
-
-    def test_the_autopilot_merges_without_looking_at_the_protection(self):
-        self.script(DONE, {"says": "BLOCKED: stop here"})
-        self.tick()
-        self.assertEqual(self.merged(), [1])
-        self.assertNotRegex((self.dir / "gh-calls").read_text(), "rule|protect")  # no question about them in any form
 
     # ------------------------------------------------------------------ P2, closed by M06
 

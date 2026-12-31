@@ -436,7 +436,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
         "overflow_checks": "overflow-checks must stay on in [profile.dev] and [profile.test]",
         "debug_assertions": "debug-assertions must stay on in [profile.dev] and [profile.test]"})
     before = fingerprint(run.root)
-    errors += run.command(f"{label} tests", argv, folder)
+    errors += run.command(f"{label} tests", argv, folder, out=lcov.parent)
     output = run.output
     errors += test_release(run, label, folder, everything, packages)
     shipped = run.output

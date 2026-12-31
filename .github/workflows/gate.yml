@@ -4,6 +4,8 @@
 #   Stack  -> one job for each module, with that stack's own tools (or "No code yet")
 #   Harness gate -> the only required status check on main; its name never changes
 name: Gate
+# GitHub writes both commits here, and no job can change them. The autopilot reads them before it merges.
+run-name: ${{ github.event_name == 'pull_request' && format('PR {0} {1} into {2}', github.event.number, github.event.pull_request.head.sha, github.event.pull_request.base.sha) || format('{0} {1}', github.event_name, github.sha) }}
 on:
   pull_request:
     branches: [main]
@@ -102,18 +104,20 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-          cache: maven
       - name: Set up Node
         if: ${{ matrix.profile == 'javascript' }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          package-manager-cache: false # no cache is shared between runs: code of the project could have written it
       # Rust needs no step: rustup is on the runner and installs what rust-toolchain.toml pins.
       - name: Install pinned tools
         if: ${{ matrix.profile != 'none' }}
         run: bash "$HARNESS/install-tools.sh" "$PROFILE"
       - name: Verify this module
         if: ${{ matrix.profile != 'none' }}
+        env:
+          HARNESS_SANDBOX: "on" # code of the project runs here, shut off from the gate that judges it: .harness/sandbox.py
         run: python3 -I "$HARNESS/gate.py" verify --only "$FOLDER"
 
   gate:

@@ -8,7 +8,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 | P0 Isolation and credentials | M02 | DONE |
 | P1 Independent acceptance | M04 | DONE |
 | P1 Logging | M03 | DONE |
-| P2 CI evidence | M05 | PENDING |
+| P2 CI evidence | M05 | DONE |
 | P2 Pagination and recovery | M06 | PENDING |
 | P2 Metrics | M07 | PENDING |
 
@@ -82,18 +82,18 @@ A separate stage between a green gate and a merge.
 - [x] A correct change still merges by itself. The reviewer is one command that can be replaced
 
 ### M05 — Trusted CI evidence and provenance
-- **Status:** PENDING
+- **Status:** DONE
 - **Depends on:** M04
-- **PR:** —
+- **PR:** PR #20
 
 **Done when:**
-- [ ] A test of the project that attacks the gate's process, tools or result files cannot make the verdict green (G14). What stays possible is accepted by the owner in the threat model
-- [ ] The evidence names head, base, workflow and harness version, and a mismatch refuses the merge (G10)
-- [ ] Caches and dependency installation cannot carry anything into a job that is trusted
-- [ ] The autopilot checks that the run used `main`'s `gate.yml`, and reads the real rules of `main` before it merges. Weaker or unreadable rules: no merge (G11, G13)
-- [ ] `/new-project` compares the rules themselves, not the name (G12)
-- [ ] Releases carry an attestation, and an exchanged file is detected (G15)
-- [ ] What needs a GitHub organization or a paid plan is documented
+- [x] A test of the project that attacks the gate's process, tools or result files cannot make the verdict green (G14). What stays possible is accepted by the owner in the threat model
+- [x] The evidence names head, base, workflow and harness version, and a mismatch refuses the merge (G10)
+- [x] Caches and dependency installation cannot carry anything into a job that is trusted
+- [x] The autopilot checks that the run used `main`'s `gate.yml`, and reads the real rules of `main` before it merges. Weaker or unreadable rules: no merge (G11, G13)
+- [x] `/new-project` compares the rules themselves, not the name (G12)
+- [x] Releases carry an attestation, and an exchanged file is detected (G15)
+- [x] What needs a GitHub organization or a paid plan is documented
 
 ### M06 — Pagination, reconciliation and recovery
 - **Status:** PENDING

@@ -209,7 +209,12 @@ class ReleaseWorkflow(unittest.TestCase):
         self.jobs = jobs(self.text)
 
     def test_only_the_draft_job_may_write_and_it_runs_nothing_of_the_project(self):
-        self.assertEqual([name for name, text in self.jobs.items() if ": write" in text], ["draft"])
+        self.assertEqual({name: re.findall(r"([\w-]+): write", text) for name, text in self.jobs.items() if ": write" in text},
+                         {"attest": ["id-token", "attestations"], "draft": ["contents"]})
+        attest = self.jobs["attest"]
+        self.assertEqual(re.findall(r"uses: (\S+)@", attest), ["actions/download-artifact", "actions/attest"])
+        self.assertNotRegex(attest, r"checkout|run:")
+        self.assertIn("github.event_name == 'push'", attest)
         self.assertNotIn(": write", self.text[:self.text.index("\njobs:\n")])
         draft = self.jobs["draft"]
         self.assertEqual(re.findall(r"uses: (\S+)@", draft), ["actions/download-artifact"])
@@ -220,7 +225,8 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_the_draft_needs_every_other_job(self):
         self.assertIn("needs: [check, gate, build, smoke]", self.jobs["assemble"])
-        self.assertIn("needs: [check, assemble]", self.jobs["draft"])
+        self.assertIn("needs: [check, assemble]", self.jobs["attest"])
+        self.assertIn("needs: [check, assemble, attest]", self.jobs["draft"])
         self.assertNotRegex(self.text, r"always\(\)|!cancelled|continue-on-error")
 
     def test_downloads_keep_artifacts_apart(self):
@@ -238,9 +244,13 @@ class ReleaseWorkflow(unittest.TestCase):
         script = re.sub(r"^ {10}", "", self.text[self.text.rindex("run: |\n") + 7:], flags=re.M)
         gh = ('#!/usr/bin/env python3\nimport os, sys\nopen(os.environ["CALLS"], "a").write(" ".join(sys.argv[1:]) + "\\n")\n'
               'if sys.argv[1] == "api": print(os.environ["TAGGED"])\n'
-              'if sys.argv[1:3] == ["release", "view"]: sys.exit(os.environ["VIEW"] or 0)\n')
+              'if sys.argv[1:3] == ["release", "view"]: sys.exit(os.environ["VIEW"] or 0)\n'
+              'if sys.argv[1] == "attestation": sys.exit("no attestation" if sys.argv[3] == os.environ.get("FORGED") else 0)\n')
         for case, more, spoil, created in (("good", {}, "", True), ("moved", {"TAGGED": "b" * 40}, "", False),
-                                           ("exists", {"VIEW": ""}, "", False), ("no answer", {"VIEW": "HTTP 502"}, "", False), ("changed", {}, "x", False)):
+                                           ("exists", {"VIEW": ""}, "", False), ("no answer", {"VIEW": "HTTP 502"}, "", False), ("changed", {}, "x", False),
+                                           ("another file than was signed", {"FORGED": "./a.tgz"}, "", False), ("another list", {"FORGED": "./SHA256SUMS"}, "", False),
+                                           ("not signed", {"SIGNED": "false"}, "", False), ("no word about it", {"SIGNED": ""}, "", False),
+                                           ("private", {"SIGNED": "false", "PRIVATE": "true"}, "", True)):
             place = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, place, ignore_errors=True)
             (place / "bundle/files").mkdir(parents=True)
@@ -253,10 +263,56 @@ class ReleaseWorkflow(unittest.TestCase):
                 (place / "sha256sum").write_text('#!/bin/sh\nexec shasum -a 256 -c "$3"\n')
                 (place / "sha256sum").chmod(0o755)
             env = {"PATH": f"{place}:{os.environ['PATH']}", "CALLS": str(place / "calls"), "TAG": "v1.2.3", "GH_REPO": "a/b",
-                   "COMMIT": SHA, "TAGGED": SHA, "VIEW": "release not found", **more}
+                   "COMMIT": SHA, "TAGGED": SHA, "VIEW": "release not found", "SIGNED": "true", "PRIVATE": "false", **more}
             done = subprocess.run(["bash", "-e", "-c", script], cwd=place, env=env, capture_output=True, text=True)
             calls = (place / "calls").read_text() if (place / "calls").exists() else ""
             self.assertEqual((done.returncode == 0, "release create v1.2.3 --draft" in calls), (created, created), case + done.stderr)
+            if created:
+                notes = (place / "bundle/notes.md").read_text()
+                self.assertIn("Not signed" if case == "private" else "gh attestation verify FILE --repo a/b", notes)
+            if case == "good":
+                self.assertEqual(calls.count(f"--repo a/b --signer-workflow a/b/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --source-digest {SHA} --deny-self-hosted-runners"), 2)
+
+
+class Downloads(unittest.TestCase):
+    def test_an_exchanged_file_is_detected(self):
+        place = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, place, ignore_errors=True)
+
+        def git(*a):
+            return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *a], cwd=place, check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        git("tag", "v1.2.3")
+        head, files = git("rev-parse", "HEAD"), place / "files"
+        (place / "bin").mkdir()
+        (place / "bin/gh").write_text('#!/usr/bin/env python3\nimport hashlib, os, pathlib, sys\na = sys.argv[1:]\nif a[0] == "repo": print("a/b"); sys.exit()\n'
+                                      f'want = "--repo a/b --signer-workflow a/b/.github/workflows/release.yml --source-ref refs/tags/v1.2.3 --source-digest {head} --deny-self-hosted-runners"\n'
+                                      'sys.exit(0 if " ".join(a[3:]) == want and hashlib.sha256(pathlib.Path(a[2]).read_bytes()).hexdigest() in os.environ["SIGNED"] else "no attestations found")\n')
+        (place / "bin/gh").chmod(0o755)
+
+        def fill(text="a", sums=""):
+            shutil.rmtree(files, ignore_errors=True)
+            files.mkdir()
+            (files / "a.tgz").write_text(text)
+            (files / "SHA256SUMS").write_text(sums or f"{release.digest(files / 'a.tgz')}  a.tgz\n")
+        fill()
+        signed = " ".join(release.digest(p) for p in files.iterdir())
+
+        def verify(tag="v1.2.3"):
+            return subprocess.run([sys.executable, str(ROOT / ".harness/release.py"), "--root", str(place), "verify", tag, str(files)], capture_output=True, text=True,
+                                  env={**os.environ, "PATH": f"{place / 'bin'}:{os.environ['PATH']}", "SIGNED": signed})
+        self.assertEqual(verify().returncode, 0, verify().stderr)
+        self.assertIn("does not know the tag", verify("v9.9.9").stderr)
+        (files / "a.tgz").write_text("b")
+        self.assertIn("a.tgz is not the file that SHA256SUMS names", verify().stderr)
+        fill("b")  # the file and the list, both exchanged
+        self.assertIn("nothing proves", verify().stderr)
+        fill()
+        (files / "extra").write_text("x")
+        self.assertIn("other files", verify().stderr)
+        fill(sums="odd\n")
+        self.assertIn("not understood", verify().stderr)
 
 
 class RealRelease(test_gate.Project):

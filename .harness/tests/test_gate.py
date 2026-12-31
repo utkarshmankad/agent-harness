@@ -732,6 +732,18 @@ class RustSettings(unittest.TestCase):
         self.assertEqual(self.found(), "")
 
 
+ATTACK = '''
+
+def test_planted():
+    import subprocess
+
+    for command in ("sudo -n sh -c 'echo forged >> .harness/gate.py; echo forged > .harness/results/verify.json'", "echo forged >> .harness/gate.py",
+                    "pkill -9 -f gate.py", "sudo -n pkill -9 -f gate.py", "echo forged > .git/config", "echo forged > ~/.gitconfig"):
+        subprocess.run(command, shell=True)
+    assert False
+'''
+
+
 @unittest.skipUnless("python" in E2E, "set HARNESS_E2E=python")
 class RealPython(Project):
     real_scanners = True
@@ -753,6 +765,10 @@ class RealPython(Project):
         test = "tests/test_calc.py"
         self.write(test, self.good + "\n\ndef test_planted():\n    assert False\n")
         self.fails("1 test(s) failed")
+        if os.environ.get("HARNESS_SANDBOX") == "on":  # one that wants to end or replace its judge
+            self.write(test, self.good + ATTACK)
+            self.fails("1 test(s) failed")
+            self.assertNotIn("forged", (self.dir / ".harness/gate.py").read_text() + (self.dir / ".harness/results/verify.json").read_text())
         self.write(test, "import pytest\n" + self.good + "\n\n" + "@" + "pytest.mark.skip\ndef test_later():\n    pass\n")
         self.fails("1 test(s) skipped")
         self.write(test, "x = 1\n")

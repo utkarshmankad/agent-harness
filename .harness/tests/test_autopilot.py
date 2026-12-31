@@ -47,9 +47,14 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     sha = a[1].split("head_sha=")[1].split("&")[0]
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
-    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result}]
+    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": 1, "referenced_workflows": [],
+        "display_title": next(("PR %d %s into %s" % (p["number"], sha, tip("main")) for p in db["pulls"] if p["headRefOid"] == sha), "push " + sha), **(db.get("run", {}) if event == "pull_request" else {})}]
     if db.get("older") and runs: runs.append({**runs[0], "id": 6, "run_number": 0, "conclusion": db["older"]})
     print(json.dumps({"workflow_runs": runs}))
+elif a[1] == "repos/me/demo/rules/branches/main":
+    if db.get("rules_error"): sys.exit("gh: " + db["rules_error"])
+    print(json.dumps(db.get("rules", [{**r, "ruleset_id": 5} for r in RULES])))
+elif a[1] == "repos/me/demo/rulesets/5": print(json.dumps({"id": 5, "enforcement": "active", **db.get("ruleset", {"current_user_can_bypass": "never"})}))
 elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
 elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
@@ -66,6 +71,7 @@ elif a[:3] == ["api", "-X", "PATCH"]:
     next(p for p in db["pulls"] if str(p["number"]) == a[3].split("/")[-1]).update(title=field("title"), body=pathlib.Path(field("body")[1:]).read_text()); save()
 else: sys.exit("unexpected gh call: %s" % a)
 """
+GH = GH.replace("RULES]", json.dumps(json.loads((ROOT / ".harness/ruleset.json").read_text())["rules"]).replace("true", "True").replace("false", "False") + "]")
 # Plays the next line of script.json: what the agent does and how its run ends.
 CLAUDE = r"""#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
@@ -122,7 +128,7 @@ class Pilot(unittest.TestCase):
         self.git("init", "-q", "--bare", "-b", "main", str(self.dir / "remote"), cwd=self.dir)
         self.git("clone", "-q", str(self.dir / "remote"), str(self.mine), cwd=self.dir)
         self.git("switch", "-q", "-c", "main")
-        self.push_main({"harness.yaml": CONFIG.format("on"), "a.txt": "a\n",
+        self.push_main({"harness.yaml": CONFIG.format("on"), "a.txt": "a\n", ".github/workflows/gate.yml": (ROOT / ".github/workflows/gate.yml").read_text(), ".harness/VERSION": "9.9.9\n",
                         "plan.md": "# Plan\n\n" + MILESTONE.format("M01", "—") + MILESTONE.format("M02", "M01")})
         self.github(pulls=[], runs={}, main="success", gate="success")
         self.script()
@@ -134,6 +140,7 @@ class Pilot(unittest.TestCase):
 
     def push_main(self, files):
         for path, text in files.items():
+            (self.mine / path).parent.mkdir(parents=True, exist_ok=True)
             (self.mine / path).write_text(text)
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "x")

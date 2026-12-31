@@ -5,7 +5,8 @@
 #   Build    -> the files that would ship
 #   Smoke    -> installs exactly those files on another, clean machine and starts them
 #   Assemble -> checksums and notes
-#   Draft    -> the only job that may write. It runs nothing from this repository.
+#   Attest   -> GitHub signs which workflow, tag and commit the files come from. It runs nothing from this repository.
+#   Draft    -> checks that signature, and is the only job that may change the repository. It runs nothing from it either.
 name: Release
 on:
   push:
@@ -81,6 +82,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+          package-manager-cache: false
       - name: Build
         run: python3 -I .harness/release.py build "$TAG" "$FOLDER" "$RUNNER_TEMP/out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -142,14 +144,39 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  draft:
-    name: Draft release
+  attest:
+    name: Attest
     needs: [check, assemble]
     if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      id-token: write # proves to GitHub's signing service which workflow this is
+      attestations: write
+    outputs:
+      signed: ${{ steps.sign.outcome == 'success' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+          path: bundle
+      - name: Sign where the files come from
+        id: sign
+        # GitHub offers this for public repositories, and for private ones only with Enterprise Cloud.
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: bundle/files/*
+
+  draft:
+    name: Draft release
+    needs: [check, assemble, attest]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
       contents: write # only here. No checkout, so nothing from the repository can run.
+      attestations: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -160,11 +187,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           COMMIT: ${{ needs.check.outputs.commit }}
+          PRIVATE: ${{ github.event.repository.private }}
+          SIGNED: ${{ needs.attest.outputs.signed }}
         run: |
           cd bundle/files
           sha256sum --check --strict SHA256SUMS
           if [[ "$(gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha)" != "$COMMIT" ]]; then
             echo "The tag moved while the release was built. Nothing was created." >&2
+            exit 1
+          fi
+          if [[ "$SIGNED" == true ]]; then
+            for file in ./*; do
+              gh attestation verify "$file" --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/release.yml" \
+                --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --deny-self-hosted-runners
+            done
+            printf '\nGitHub signed where these files come from. To check a download, run: gh attestation verify FILE --repo %s\n' "$GH_REPO" >>../notes.md
+          elif [[ "$PRIVATE" == true ]]; then
+            printf '\nNot signed: GitHub offers that for private repositories only with Enterprise Cloud. SHA256SUMS shows damage, not who made the files.\n' >>../notes.md
+          else
+            echo "The files of a public repository were not signed. Nothing was created." >&2
             exit 1
           fi
           if answer="$(gh release view "$TAG" 2>&1)"; then
