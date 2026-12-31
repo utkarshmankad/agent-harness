@@ -58,6 +58,7 @@ class Redactor:
         self.known = [re.compile(spaced(form) + (r"(?:[\w+/-]?={1,2})?" if form in encoded else "")) for form in sorted(forms | encoded, key=len, reverse=True)]
 
     def clean(self, text: str) -> str:
+        text = common.COLOUR.sub("", text)
         for pattern in self.known:
             text = pattern.sub("[REDACTED]", text)
         return common.redact(text)

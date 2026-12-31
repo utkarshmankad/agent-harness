@@ -42,11 +42,12 @@ BREAK = r"(?:[ \t]{0,40}(?:\r?\n|\\{1,8}[nr])[ \t]{0,40})?"
 SPACE = r"[ \t]*(?:(?:\r?\n|\\{1,8}[nr])[ \t]+|\r?\n(?=[^\s#*>|-]\S{5,200}(?<!:)[ \t]*(?:\r?\n|\Z)))?"
 QUOTE = r"(?:\\{0,8}[\"'])"
 REST = r"[^\r\n]*"
-COLOUR = re.compile(r"\x1b\[[0-9;]{0,20}m")  # may stand between a name and its value
+# Colours and other codes for a terminal, also inside JSON. They may stand between a name and its value.
+COLOUR = re.compile(r"(?:\x1b|\\{1,8}(?:u001b|x1b|033))(?:\[[0-?]{0,40}[ -/]{0,4}[@-~]|\][^\x07\x1b\r\n]{0,200}(?:\x07|\x1b\\))", re.I)
 MORE = REST + r"(?:\r?\n" + REST + "){0,20}"  # when a quote is never closed
 # Where a token may begin. In JSON the n of \n stands right before it.
 START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrtbf]))"
-NAME = (r"(?:passw(?:or)?d|passphrase|secret|token|(?:api|access|private|account)[_-]?key|credentials?|[_-]pass(?![a-z])|[_-]pwd\b|\bpwd\b(?!=/)|_auth\b"
+NAME = (r"(?:passw(?:or)?d|passphrase|secret|token|(?:api|access|private|account)[_-]?key|credentials?|[_-]pass(?![a-z])|[_-]pwd\b|\bpwd\b(?!(?<=(?<![;\w])(?-i:PWD))=/)|_auth\b"
         r"|(?<=[\"'])auth(?=\\{0,8}[\"']))")
 TYPE = r"(?::[ \t]*&?(?:Optional\[)?(?:str|string|bytes|any|SecretStr)\]?(?:[ \t]*\|[ \t]*(?:None|null|undefined))?[ \t]*=)"
 IS = r"(?:" + QUOTE + r"?\]?[ \t]*(?:" + TYPE + r"|:=|===?|=>|[:=])" + SPACE + ")"
@@ -55,7 +56,7 @@ IS = r"(?:" + QUOTE + r"?\]?[ \t]*(?:" + TYPE + r"|:=|===?|=>|[:=])" + SPACE + "
 VALUE = (r"(?:(?:[bruf]{1,2}|[\w.]{1,60}\()?(?P<three>(?P<one>\\{0,8}[\"'])(?P=one){2})(?:.{0,4000}?(?P=three)" + REST + "|" + MORE + ")"
          r"|(?:[bruf]{1,2}|[\w.]{1,60}\()(?P<code>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=code)).){0,1000}?(?<!\\)(?P=code)" + REST + "|" + MORE + ")"
          r"|(?P<quote>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=quote)).){0,1000}?(?<!\\)(?P=quote)(?:(?=[\w+(]|[\"'][^\s,:;}\])])" + REST + ")?|" + REST + ")"
-         r"|\[[^\]\r\n]*\]?"  # a list
+         r"|\[(?:[^\]\r\n]|\](?![\s,;}\])]|\\{0,8}[\"']|\Z))*\]?"  # a list
          # A block of YAML: every line that is indented.
          r"|[|>][-+\d]{0,2}[ \t]*(?:\r?\n[ \t]+[^\r\n]*){1,50}"
          # A quote inside, but not the one that ends the string around it. It ends at a line break, also at one that is written as \n.
@@ -79,7 +80,7 @@ REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for
     (START + r"eyJ(?:[\w-]" + BREAK + r"){2,1000}\.(?:[\w-]" + BREAK + r")+(?:\.(?:[\w-]" + BREAK + ")*)?", 0, "[REDACTED]"),
     (r"(hooks\.slack\.com/)[\w/-]+", 1, r"\1[REDACTED]"),
     (r"://(?:[^:/@\s\"']{0,200}:[^\s\"]{1,500}|[^/@\s\"']{1,1000})@", 0, "://[REDACTED]@"),
-    (r"([?&](?:sig|signature|code)=)[^&\s\"']+", 1, r"\1[REDACTED]"),
+    (r"((?:[?&;]|\\{1,8}u0026)(?:x-(?:amz|goog)-)?(?:sig|signature|code)=)[^&\s\"'\\]+", 1, r"\1[REDACTED]"),
     (r"(--[a-z-]{0,30}" + NAME + r"[a-z-]{0,20}\s+)(?!-)" + VALUE, 1, r"\1[REDACTED]"),
     (r"(\blogin\s+\S{1,200}\s+password\s+)\S+", 1, r"\1[REDACTED]"),
     (r"(<[\w.:-]{0,60}" + NAME + r"[\w.-]{0,60}>)[^<]{1,4000}", 1, r"\1[REDACTED]"),
