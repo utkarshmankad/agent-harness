@@ -107,9 +107,9 @@ class Refused(Exception):
 
 
 class UsageLimit(Exception):
-    def __init__(self, until):
+    def __init__(self, until, counts):
         super().__init__("usage limit")
-        self.until = until
+        self.until, self.counts = until, counts
 
 
 class Blocked(Exception):
@@ -511,27 +511,28 @@ class Autopilot:
         script = self.show(base, self.config["reviewer"]) if self.config["reviewer"] else acceptance.CLAUDE
         if not script.strip():
             raise Blocked(f"harness.yaml names a reviewer that main does not have: {self.config['reviewer']}")
-        ask = acceptance.request(
-            name, milestone, "" if milestone else pull["title"], self.show(base, "docs/constitution.md"), self.show(base, "docs/design.md"),
+        ask, untitled = (acceptance.request(
+            name, milestone, title, self.show(base, "docs/constitution.md"), self.show(base, "docs/design.md"),
             "The gate passed on this change: format, lint, the author's tests, coverage and scans. It cannot know whether the change does "
-            "what the criteria ask.")
+            "what the criteria ask.") for title in ("" if milestone else pull["title"], ""))
         spec = acceptance.specification(sha, base, ask, own, script)
         with tempfile.TemporaryDirectory() as folder:
-            files = acceptance.specification(self.neutral_tree(sha, base, folder), base, ask, own, script)
+            files = acceptance.specification(self.neutral_tree(sha, base, folder), base, untitled, own, script)
         reviews = self.state.get("reviews", {})
         kept = reviews.get(str(number), {})
         if kept.get("for") != spec:
             if kept.get("files") == files and kept.get("accepted") is False:
-                kept = {**kept, "for": spec, "head": sha}  # the same files get no second opinion
+                kept = {**kept, "for": spec, "head": sha}  # the same files get no second opinion, whatever the author calls them
             else:
-                earlier = kept.get("why") or kept.get("earlier", "")
+                earlier = "\n\n".join(filter(None, [kept.get("earlier"), kept.get("why")]))[:60_000]
                 kept = {"for": spec, "files": files, "head": sha, "base": base, "tries": 0, "limits": 0, "earlier": earlier}
         if "accepted" in kept:
             return {**kept, "fresh": False}
         if kept["tries"] >= MAX_TRIES:
-            raise Blocked(f"PR #{number} could not be reviewed in {MAX_TRIES} tries. Merge it yourself, or run resume to try again")
+            raise Blocked(f"PR #{number} could not be reviewed in {MAX_TRIES} tries: {kept.get('last') or 'they were cut off'}. Merge it yourself, or run resume to try again")
         if kept["limits"] >= MAX_LIMITS:
             raise Blocked(f"a usage limit cut off the review of PR #{number} {MAX_LIMITS} times. Merge it yourself, or run resume to try again")
+        self.diff(base, sha)  # stops when it is too large to show
         kept["tries"] += 1  # before it starts, so that a crash counts too
         self.save(reviews={**dict(list(reviews.items())[-20:]), str(number): kept})
         need_test = bool(milestone) or not all(p.endswith(".md") for p in changed)
@@ -540,16 +541,17 @@ class Autopilot:
             why = self.review(number, sha, {"review.md": ask, "reviewer.sh": script, **({"earlier.md": kept["earlier"]} if kept["earlier"] else {})}, own, len(acceptance.criteria(milestone)), need_test, bool(milestone))
         except acceptance.Unclear as exc:
             self.log(f"PR #{number}: no usable review: {exc}")
+            kept["last"] = journal.clean(exc)[:300]
             self.save(wait_until=time.time() + ERROR_RETRY)
             return None
         except UsageLimit as exc:
             kept["tries"] -= 1
-            kept["limits"] += 1 if exc.until else 0
+            kept["limits"] += exc.counts  # without an end, and in the first turn, it can be the same limit as before
             until = exc.until or time.time() + LIMIT_RETRY
             self.save(wait_until=until)
             self.log(f"PR #{number}: usage limit reached during the review; continues after {time.strftime('%a %H:%M', time.localtime(until))}")
             return None
-        kept.update(accepted=not why, why=journal.clean(why)[:60_000])
+        kept.update(accepted=not why, earlier=kept["earlier"] if why else "", why=journal.clean(why)[:60_000])
         self.log(f"PR #{number}: " + (f"not accepted: {why.splitlines()[0]}" if why else "accepted: the review found nothing, and its test passes"))
         self.save()
         return {**kept, "fresh": True}
@@ -567,7 +569,7 @@ class Autopilot:
                 argv, end = box.session(["bash", "/work/task/reviewer.sh"], stored("claude-token", "sk-ant-oat", "the login for Claude"), self.registries())
                 outcome, detail = self.follow(f"review of PR #{number}", argv, self.dir, isolation.environment(), end, MAX_REVIEW, plain=True)
                 if outcome == "limit":
-                    raise UsageLimit(detail)
+                    raise UsageLimit(detail, bool(detail or turn))
                 if outcome == "error":
                     raise acceptance.Unclear(f"the reviewer stopped with an error: {detail}")
                 verdict, wrote = box.verdict()
@@ -627,10 +629,12 @@ class Autopilot:
 
     def diff(self, old: str, new: str) -> str:
         """All of a change, also of files that look binary, because anything left out could hide code."""
-        plain = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", old, new]
-        text = self.git(*plain, "--name-status") + "\n\n" + self.git(*plain, "--text") + "\n"
+        plain = ["git", "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", old, new]
+        parts = [subprocess.run([*plain, how], cwd=self.control, capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout for how in ("--name-status", "--text")]
+        text = b"\n\n".join(parts).decode(errors="replace").replace("\r", "\\r")  # not as a new line, which could look like Git's own
         if len(text) > MAX_DIFF:
-            raise acceptance.Unclear(f"the change is larger than {MAX_DIFF} characters")
+            raise Blocked(f"the change from {old[:12]} to {new[:12]} is too large to review: more than {MAX_DIFF} characters. Merge its pull request yourself, "
+                          "or make it smaller, then run resume")
         return text
 
     def try_test(self, number: int, sha: str, test: str) -> tuple:
@@ -667,8 +671,8 @@ class Autopilot:
             box.drop()
         if late.is_set():
             raise acceptance.Unclear(f"a test gave no answer in {MAX_TEST // 60} minutes")
-        if code == 125 or code < 0:  # Docker's own error
-            raise acceptance.Unclear("the container for a test did not run")
+        if code in (125, 137, 143) or code < 0:  # Docker's own error, or it was killed
+            raise acceptance.Unclear("the container for a test did not run, or was killed, for example because it needed too much memory")
         self.log(f"PR #{number}: a test {'with' if sha else 'without'} the change ended with {code}")
         return code, journal.ending(tail.decode(errors="replace"))
 
@@ -1249,7 +1253,7 @@ def main(argv: list) -> int:
             if task:
                 task.update(attempts=0, errors=0)
             pilot.save(blocked=None, wait_until=0, task=task, reviews={
-                n: r if r.get("accepted") else {"earlier": r.get("why") or r.get("earlier", "")} for n, r in pilot.state.get("reviews", {}).items()})
+                n: r if r.get("accepted") else {"earlier": "\n\n".join(filter(None, [r.get("earlier"), r.get("why")]))} for n, r in pilot.state.get("reviews", {}).items()})
             print("It continues within two minutes.")
         else:
             run(["launchctl", "bootout", f"gui/{os.getuid()}/{plist(pilot.key).stem}"], check=False)

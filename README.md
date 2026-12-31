@@ -130,7 +130,7 @@ The first session builds the container, which takes a few minutes and about 5 GB
 
 - It judges by the milestone, the constitution and the design on `main`. It gets the change as one commit, without the description, the ticked boxes or anything else the author says about it. Comments in the code it does see.
 - It can read and write files but run nothing, so the change cannot interfere with it. It has to write a test, unless only Markdown files changed. The autopilot runs that test in other new containers, with and without the change, and shows the reviewer the result before it decides. The test must pass with the change and, for a milestone, fail without it. If the test fails, nothing is merged, whatever the reviewer thinks.
-- The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review, and the next reviewer is told what the last one found. A rejection stays until the files change.
+- The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review, and the next reviewer is told what the last one found. A rejection stays until the files change. A change with more than 2 million characters is not reviewed and waits for you.
 - If the review rejects the change, the author gets the reasons and repairs it. After 4 attempts, or 3 reviews without a usable answer, the autopilot stops and asks you. If you think the review is wrong, merge the pull request yourself, or run `autopilot resume FOLDER` for another review.
 
 The review uses extra model usage for every pull request. It runs only with `auto_merge: on` and in the container.
