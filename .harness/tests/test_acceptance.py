@@ -61,6 +61,40 @@ class Acceptance(test_isolation.Flow):
         self.assertEqual(self.merged(), [])
         self.assertIn("not solved after 4 attempts", self.state["blocked"])
 
+    def test_a_rejection_stays_until_the_files_change(self):
+        """Another run of the gate, another description or an empty commit must not buy another opinion."""
+        ids, real = iter(range(10, 99)), autopilot.Autopilot.gate_run
+        no = review({**YES, "verdict": "reject", "findings": ["leaks a password"]})
+        for step in ({"branch": "feat/m01-x", "commit": False, "pull": "feat(m01): x\n\nnew words" + BODY}, {"branch": "feat/m01-x"}):
+            with self.subTest(step), mock.patch.object(autopilot.Autopilot, "gate_run", lambda *a, **k: (real(*a, **k)[0], next(ids))):
+                self.doCleanups()
+                self.setUp()
+                out = self.judged(work(), no, *[["did not accept your PR #1", step]] * 3)
+                self.assertEqual(out.count("the independent review starts"), 1)
+                self.assertIn("not solved after 4 attempts", self.state["blocked"])
+                self.assertEqual(self.merged(), [])
+
+    def test_the_next_reviewer_is_told_what_the_last_one_found(self):
+        look = f"if grep -q right b.txt; then cp ../task/earlier.md {self.dir}/seen; fi"
+        self.judged(work("wrong"), review(shell=look), ["did not accept your PR #1", {"branch": "feat/m01-x", "files": {"b.txt": "right"}}])
+        self.assertIn("own test fails with exit code 1", (self.dir / "seen").read_text())
+        self.assertEqual(self.merged(), [1])
+
+    def test_resume_asks_again_after_a_rejection(self):
+        self.on_main("docs/acceptance/m01.sh", f"test -e {self.dir}/registry\n")  # its cause is not the change
+        self.judged(work(), review(), ["did not accept your PR #1", {"says": "BLOCKED: it is not my fault"}])
+        (self.dir / "registry").touch()
+        with mock.patch.dict("os.environ", self.env), mock.patch("builtins.print"):
+            self.assertEqual(autopilot.main(["resume", str(self.mine)]), 0)
+        self.tick()
+        self.assertEqual(self.merged(), [1])
+
+    def test_an_interrupted_repair_still_has_the_reasons(self):
+        self.judged(work("wrong"), review(), ["did not accept your PR #1", {"limit": int(time.time()) + 3600}],
+                    ["You were interrupted", {"branch": "feat/m01-x", "shell": "cp ../task/review.txt seen.txt", "files": {"b.txt": "right"}}])
+        self.tick(again=True)
+        self.assertIn(RIGHT, self.git("show", "main:seen.txt", cwd=self.dir / "remote"))
+
     def test_the_reviewer_can_reject_although_its_test_passes(self):
         verdict = {"verdict": "reject", "criteria": MET, "findings": ["b.txt can be read by everybody"]}
         self.judged(work(), review(verdict), ["did not accept your PR #1", {"says": "BLOCKED: seen"}])
@@ -141,6 +175,38 @@ class Acceptance(test_isolation.Flow):
         self.assertIn("PR #1: no usable review", out)
         self.assertEqual(self.merged(), [])
 
+    def test_a_test_that_cannot_run_merges_nothing(self):
+        self.unusable(review(test="exit 125"), review(test="# " + "x" * 100_000 + "\n" + RIGHT), review(test=RIGHT + "\n# \0"))
+
+    def test_a_late_test_that_ends_well_merges_nothing(self):
+        real = test_isolation.LocalBox.session
+
+        def session(box, command, login, names):
+            def end():
+                (self.dir / "stop").touch()
+                time.sleep(1)
+            return real(box, command, login, names)[0], end if command[1] == "-c" else lambda: None
+        with mock.patch.object(autopilot, "MAX_TEST", 1), mock.patch.object(test_isolation.LocalBox, "session", session):
+            out = self.judged(work(), review(test=f"{RIGHT} || exit 1; until [ -e {self.dir}/stop ]; do sleep 0.1; done"))
+        self.assertIn("no usable review: a test gave no answer", out)
+        self.assertEqual(self.merged(), [])
+
+    def test_a_review_that_never_fits_into_the_limit_ends_with_the_owner(self):
+        self.judged(work(), review(limit=int(time.time()) + 3600))
+        for _ in range(6):
+            self.tick(again=True)
+        self.assertIn("usage limit", self.state["blocked"])
+
+    def test_it_needs_no_git_identity(self):
+        config = self.dir / "gitconfig"
+        config.write_text("[user]\nuseConfigOnly = true\n")
+        self.accepted_but_not_merged()
+        (self.home / "state.json").write_text(json.dumps({**self.state, "reviews": {}}))
+        self.agent_does(review(), STOP)
+        self.env = {k: v for k, v in self.env.items() if not k.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM="1")
+        self.assertIn("PR #1: accepted", self.tick())
+
     def test_a_usage_limit_during_the_review_waits_and_costs_no_try(self):
         out = self.judged(work(), review(limit=int(time.time()) + 3600))
         self.assertIn("usage limit reached", out)
@@ -175,6 +241,38 @@ class Acceptance(test_isolation.Flow):
         self.agent_does(review(error="asked again"), STOP)
         self.assertIn("no usable review", self.tick() + self.tick())
         self.assertEqual(self.merged(), [])
+
+    def test_everything_it_was_judged_by_is_part_of_the_result(self):
+        """Without moving the branch, so that only the one thing differs."""
+        self.accepted_but_not_merged()
+        with mock.patch.dict("os.environ", self.env):
+            pilot = autopilot.Autopilot(self.home.name)
+            pilot.choose_login()
+            pilot.config = gate.parse_config(pilot.show("origin/main", "harness.yaml"))
+            pull = {"number": 1, "title": "x", "headRefName": "feat/m01-x", "headRefOid": pilot.git("rev-parse", "origin/feat/m01-x")}
+            asked = []
+            pilot.review = lambda *a: asked.append(a) or ""
+            main, show = pilot.git("rev-parse", "origin/main"), pilot.show
+            pilot.accepted(pull, ["b.txt"])
+            self.assertEqual(asked, [])
+            other = pilot.git("commit-tree", "origin/main^{tree}", "-p", "origin/main", "-m", "x")
+            pilot.git("update-ref", "refs/remotes/origin/main", other)
+            pilot.accepted(pull, ["b.txt"])
+            self.assertEqual(len(asked), 1, "base")
+            pilot.git("update-ref", "refs/remotes/origin/main", main)
+            def differs(what):
+                before = len(asked)
+                pilot.accepted(pull, ["b.txt"])
+                self.assertEqual(len(asked), before + 1, what)
+            pilot.accepted(pull, ["b.txt"])  # back to the first state
+            changes = (("plan.md", "M01 works", "M01 flies"), ("docs/constitution.md", "", "LAW"), ("docs/design.md", "", "SHAPE"))
+            for path, old, new in changes:
+                pilot.show = lambda rev, p, path=path, old=old, new=new: (show(rev, p).replace(old, new) if old else new) if p == path else show(rev, p)
+                differs(path)
+                pilot.show = show
+                pilot.accepted(pull, ["b.txt"])
+            with mock.patch.object(acceptance, "CLAUDE", "another"):
+                differs("reviewer")
 
     def test_a_new_commit_needs_a_new_review(self):
         def commit():
@@ -228,7 +326,7 @@ class Acceptance(test_isolation.Flow):
         look = "cat ../task/review.md ../task/change.diff; git log --format=%an%s%b -1; git show HEAD:plan.md; ls ../task ../session"
         self.judged(work(), review(shell=f"({look}) > {self.dir}/seen 2>&1"))
         text = (self.dir / "seen").read_text()
-        for part in ("LAW", "SHAPE", "1. M01 works", "gate run 7", "the change to review", "+right"):
+        for part in ("LAW", "SHAPE", "1. M01 works", "The gate passed", "the change to review", "+right"):
             self.assertIn(part, text)
         for part in ("I AM SURE", "Status:** DONE", "[x] M01", "pull-request.md"):
             self.assertNotIn(part, text)

@@ -130,8 +130,8 @@ The first session builds the container, which takes a few minutes and about 5 GB
 
 - It judges by the milestone, the constitution and the design on `main`. It gets the change as one commit, without the description, the ticked boxes or anything else the author says about it. Comments in the code it does see.
 - It can read and write files but run nothing, so the change cannot interfere with it. It has to write a test, unless only Markdown files changed. The autopilot runs that test in other new containers, with and without the change, and shows the reviewer the result before it decides. The test must pass with the change and, for a milestone, fail without it. If the test fails, nothing is merged, whatever the reviewer thinks.
-- The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review.
-- If the review rejects the change, the author gets the reasons and repairs it. After 4 attempts, or 3 reviews without a usable answer, the autopilot stops and asks you.
+- The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review, and the next reviewer is told what the last one found. A rejection stays until the files change.
+- If the review rejects the change, the author gets the reasons and repairs it. After 4 attempts, or 3 reviews without a usable answer, the autopilot stops and asks you. If you think the review is wrong, merge the pull request yourself, or run `autopilot resume FOLDER` for another review.
 
 The review uses extra model usage for every pull request. It runs only with `auto_merge: on` and in the container.
 
@@ -153,7 +153,7 @@ The review uses extra model usage for every pull request. It runs only with `aut
 Every two minutes it does the first of these that applies:
 
 1. Continue work that was interrupted.
-2. With `auto_merge: on`, merge a pull request whose gate is green on its newest commit that is up to date with `main` and that the independent review accepted. If the gate is red, Claude repairs it.
+2. With `auto_merge: on`, merge a pull request whose gate is green on its newest commit, that is up to date with `main`, and that the independent review accepted. If the gate is red, Claude repairs it.
 3. Repair `main` when its gate is red, for example because of a new vulnerability. The gate also runs on `main` every night.
 4. Start the next milestone in a new Claude session.
 
@@ -164,7 +164,7 @@ Every two minutes it does the first of these that applies:
 **What still waits for you.** You get a notification, and `status` says why:
 
 - every green pull request when `auto_merge` is `off`
-- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`, `.gitattributes` the constitution and `docs/acceptance/`, or that change the plan or `docs/design.md`
+- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`, `.gitattributes`, the constitution and `docs/acceptance/`, or that change the plan or `docs/design.md`
 - with `isolation: none`, every green pull request, unless `acceptance` is `off`
 - a pull request that could not be reviewed
 - pull requests whose branch was ever aimed at a branch other than `main`

@@ -62,6 +62,7 @@ MAX_REVIEW = 2 * 60 * 60
 MAX_TEST = 30 * 60
 MAX_DIFF = 2_000_000
 MAX_TURNS = 4               # of the reviewer in one review: a test, then its verdict or a better test
+MAX_LIMITS = 5              # reviews of one change that a usage limit cut off
 MAX_TRIES = 3               # reviews without a usable answer, for one change
 MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
 MAX_LINE = 10_000_000
@@ -180,6 +181,11 @@ def notice(title: str, text: str) -> None:
     if shutil.which("osascript"):
         script = "on run a\ndisplay notification (item 1 of a) with title (item 2 of a)\nend run"
         run(["osascript", "-e", script, text[:200], title], check=False)
+
+
+def awake(argv: list) -> list:
+    """An idle Mac must not fall asleep halfway."""
+    return ["caffeinate", "-i", *argv] if shutil.which("caffeinate") else argv
 
 
 OWN_GROUP = False  # whether this program leads a process group with nothing in it but what it started itself
@@ -460,7 +466,7 @@ class Autopilot:
                     waiting = True
                     continue
                 else:
-                    result = self.accepted(pull, changed, run_id)
+                    result = self.accepted(pull, changed)
                     if result is None:
                         return False  # later
                     if result["fresh"]:
@@ -489,7 +495,7 @@ class Autopilot:
 
     # ------------------------------------------------------------------ independent acceptance
 
-    def accepted(self, pull: dict, changed: list, run_id: int) -> dict | None:
+    def accepted(self, pull: dict, changed: list) -> dict | None:
         """The result for exactly this commit, this main and these criteria. None when there is none yet: look again later."""
         number, branch, sha = pull["number"], pull["headRefName"], pull["headRefOid"]
         base, plan = self.git("rev-parse", "origin/main"), self.show("origin/main", "plan.md")
@@ -507,29 +513,38 @@ class Autopilot:
             raise Blocked(f"harness.yaml names a reviewer that main does not have: {self.config['reviewer']}")
         ask = acceptance.request(
             name, milestone, "" if milestone else pull["title"], self.show(base, "docs/constitution.md"), self.show(base, "docs/design.md"),
-            f"The gate run {run_id} passed on this change: format, lint, the author's tests, coverage and scans. It cannot know whether the change does "
+            "The gate passed on this change: format, lint, the author's tests, coverage and scans. It cannot know whether the change does "
             "what the criteria ask.")
         spec = acceptance.specification(sha, base, ask, own, script)
+        with tempfile.TemporaryDirectory() as folder:
+            files = acceptance.specification(self.neutral_tree(sha, base, folder), base, ask, own, script)
         reviews = self.state.get("reviews", {})
         kept = reviews.get(str(number), {})
         if kept.get("for") != spec:
-            kept = {"for": spec, "head": sha, "base": base, "tries": 0}
+            if kept.get("files") == files and kept.get("accepted") is False:
+                kept = {**kept, "for": spec, "head": sha}  # the same files get no second opinion
+            else:
+                earlier = kept.get("why") or kept.get("earlier", "")
+                kept = {"for": spec, "files": files, "head": sha, "base": base, "tries": 0, "limits": 0, "earlier": earlier}
         if "accepted" in kept:
             return {**kept, "fresh": False}
         if kept["tries"] >= MAX_TRIES:
             raise Blocked(f"PR #{number} could not be reviewed in {MAX_TRIES} tries. Merge it yourself, or run resume to try again")
+        if kept["limits"] >= MAX_LIMITS:
+            raise Blocked(f"a usage limit cut off the review of PR #{number} {MAX_LIMITS} times. Merge it yourself, or run resume to try again")
         kept["tries"] += 1  # before it starts, so that a crash counts too
         self.save(reviews={**dict(list(reviews.items())[-20:]), str(number): kept})
         need_test = bool(milestone) or not all(p.endswith(".md") for p in changed)
         self.log(f"PR #{number}: the independent review starts, for {sha[:12]} on main {base[:12]}")
         try:
-            why = self.review(number, sha, ask, own, script, len(acceptance.criteria(milestone)), need_test, bool(milestone))
+            why = self.review(number, sha, {"review.md": ask, "reviewer.sh": script, **({"earlier.md": kept["earlier"]} if kept["earlier"] else {})}, own, len(acceptance.criteria(milestone)), need_test, bool(milestone))
         except acceptance.Unclear as exc:
             self.log(f"PR #{number}: no usable review: {exc}")
             self.save(wait_until=time.time() + ERROR_RETRY)
             return None
         except UsageLimit as exc:
             kept["tries"] -= 1
+            kept["limits"] += 1 if exc.until else 0
             until = exc.until or time.time() + LIMIT_RETRY
             self.save(wait_until=until)
             self.log(f"PR #{number}: usage limit reached during the review; continues after {time.strftime('%a %H:%M', time.localtime(until))}")
@@ -539,13 +554,13 @@ class Autopilot:
         self.save()
         return {**kept, "fresh": True}
 
-    def review(self, number: int, sha: str, ask: str, own: dict, script: str, count: int, need_test: bool, proof: bool) -> str:
+    def review(self, number: int, sha: str, given: dict, own: dict, count: int, need_test: bool, proof: bool) -> str:
         """Why the change is not accepted. Empty when it is. The tests of the owner first: they cost nothing and need no opinion."""
         for path, test in own.items():
             code, output = self.try_test(number, sha, test)
             if code:
                 return f"{path}, a test of the owner, fails with exit code {code}.\n\nIts output ends with:\n{output}"
-        box, test, files = None, "", {"review.md": ask, "reviewer.sh": script, "request.md": acceptance.FIRST}
+        box, test, files = None, "", {**given, "request.md": acceptance.FIRST}
         try:
             for turn in range(MAX_TURNS):
                 box = self.new_box(sha, files, box)
@@ -589,8 +604,8 @@ class Autopilot:
         new = self.git("rev-parse", "origin/main")
         with tempfile.TemporaryDirectory() as folder:
             if sha:
-                tree = self.tree_with_plan(sha, self.git("rev-parse", "-q", "--verify", "origin/main:plan.md", check=False), folder)
-                new = self.git("commit-tree", tree, "-p", "origin/main", "-m", "the change to review")
+                tree = self.neutral_tree(sha, "origin/main", folder)
+                new = self.git("-c", "user.name=agent-harness", "-c", "user.email=agent-harness@localhost", "commit-tree", tree, "-p", "origin/main", "-m", "the change to review")
                 if "review.md" in files:
                     files = {**files, "change.diff": self.diff("origin/main", new)}
             self.git("update-ref", f"refs/remotes/origin/{ref}", new)
@@ -606,6 +621,10 @@ class Autopilot:
                 raise
         return box
 
+    def neutral_tree(self, sha: str, base: str, folder: str) -> str:
+        """The files of a change with the plan.md of main, because ticked boxes are what the author thinks of its work."""
+        return self.tree_with_plan(sha, self.git("rev-parse", "-q", "--verify", f"{base}:plan.md", check=False), folder)
+
     def diff(self, old: str, new: str) -> str:
         """All of a change, also of files that look binary, because anything left out could hide code."""
         plain = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", old, new]
@@ -620,11 +639,13 @@ class Autopilot:
         The test is an argument and not a file, so that the code it starts cannot rewrite the rest of it."""
         if len(test.encode()) > 100_000:  # Linux takes no longer argument
             raise acceptance.Unclear("a test is longer than 100 kB")
+        if "\0" in test:
+            raise acceptance.Unclear("a test is not plain text")
         box = self.new_box(sha, {})
         late, tail = threading.Event(), b""
         try:
             argv, end = box.session(["bash", "-c", test], "none", self.registries())
-            process = subprocess.Popen(argv, cwd=self.dir, env=isolation.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(awake(argv), cwd=self.dir, env=isolation.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
             def stop() -> None:
                 late.set()
@@ -687,6 +708,8 @@ class Autopilot:
         pull = self.newest_pull(task)
         if pull.get("state") == "CLOSED":
             raise Blocked(f"PR #{pull['number']} for {task['name']} was closed without merging")
+        if not task["interrupted"]:
+            task["files"] = self.__dict__.pop("files", {})  # kept, because each session gets a new task folder
         if self.boxed:
             self.prepare_box(task)
         if task["interrupted"]:
@@ -817,7 +840,7 @@ class Autopilot:
         with tempfile.TemporaryDirectory() as folder:
             bundle = Path(folder, "github")
             self.git("bundle", "create", "-q", bundle, "--remotes=origin")
-            new = self.box.prepare({"branch": task["branch"], "interrupted": task["interrupted"], "files": self.__dict__.pop("files", {}),
+            new = self.box.prepare({"branch": task["branch"], "interrupted": task["interrupted"], "files": task.get("files", {}),
                               "name": who[0] or "agent-harness", "email": who[1] or "agent-harness@localhost"}, bundle.read_bytes())
         self.box.forget_others()
         if new and task["started"]:
@@ -982,8 +1005,7 @@ class Autopilot:
 
     def follow(self, name: str, argv: list, folder: Path, env: dict, end, longest: int, plain: bool = False) -> tuple:
         """Run a program that reports events like Claude, and log them. `plain`: its exit code counts, not a last event."""
-        if shutil.which("caffeinate"):
-            argv = ["caffeinate", "-i", *argv]  # an idle Mac must not fall asleep halfway
+        argv = awake(argv)
         result, resets, limited, loose, long = None, None, False, "", False
         self.journal.write("agent.log", f"--- {name}")
         late = threading.Event()
@@ -1226,7 +1248,8 @@ def main(argv: list) -> int:
             task = pilot.state.get("task")
             if task:
                 task.update(attempts=0, errors=0)
-            pilot.save(blocked=None, wait_until=0, task=task, reviews={n: r for n, r in pilot.state.get("reviews", {}).items() if "accepted" in r})
+            pilot.save(blocked=None, wait_until=0, task=task, reviews={
+                n: r if r.get("accepted") else {"earlier": r.get("why") or r.get("earlier", "")} for n, r in pilot.state.get("reviews", {}).items()})
             print("It continues within two minutes.")
         else:
             run(["launchctl", "bootout", f"gui/{os.getuid()}/{plist(pilot.key).stem}"], check=False)

@@ -37,10 +37,13 @@ The same goes for what the test prints. Judge what the code does, not what names
 - Harmless: does it break anything that worked, or that the constitution or the design demands?
 
 **Step 1.** Write /work/task/acceptance.sh, your own test, for Bash. It is started in the folder of a fresh copy of the repository, in a new
-container that reaches only the package registries of this project's stacks, so it installs what it needs. It uses the product
+container that reaches only the package registries of this project's stacks, so it installs what it needs. There are python3 (with venv, but
+without pip), uv, node, npm, java, mvn, cargo, git, jq and curl. The test uses the product
 from the outside where that is possible, checks what the criteria ask and not how it is built, brings its own data, and prints
 what it sees. It ends with 0 only if the change is right.
 It runs with the change and without it. {proof} Leave it out only when the change has nothing but Markdown files.
+
+If there is a file /work/task/earlier.md, a review of an earlier version found what it says. Check that each point is repaired.
 
 **Step 2.** When you have seen the result, write /work/task/verdict.json, exactly in this form:
 {{"verdict": "accept" or "reject",
