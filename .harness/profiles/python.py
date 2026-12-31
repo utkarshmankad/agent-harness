@@ -270,7 +270,7 @@ def prepare(run: Run, label: str, folder: Path, lock: Path) -> tuple:
     if not errors:
         own, errors = install(run, label, folder, python, locked, lock)
     if not errors:
-        stamp.write_text(json.dumps({"files": wanted, "own": sorted(own)}), encoding="utf-8")
+        run.remember(stamp, json.dumps({"files": wanted, "own": sorted(own)}))
     return python, locked, errors
 
 

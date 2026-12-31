@@ -120,6 +120,7 @@ class Run:
         self.checks: list = []
         self.logs = root / ".harness" / "results"
         self.logs.mkdir(parents=True, exist_ok=True)
+        self.before: dict = {}  # the project's files before any of its code ran
         self.output = ""  # of the last command, not redacted: for reading results, never for printing
 
     def record(self, name: str, errors: list, note: str = "", warnings: list | None = None) -> bool:
@@ -144,6 +145,12 @@ class Run:
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         return out
+
+    def remember(self, place: Path, text: str) -> None:
+        """A note in a folder of the project, so that the next ./verify is quicker. Not in CI: code of the project ran there before,
+        and a link in its place would make the gate write to wherever that points."""
+        if not sandbox.wanted():
+            place.write_text(text, encoding="utf-8")
 
     def command(self, label: str, argv: list, cwd: Path, env: dict | None = None, out: Path | None = None, ours: bool = False) -> list:
         """Run a command, keep a redacted log, return errors.
@@ -186,6 +193,10 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> Non
     name = f"{label}: vulnerable dependencies"
     if not tool:
         run.record(name, errors, note)
+        return
+    changed = rewritten(run.root, run.before, "code of the project changed this file before it was scanned")
+    if changed:
+        run.record(name, changed)
         return
     out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
     out.unlink(missing_ok=True)
@@ -235,10 +246,10 @@ def fingerprint(root: Path) -> dict:
     return {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in repo_files(root)}
 
 
-def rewritten(root: Path, before: dict) -> list:
+def rewritten(root: Path, before: dict, why: str = "running the tests changed this file; they may not update what they expect") -> list:
     """Tests that update their own expected results always pass."""
     after = fingerprint(root)
-    return [f"{path}: running the tests changed this file; they may not update what they expect"
+    return [f"{path}: {why}"
             for path in sorted(before) if after.get(path) != before[path]]
 
 

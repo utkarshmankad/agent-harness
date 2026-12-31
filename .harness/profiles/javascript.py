@@ -144,7 +144,7 @@ def install(run: Run, label: str, folder: Path, typed: bool) -> list:
         errors = run.command(f"{label} install", ["npm", "ci", "--no-audit", "--no-fund"], folder)
         if errors:
             return errors
-        stamp.write_text(wanted, encoding="utf-8")
+        run.remember(stamp, wanted)
     needed = ["eslint", "vitest", "@vitest/coverage-v8", *(["typescript"] if typed else [])]
     missing = [p for p in needed if not (folder / "node_modules" / p / "package.json").is_file()]
     return [f"missing tools; run: npm install -D {' '.join(missing)}"] if missing else []

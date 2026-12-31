@@ -48,6 +48,33 @@ class Rules(unittest.TestCase):
         self.assertIn("a password is required", "\n".join(errors))
         self.assertFalse((self.dir / "ran").exists())
 
+    def test_the_gate_writes_nothing_where_code_of_the_project_could_put_a_link(self):
+        target, link = self.dir / "target", self.dir / "app/.harness-stamp"
+        target.write_text("real")
+        link.parent.mkdir()
+        link.symlink_to(target)
+        with mock.patch.dict(os.environ, {"HARNESS_SANDBOX": "on"}):
+            common.Run(self.dir).remember(link, "forged")
+        self.assertEqual(target.read_text(), "real")
+        for path in (ROOT / ".harness/profiles").glob("*.py"):  # the two that are left go to the gate's own folder
+            self.assertLessEqual(path.read_text(encoding="utf-8").count("write_text("), 1 if path.name in ("python.py", "rust.py") else 0, path)
+
+    def test_a_scan_of_files_that_were_changed_first_does_not_count(self):
+        """For example a build script that takes the vulnerable package out of the lock file until the scan is over."""
+        subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
+        (self.dir / "lock").write_text("bad 1.0")
+        (self.dir / "bin").mkdir()
+        (self.dir / "bin/trivy").write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && echo '{\"Results\": []}' > \"$2\"; shift; done\n")
+        (self.dir / "bin/trivy").chmod(0o755)
+        run = common.Run(self.dir)
+        run.before = common.fingerprint(self.dir)
+        with mock.patch.dict(os.environ, {"PATH": f"{self.dir}/bin:{os.environ['PATH']}"}), mock.patch("builtins.print"):
+            common.check_dependencies(run, "x", ["fs", "."], False)
+            (self.dir / "lock").write_text("good 2.0")
+            common.check_dependencies(run, "x", ["fs", "."], False)
+        self.assertEqual([c["ok"] for c in run.checks], [True, False], run.checks)
+        self.assertIn("changed this file before it was scanned", run.checks[1]["errors"][0])
+
     def test_an_administrator_cannot_be_shut_off(self):
         with mock.patch.dict(os.environ, {"HARNESS_SANDBOX": "on", "RUNNER_TEMP": str(self.dir)}), mock.patch("os.getuid", return_value=0):
             errors = common.Run(self.dir).command("x tests", ["true"], self.dir)

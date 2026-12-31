@@ -7,6 +7,7 @@ Used by the autopilot before every merge, and by /new-project. Whatever cannot b
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,9 +22,9 @@ class Unreachable(Exception):
     """GitHub gave no answer, which says nothing about the rules. Try again later."""
 
 
-def ask(path: str) -> tuple:
+def ask(path: str, login: dict) -> tuple:
     """(answer, reason why there is none)"""
-    done = subprocess.run(["gh", "api", path], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    done = subprocess.run(["gh", "api", path], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, **login})
     if done.returncode == 0:
         try:
             return json.loads(done.stdout), ""
@@ -40,9 +41,9 @@ def ask(path: str) -> tuple:
 def short_of(kind: str, wanted: dict, have: dict) -> str:
     """What one active rule lacks. Empty when it is at least as strict as the harness's own."""
     if kind == "pull_request":
-        for number in ("required_approving_review_count",):
-            if not isinstance(have.get(number), int) or have[number] < wanted[number]:
-                return "it asks for fewer approvals"
+        approvals = have.get("required_approving_review_count")
+        if not isinstance(approvals, int) or approvals < wanted["required_approving_review_count"]:
+            return "it asks for fewer approvals"
     if kind == "required_status_checks":
         if have.get("strict_required_status_checks_policy") is not True:
             return "a pull request may merge without the newest main"
@@ -53,9 +54,12 @@ def short_of(kind: str, wanted: dict, have: dict) -> str:
     return ""
 
 
-def weaknesses(repo: str) -> list:
-    """Why main is protected less than .harness/ruleset.json asks for. Empty when it is not."""
-    rules, reason = ask(f"repos/{repo}/rules/branches/main")  # only what is active now, whatever it is called
+def weaknesses(repo: str, login: dict | None = None) -> list:
+    """Why main is protected less than .harness/ruleset.json asks for. Empty when it is not.
+
+    'login' holds the variables of the login that will merge: whether the rules can be bypassed depends on who asks."""
+    login = login or {}
+    rules, reason = ask(f"repos/{repo}/rules/branches/main", login)  # only what is active now, whatever it is called
     if reason:
         return [reason]
     if not isinstance(rules, list):
@@ -65,7 +69,7 @@ def weaknesses(repo: str) -> list:
     def bypassed(rule: dict) -> bool:
         number = rule.get("ruleset_id")
         if number not in may_pass:
-            found = ask(f"repos/{repo}/rulesets/{number}")[0] if isinstance(number, int) else None
+            found = ask(f"repos/{repo}/rulesets/{number}", login)[0] if isinstance(number, int) else None
             may_pass[number] = not isinstance(found, dict) or found.get("current_user_can_bypass") != "never"
         return may_pass[number]
     missing = []

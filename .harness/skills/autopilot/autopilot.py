@@ -479,7 +479,7 @@ class Autopilot:
                 reason = self.unproven(number, sha)
                 if not reason:
                     try:
-                        weak = protection.weaknesses(self.repo)
+                        weak = protection.weaknesses(self.repo, LOGIN)
                     except protection.Unreachable as exc:
                         raise Stop(str(exc)) from exc
                     reason = weak and "main is not protected as the harness asks, so nothing merges by itself: " + "; ".join(weak)

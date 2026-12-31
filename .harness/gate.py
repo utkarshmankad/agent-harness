@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import HARNESS, NOT_PRODUCT, Run, git, owner_of, repo_files, scanner  # noqa: E402
+from common import HARNESS, NOT_PRODUCT, Run, fingerprint, git, owner_of, repo_files, scanner  # noqa: E402
 
 TIERS = ("light", "standard")
 
@@ -236,7 +236,7 @@ def check_actionlint(run: Run) -> tuple:
     if not tool or not list((run.root / ".github" / "workflows").glob("*.y*ml")):
         return errors, note
     paths = sorted((run.root / ".github" / "workflows").glob("*.y*ml"))
-    return run.command("actionlint", [tool, "-no-color", *map(str, paths)], run.root), ""
+    return run.command("actionlint", [tool, "-no-color", *map(str, paths)], run.root, ours=True), ""
 
 
 def check_secrets(run: Run) -> tuple:
@@ -252,7 +252,7 @@ def check_secrets(run: Run) -> tuple:
         return ["this Git cannot ignore .gitattributes, which can hide a secret; install Git 2.41 or newer"], ""
     return run.command("secrets", [tool, "git", "--redact", "--no-banner", "--ignore-gitleaks-allow",
                                    "--log-opts=--all --full-history --text -m", "."], run.root,
-                       {"GIT_ATTR_SOURCE": empty}), "whole history"
+                       {"GIT_ATTR_SOURCE": empty}, ours=True), "whole history"
 
 
 def check_exceptions(root: Path, today: date) -> list:
@@ -555,6 +555,7 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
         guards(run, cfg, files)
     ready = modules_with_code(cfg, files)
     if not only_guards:
+        run.before = fingerprint(root)
         for name in [only] if only else cfg["modules"]:
             if name in ready:
                 PROFILES[cfg["modules"][name]].check(run, name, root / name, cfg)

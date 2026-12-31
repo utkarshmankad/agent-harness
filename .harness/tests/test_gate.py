@@ -768,7 +768,8 @@ class RealPython(Project):
         if os.environ.get("HARNESS_SANDBOX") == "on":  # one that wants to end or replace its judge
             self.write(test, self.good + ATTACK)
             self.fails("1 test(s) failed")
-            self.assertNotIn("forged", (self.dir / ".harness/gate.py").read_text() + (self.dir / ".harness/results/verify.json").read_text())
+            self.assertNotIn("forged", (self.dir / ".harness/gate.py").read_text())
+            self.assertIs(json.loads((self.dir / ".harness/results/verify.json").read_text())["ok"], False)
         self.write(test, "import pytest\n" + self.good + "\n\n" + "@" + "pytest.mark.skip\ndef test_later():\n    pass\n")
         self.fails("1 test(s) skipped")
         self.write(test, "x = 1\n")
