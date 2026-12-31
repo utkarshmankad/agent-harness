@@ -56,6 +56,11 @@ SECRETS = {
     "option": f"mysql --password {MARK}x --host db",
     "password with a quote in it": json.dumps({"password": f'{MARK}"{MARK}'}),
     "password with a quote in it, in JSON in JSON": json.dumps(json.dumps({"password": f'{MARK}"{MARK}'})),
+    "password as bytes": f"password=b'{MARK} {MARK}'",
+    "password in a call": f"password=SecretStr('{MARK} {MARK}')",
+    "password with a quote inside": f"password=abc'{MARK}",
+    "header as bytes": f"{{'Authorization': b'Basic {MARK}Zm9v'}}",
+    "long quoted password": f'password="{MARK * 200} {MARK}"',
     "digest header": f'Authorization: Digest username="x", response="{MARK}"',
     "token at the start of a line in JSON": json.dumps({"t": f"first\n{GH}"}),
     "address with login": f"postgres://admin:{MARK}@" + "db.example/x",
@@ -100,6 +105,10 @@ class Redaction(unittest.TestCase):
                      "commit 3f786850e387550fdab836ed7e6dc881de23001b", "see https://github.com/me/demo/pull/3", "branch fix/password-reset",
                      "VERIFIED: 10/10 checks passed at 1234567", "npm run build", "session 6cd741da-4466-44db-b313-1097eccab8e6", "git" + "@example.com:src/a.py"):
             self.assertEqual(journal.Redactor().clean(text), text)
+
+    def test_what_follows_a_secret_stays_readable(self):
+        text = json.dumps({"a": f"password={MARK}", "b": "stays", "token": MARK, "c": "stays too"})
+        self.assertEqual(journal.Redactor().clean(text), text.replace(MARK, "[REDACTED]").replace('"token": "[REDACTED]"', '"token": [REDACTED]'))
 
     def test_short_or_harmless_variables_are_not_taken_for_secrets(self):
         with mock.patch.dict(os.environ, {"MY_TOKEN": "on", "EDITOR": "nano-editor", "API_KEY_FILE": "/etc/keys/file"}, clear=True):
@@ -345,7 +354,9 @@ class WholeAutopilot(test_autopilot.Pilot):
 
     def test_the_cut_off_beginning_of_a_long_error_is_not_shown(self):
         key = "\n".join([MARK * 7] * 50)
-        for text in (f"-----BEGIN {PEM}\n{key}\n" + "x" * 1_000 + " \n" * 6_000, f"-----BEGIN {PEM}\n{key}\n" + "-----END " + PEM + "\n" + "\n" * 18_000):
+        for size in (19_990, 20_010, 20_040, 21_000):  # the text is cut before, in and after the line that says what it is
+            text = f"-----BEGIN {PEM}\n{key}\n"
+            text += " \n" * ((size - len(text)) // 2)
             self.script({"dies": text})
             done = self.round()
             self.assertIn("stopped with an error", done.stdout)
