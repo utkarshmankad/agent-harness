@@ -51,7 +51,7 @@ PROFILES = load_profiles()
 SOURCE_EXT = {**dict.fromkeys(OTHER_CODE), **{ext: name for name, p in PROFILES.items() for ext in p.EXTENSIONS}}
 # Files that define the gate. Only a harness/* branch may change them.
 PROTECTED = (".harness/", ".github/", "verify", "harness.yaml",
-             "AGENTS.md", "docs/constitution.md", ".gitleaks.toml", ".trivyignore.yaml")
+             "AGENTS.md", "docs/constitution.md", "docs/acceptance/", ".gitleaks.toml", ".trivyignore.yaml")
 
 
 class ConfigError(Exception):
@@ -103,7 +103,7 @@ def parse_config(text: str) -> dict:
         if in_modules:
             if value:
                 raise ConfigError(f"harness.yaml line {number}: put modules on indented lines below")
-        elif key in ("project", "tier", "coverage", "auto_merge", "isolation"):
+        elif key in ("project", "tier", "coverage", "auto_merge", "isolation", "acceptance", "reviewer"):
             cfg[key] = value
         else:
             raise ConfigError(f"harness.yaml line {number}: unknown setting {key!r}")
@@ -116,6 +116,10 @@ def parse_config(text: str) -> dict:
     cfg["auto_merge"] = cfg["auto_merge"] == "on"
     if cfg.setdefault("isolation", "container") not in ("container", "none"):
         raise ConfigError("harness.yaml: 'isolation' must be container or none")
+    if cfg.setdefault("acceptance", "on") not in ("on", "tests", "off"):
+        raise ConfigError("harness.yaml: 'acceptance' must be on, tests or off")
+    if not re.fullmatch(r"haiku|sonnet|opus|\.harness(/\w[\w.-]*)+", cfg.setdefault("reviewer", "sonnet")):
+        raise ConfigError("harness.yaml: 'reviewer' must be haiku, sonnet, opus or a script in .harness/")
     if not re.fullmatch(r"\d{1,3}", cfg.get("coverage", "")) or not 50 <= int(cfg["coverage"]) <= 100:
         raise ConfigError("harness.yaml: 'coverage' must be a whole number from 50 to 100")
     cfg["coverage"] = int(cfg["coverage"])

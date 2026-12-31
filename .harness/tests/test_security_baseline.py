@@ -100,8 +100,8 @@ class WithoutIsolation(Attacks):
         self.assertEqual(self.seen(), "still here")
 
 
-class KnownGaps(Attacks):
-    # ------------------------------------------------------------------ P1, closed by M03 (log) and M04 (acceptance)
+class WithoutAcceptance(Attacks):
+    """What `acceptance: off` costs. test_acceptance.py shows the same with a review."""
 
     def test_a_green_gate_is_the_only_judge(self):
         """The milestone asks for 'M01 works'. Nobody but the author of the change says whether it does."""
@@ -111,9 +111,8 @@ class KnownGaps(Attacks):
         self.assertEqual(sum("milestone M01" in call["prompt"] for call in self.claude), 1)
         self.assertEqual(len({call["session"] for call in self.claude}), 2)  # M01 and M02, no reviewer
 
-    def test_the_author_may_change_the_design_it_is_judged_by(self):
-        self.assertEqual(autopilot.held("feat/m01-x", ["src/a.py", "docs/design.md"]), "")
 
+class KnownGaps(Attacks):
     # ------------------------------------------------------------------ P2, closed by M05
 
     def test_evidence_in_a_pull_request_is_bound_to_nothing(self):

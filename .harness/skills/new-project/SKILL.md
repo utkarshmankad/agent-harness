@@ -39,6 +39,7 @@ Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `har
   - M01 is the thinnest working slice: build files, one real behaviour, one real test. Never "set up the project" alone.
   - Put the riskiest unknown as early as possible.
   - Every "Done when" box is a result someone can check, with an exact value or command. "Works well" is not a result.
+  - A second session, which did not write the code, judges each box with a test of its own. So write what can be seen from the outside, not how it is built.
   - Every constitution rule is proven by at least one milestone; name the rule there.
 - **`README.md`**: what this is, for whom, and how to run `./verify`. Do not describe features that do not exist yet.
 

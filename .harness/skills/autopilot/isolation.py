@@ -162,8 +162,8 @@ class Box:
         self.exchange("prepare", order, bundle)
         return new
 
-    def session(self, claude: list, login: str, names: list) -> tuple:
-        """(command that runs Claude in the container, function that ends it with everything it started)"""
+    def session(self, command: list, login: str, names: list) -> tuple:
+        """(what runs the command in the container, function that ends it with everything it started)"""
         docker("network", "create", "--internal", "--label", self.label, "-o",
                "com.docker.network.bridge.gateway_mode_ipv4=isolated", self.name)
         docker("network", "create", "--label", self.label, f"{self.name}-out")  # the proxy shares its way out with nobody
@@ -185,7 +185,7 @@ class Box:
         }
         variables = [part for item in settings.items() for part in ("-e", "=".join(item))]
         argv = ["docker", "run", *self.limits(), "--name", f"{self.name}-agent", "--network", self.name, "-v", f"{self.name}:/work",
-                "-w", "/work/repo", *variables, self.image, *claude, "--plugin-dir", "/opt/superpowers"]
+                "-w", "/work/repo", *variables, self.image, *command]
         return argv, self.sweep
 
     def collect(self, order: dict) -> tuple:
@@ -197,6 +197,19 @@ class Box:
             return {"branch": str(said["branch"]), "sha": str(said["sha"]), "new": said["new"] is True, "pull": str(said["pull"])}, bundle
         except (ValueError, KeyError, TypeError) as exc:
             raise Unavailable("the container's answer cannot be read") from exc
+
+    def verdict(self) -> tuple:
+        """(verdict, test) as the reviewer wrote them. Empty when it did not."""
+        try:
+            said = json.loads(self.exchange("verdict", {}))
+            return str(said["verdict.json"]), str(said["acceptance.sh"])
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise Unavailable("the container's answer cannot be read") from exc
+
+    def drop(self) -> None:
+        """End everything and remove the storage of this one task."""
+        self.sweep()
+        docker("volume", "rm", self.name, check=False)
 
     def sweep(self) -> None:
         """End everything that runs for this project, also what an earlier, killed autopilot left. Keeps the storage."""
