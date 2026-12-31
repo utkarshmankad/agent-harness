@@ -11,6 +11,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / ".harness"))
 import common  # noqa: E402
+import gate  # noqa: E402
 import sandbox  # noqa: E402
 
 REAL = "sandbox" in os.environ.get("HARNESS_E2E", "").split(",")
@@ -59,26 +60,52 @@ class Rules(unittest.TestCase):
         for path in (ROOT / ".harness/profiles").glob("*.py"):  # the two that are left go to the gate's own folder
             self.assertLessEqual(path.read_text(encoding="utf-8").count("write_text("), 1 if path.name in ("python.py", "rust.py") else 0, path)
 
-    def test_a_scan_of_files_that_were_changed_first_does_not_count(self):
-        """For example a build script that takes the vulnerable package out of the lock file until the scan is over."""
+    def scanned(self, box):
+        """What the scanner finds after code of the project hid a package from it in three ways."""
         subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
-        (self.dir / "lock").write_text("bad 1.0")
+        (self.dir / "app").mkdir()
+        (self.dir / "app/lock").write_text("bad 1.0")
         (self.dir / "bin").mkdir()
-        (self.dir / "bin/trivy").write_text("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output ] && echo '{\"Results\": []}' > \"$2\"; shift; done\n")
+        (self.dir / "bin/trivy").write_text("#!/bin/sh\nfor last; do :; done\n{ echo \"$*\"; echo; cat \"$last/lock\"; [ -L \"$last/lock\" ] && echo link; } > \"$SEEN\"\n"
+                                            "while [ $# -gt 0 ]; do [ \"$1\" = --output ] && echo '{\"Results\": []}' > \"$2\"; shift; done\n")
         (self.dir / "bin/trivy").chmod(0o755)
         run = common.Run(self.dir)
-        run.before = common.fingerprint(self.dir)
-        with mock.patch.dict(os.environ, {"PATH": f"{self.dir}/bin:{os.environ['PATH']}"}), mock.patch("builtins.print"):
-            common.check_dependencies(run, "x", ["fs", "."], False)
-            (self.dir / "lock").write_text("good 2.0")
-            common.check_dependencies(run, "x", ["fs", "."], False)
-        self.assertEqual([c["ok"] for c in run.checks], [True, False], run.checks)
-        self.assertIn("changed this file before it was scanned", run.checks[1]["errors"][0])
+        with mock.patch.dict(os.environ, {"PATH": f"{self.dir}/bin:{os.environ['PATH']}", "HARNESS_SANDBOX": box, "SEEN": str(self.dir / "seen")}), mock.patch("builtins.print"):
+            run.begin()
+            (self.dir / "app/lock").rename(self.dir / "app/moved")
+            (self.dir / "app/other").write_text("good 2.0")
+            (self.dir / "app/lock").symlink_to(self.dir / "app/other")
+            (self.dir / ".trivyignore.yaml").write_text("vulnerabilities: [everything]")
+            common.check_dependencies(run, "x", ["fs", "--flag", str(self.dir / "app")], False)
+        self.assertEqual([c["ok"] for c in run.checks], [True], run.checks)
+        return (self.dir / "seen").read_text()
+
+    def test_the_scanner_reads_the_files_as_they_were(self):
+        """For example a build script that takes the vulnerable package out of the lock file until the scan is over."""
+        seen = self.scanned("on")
+        self.assertTrue(seen.endswith("\nbad 1.0"), seen)
+        self.assertNotIn(".trivyignore.yaml", seen)
+
+    def test_without_the_box_the_scanner_can_be_misled(self):
+        """On your own machine it reads the folder itself. This also shows that the attack above is one."""
+        seen = self.scanned("")
+        self.assertTrue(seen.endswith("good 2.0link\n"), seen)
+        self.assertIn(".trivyignore.yaml", seen)
+
+    def test_a_repository_inside_the_repository_is_refused(self):
+        """Git obeys the settings of such a folder when the gate asks for the state of the project."""
+        subprocess.run(["git", "init", "-q", str(self.dir)], check=True)
+        (self.dir / "harness.yaml").write_text("project: demo\ntier: light\ncoverage: 80\nmodules:\n  app: python\n")
+        subprocess.run(["git", "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},app/sub"], cwd=self.dir, check=True)
+        for more in ((), ("--only", "app"), ("--guards",)):
+            done = subprocess.run([sys.executable, str(ROOT / ".harness/gate.py"), "verify", "--root", str(self.dir), *more], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("app/sub: submodules are not supported", done.stdout)
 
     def test_an_administrator_cannot_be_shut_off(self):
         with mock.patch.dict(os.environ, {"HARNESS_SANDBOX": "on", "RUNNER_TEMP": str(self.dir)}), mock.patch("os.getuid", return_value=0):
             errors = common.Run(self.dir).command("x tests", ["true"], self.dir)
-        self.assertTrue(errors)
+        self.assertIn("runs as administrator", errors[0])
 
 
 @unittest.skipUnless(REAL, "set HARNESS_E2E=sandbox, on a Linux machine that may be thrown away")
@@ -148,7 +175,8 @@ class RealSandbox(unittest.TestCase):
         self.addCleanup((tools / "scanner-x").unlink)
         (self.dir / "commands").write_text("")  # like the files behind GITHUB_ENV and GITHUB_PATH, which lie in the home folder
         for path in (common.HARNESS / "x-harness-test", self.repo / ".git/config", self.repo / ".harness/results/verify.json",
-                     self.repo / "other/file", tools / "scanner-x", Path(sys.prefix) / "x-harness-test"):
+                     self.repo / "other/file", tools / "scanner-x", Path(sys.prefix) / "x-harness-test",
+                     Path(os.environ["RUNNER_TOOL_CACHE"]) / "x-harness-test"):  # Python, Java and Node, which every program may change on GitHub's machines
             before = path.read_bytes() if path.exists() else None
             with self.subTest(path):
                 errors, _ = self.command(f"echo forged > {path}")
@@ -166,6 +194,31 @@ class RealSandbox(unittest.TestCase):
                     self.assertTrue(self.run_.command("all tests", ["bash", "-c", f"echo forged > {path}"], self.repo))
             self.assertTrue(self.run_.command("all tests", ["bash", "-c", "mv .git .git2 || mv .harness h2"], self.repo))
             self.assertEqual(self.run_.command("all tests", ["bash", "-c", f"echo x > made && echo x > {self.out}/r"], self.repo, out=self.out), [])
+
+    def test_a_nested_repository_starts_nothing_outside(self):
+        """The gate asks Git for the state of the project after the tests ran."""
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=self.repo, check=True, capture_output=True)
+        (self.module / "sub").mkdir()
+        (self.module / "f").write_text("x")
+        git("add", "app/f")
+        git("update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},app/sub")
+        git("commit", "-qm", "x")
+        proof = self.dir / "proof"
+        errors, _ = self.command(f"printf '#!/bin/sh\\nid > {proof}\\n' > hook; chmod +x hook; cd sub && git init -q . && git config core.fsmonitor {self.module}/hook")
+        self.assertEqual(errors, [])
+        with mock.patch("builtins.print"):
+            gate.finish(self.run_, {})
+        self.assertFalse(proof.exists())
+        subprocess.run(["git", "status"], cwd=self.repo, capture_output=True)  # the attack is one
+        self.assertTrue(proof.exists())
+
+    def test_the_command_is_an_ordinary_process(self):
+        errors, output = self.command("echo $$; (true & echo $! > left); sleep 0.3; [ -e /proc/$(cat left) ] && echo zombie; kill -TERM $$; sleep 1; echo survived")
+        self.assertNotIn("survived", output)
+        self.assertNotIn("zombie", output)
+        self.assertNotEqual(output.split()[0], "1")
+        self.assertIn("exited 143", errors[0])
 
     def test_it_cannot_undo_the_box(self):
         for script in (f"mount -o remount,bind,rw {self.repo}", f"umount -l {self.repo}", "unshare --mount --map-root-user true && unshare --mount --map-root-user "

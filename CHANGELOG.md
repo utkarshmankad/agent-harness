@@ -14,7 +14,8 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 **Before you update:**
 - On GitHub's free plan, a private repository has no rules for `main`, so the autopilot no longer merges there. Make it public, upgrade the plan, or merge by hand.
 - To let the autopilot merge, the project's own `gate.yml` must have this version. Copy it together with `.harness/`.
-- Tests that start Docker containers, use `sudo` or write to other folders of the repository fail in CI.
+- Tests that start Docker containers, use `sudo` or write outside the folder of their module fail in CI.
+- Git submodules are refused, everywhere. Nothing in them was ever checked.
 
 ## 3.2.0
 

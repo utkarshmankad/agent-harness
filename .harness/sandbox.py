@@ -113,9 +113,16 @@ def close(order: dict) -> None:
     subprocess.run(["umount", "-R", "-l", "/mnt"], check=True)
 
 
-def main() -> None:
+def main() -> int:
+    """Stays as process 1, so that the command is an ordinary process, and what it leaves behind is cleaned up. It all ends with this one."""
     order = json.load(sys.stdin)
     close(order)
+    child = os.fork()
+    if child:
+        while True:
+            ended, status = os.wait()
+            if ended == child:
+                return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
     os.chdir(order["cwd"])
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     os.execv("/usr/bin/setpriv", ["setpriv", f"--reuid={order['uid']}", f"--regid={NOBODY}", "--clear-groups", "--no-new-privs", "--inh-caps=-all",
@@ -123,4 +130,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

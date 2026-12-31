@@ -7,7 +7,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from common import (Run, check_dependencies, closing, fingerprint, git, judge_coverage, judge_tests, line_at, never_ran, owned_files,
+from common import (Run, check_dependencies, closing, git, judge_coverage, judge_tests, line_at, never_ran, owned_files,
                     repo_files, rewritten, scanner)
 
 EXTENSIONS = (".rs",)
@@ -435,7 +435,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     errors = errors or built_with(run, f"{label} test settings", ["cargo", "check", "--profile", "test", "--all-targets", *everything], folder, packages, {
         "overflow_checks": "overflow-checks must stay on in [profile.dev] and [profile.test]",
         "debug_assertions": "debug-assertions must stay on in [profile.dev] and [profile.test]"})
-    before = fingerprint(run.root)
+    before = run.before
     errors += run.command(f"{label} tests", argv, folder, out=lcov.parent)
     output = run.output
     errors += test_release(run, label, folder, everything, packages)

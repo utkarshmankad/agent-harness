@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import HARNESS, NOT_PRODUCT, Run, fingerprint, git, owner_of, repo_files, scanner  # noqa: E402
+from common import HARNESS, NOT_PRODUCT, Run, git, owner_of, repo_files, scanner  # noqa: E402
 
 TIERS = ("light", "standard")
 
@@ -550,12 +550,16 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
         run.record("harness.yaml", [str(exc)])
         return finish(run, {}, scope)
     run.record("harness.yaml", [], f"{cfg['project']}, {cfg['tier']}")
+    nested = [row.split("\t")[1] for row in git(root, "ls-files", "-s", "-z").split("\0") if row.startswith("160000 ")]
+    if nested:  # nothing in it would be checked, and Git obeys the settings inside, which could start a program here
+        run.record("no repository inside the repository", [f"{path}: submodules are not supported; use a package instead" for path in nested])
+        return finish(run, cfg, scope)
     files = repo_files(root)
     if not only:
         guards(run, cfg, files)
     ready = modules_with_code(cfg, files)
     if not only_guards:
-        run.before = fingerprint(root)
+        run.begin()
         for name in [only] if only else cfg["modules"]:
             if name in ready:
                 PROFILES[cfg["modules"][name]].check(run, name, root / name, cfg)
@@ -593,7 +597,7 @@ def finish(run: Run, cfg: dict, scope: str = "") -> int:
         commit = git(run.root, "rev-parse", "HEAD").strip()
     except subprocess.CalledProcessError:
         commit = None
-    result = {"ok": ok, "commit": commit, "uncommitted_changes": bool(git(run.root, "status", "--porcelain").strip()),
+    result = {"ok": ok, "commit": commit, "uncommitted_changes": bool(git(run.root, "status", "--porcelain", "--ignore-submodules=all").strip()),
               "tier": cfg.get("tier"), "scope": scope or "everything", "gate_version": (HARNESS / "VERSION").read_text().strip(),
               "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": run.checks}
     (run.logs / "verify.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

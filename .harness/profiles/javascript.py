@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran,
+from common import (HARNESS, Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran,
                     owned_files, read_junit, rewritten)
 
 TYPESCRIPT = (".ts", ".tsx", ".mts", ".cts")
@@ -189,7 +189,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
 
     out = run.fresh_dir(f"{label} reports")
     junit, places, summary = out / "junit.xml", out / "tests.json", out / "coverage-summary.json"
-    before = fingerprint(run.root)
+    before = run.before
     errors = run.command(f"{label} tests", [
         str(tools / "vitest"), "run", "--reporter=default", "--reporter=junit", f"--outputFile.junit={junit}",
         "--reporter=json", f"--outputFile.json={places}", "--includeTaskLocation", "--retry=0",

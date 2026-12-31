@@ -35,6 +35,8 @@ def changed(kind, **parameters):
 WEAK = {
     "no rules at all, or all of them switched off": [],
     "no answer that makes sense": {"message": "odd"},
+    "null": None,
+    "a pull request rule that says nothing": changed("pull_request", required_approving_review_count=None),
     "nobody has to open a pull request": without("pull_request"),
     "main may be deleted": without("deletion"),
     "main may be rewritten": without("non_fast_forward"),

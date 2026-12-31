@@ -7,7 +7,8 @@ import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran,
+import sandbox
+from common import (HARNESS, Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran,
                     owned_files, read_junit, rewritten, scanner)
 
 EXTENSIONS = (".java",)
@@ -24,6 +25,13 @@ SPOTBUGS_SETTINGS = {"effort": {"max"}, "threshold": {"low", "medium", "default"
 TOKEN = re.compile(r'"""(?:\\.|.)*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'|//[^\n]*|/\*.*?\*/', re.S)
 TESTS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate"}
 ANNOTATIONS = r"(?:@(?!interface\b)[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*|public\s+)*"
+
+
+SCAN = ["fs", "--skip-dirs", "**/target"]
+# Compiles, and copies the descriptions of all packages that this needed to a folder that the scanner can read.
+COLLECT = """"$0" "$@" || exit 1
+cd ~/.m2/repository 2>/dev/null || exit 0
+mkdir -p "$KEEP/.m2/repository" && find . -name '*.pom' -type f -exec cp --parents -t "$KEEP/.m2/repository" {} +"""
 
 
 def layout(path: str, shown: str) -> list:
@@ -204,7 +212,15 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     own_jacoco = "jacoco-maven-plugin" in (folder / "pom.xml").read_text(encoding="utf-8")
     goals = ["clean", "verify"] if own_jacoco else [
         "clean", f"{JACOCO}:prepare-agent", "verify", f"{JACOCO}:report"]
-    before = fingerprint(run.root)
+    before = run.before
+    if sandbox.wanted():
+        # Before the tests can run: what Maven downloads stays in the box, and the scanner needs the descriptions of the packages.
+        home = run.fresh_dir(f"{label} home")
+        errors = run.command(f"{label} packages", ["bash", "-c", COLLECT, maven, "-B", "-ntp", "test-compile"], folder, {"KEEP": str(home)}, home)
+        if errors:
+            run.record(f"{label}: vulnerable dependencies", errors)
+        else:
+            check_dependencies(run, label, SCAN + [str(folder)], False, home)
     errors = run.command(f"{label} build", [maven, "-B", "-ntp", *goals], folder)
 
     prefix = "" if name == "." else name + "/"
@@ -256,4 +272,5 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
             "-Dspotbugs.skip=false"],
             folder), "SpotBugs")
     # After the build, so Maven has already resolved every version. A project may have no runtime dependencies.
-    check_dependencies(run, label, ["fs", "--skip-dirs", "**/target", str(folder)], False)
+    if not sandbox.wanted():
+        check_dependencies(run, label, SCAN + [str(folder)], False)

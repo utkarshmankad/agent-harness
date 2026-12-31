@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from common import (HARNESS, Run, check_dependencies, fingerprint, git, judge_coverage, judge_tests, never_ran, owned_files, read_junit,
+from common import (HARNESS, Run, check_dependencies, git, judge_coverage, judge_tests, never_ran, owned_files, read_junit,
                     rewritten)
 
 EXTENSIONS = (".py",)
@@ -328,7 +328,7 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     out = run.fresh_dir(f"{label} reports")
     junit, cover = out / "junit.xml", out / "coverage.json"
     plugins = os.pathsep.join(p for p in (str(HARNESS / "plugins"), os.environ.get("PYTHONPATH")) if p)
-    before = fingerprint(run.root)
+    before = run.before
     errors = run.command(f"{label} tests", [
         str(python), "-m", "pytest", "tests", "-q", "-p", "harness_pytest", f"--junitxml={junit}", "--cov=src", "--cov-branch",
         f"--cov-config={HARNESS / 'profiles' / 'python.coveragerc'}", f"--cov-report=json:{cover}", "--cov-fail-under=0"], folder,

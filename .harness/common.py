@@ -121,6 +121,7 @@ class Run:
         self.logs = root / ".harness" / "results"
         self.logs.mkdir(parents=True, exist_ok=True)
         self.before: dict = {}  # the project's files before any of its code ran
+        self.clean = root  # where the scanner reads them: in CI a copy, because code of the project could hide something from it
         self.output = ""  # of the last command, not redacted: for reading results, never for printing
 
     def record(self, name: str, errors: list, note: str = "", warnings: list | None = None) -> bool:
@@ -145,6 +146,15 @@ class Run:
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         return out
+
+    def begin(self) -> None:
+        """Before any code of the project runs."""
+        self.before = fingerprint(self.root)
+        if sandbox.wanted():
+            self.clean = self.fresh_dir("clean copy")
+            for path in self.before:
+                (self.clean / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.root / path, self.clean / path)
 
     def remember(self, place: Path, text: str) -> None:
         """A note in a folder of the project, so that the next ./verify is quicker. Not in CI: code of the project ran there before,
@@ -187,26 +197,29 @@ def scanner(name: str) -> tuple:
     return None, [], f"{name} not installed here; CI runs it"
 
 
-def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> None:
-    """Fail on HIGH or CRITICAL vulnerabilities that have a fix. Show the others as warnings."""
+def check_dependencies(run: Run, label: str, scan: list, must_find: bool, home: Path | None = None) -> None:
+    """Fail on HIGH or CRITICAL vulnerabilities that have a fix. Show the others as warnings.
+
+    'scan' ends with the folder. 'home' is a home folder with what Maven downloaded, when it is not the real one."""
     tool, errors, note = scanner("trivy")
     name = f"{label}: vulnerable dependencies"
     if not tool:
         run.record(name, errors, note)
         return
-    changed = rewritten(run.root, run.before, "code of the project changed this file before it was scanned")
-    if changed:
-        run.record(name, changed)
-        return
+    place = Path(scan[-1])
+    if run.logs not in place.parents:
+        place = run.clean / place.relative_to(run.root)
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "trivy"
     out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
     out.unlink(missing_ok=True)
     # Name every settings file ourselves. Otherwise trivy also reads trivy.yaml and .trivyignore from the project,
     # which any pull request could add.
-    ignore = run.root / ".trivyignore.yaml"
+    ignore = run.clean / ".trivyignore.yaml"
     errors = run.command(f"{label} trivy", [
         tool, scan[0], "--config", str(HARNESS / "trivy.yaml"),
         "--ignorefile", str(ignore) if ignore.is_file() else "", "--scanners", "vuln", "--list-all-pkgs",
-        "--format", "json", "--output", str(out), *scan[1:]], run.root, ours=True)
+        "--format", "json", "--output", str(out), *scan[1:-1], str(place)], run.root,
+        {"HOME": str(home), "TRIVY_CACHE_DIR": os.environ.get("TRIVY_CACHE_DIR") or str(cache)} if home else None, ours=True)
     if errors or not out.exists():
         run.record(name, errors or ["the scanner wrote no report"])
         return
@@ -246,10 +259,10 @@ def fingerprint(root: Path) -> dict:
     return {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in repo_files(root)}
 
 
-def rewritten(root: Path, before: dict, why: str = "running the tests changed this file; they may not update what they expect") -> list:
+def rewritten(root: Path, before: dict) -> list:
     """Tests that update their own expected results always pass."""
     after = fingerprint(root)
-    return [f"{path}: {why}"
+    return [f"{path}: running the tests changed this file; they may not update what they expect"
             for path in sorted(before) if after.get(path) != before[path]]
 
 
