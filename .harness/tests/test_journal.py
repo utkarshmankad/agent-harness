@@ -167,7 +167,8 @@ class Redaction(unittest.TestCase):
     def test_a_key_in_a_log_whose_lines_begin_with_a_time(self):
         before = "stack\tRun tests\t2026-12-31T14:43:18.1577378Z "
         key = [f"-----BEGIN RSA {PEM}"] + [MARK * 7] * 5
-        for lines in (key, key + [f"-----END RSA {PEM}"]):
+        locked = [key[0], "Proc-Type: 4,ENCRYPTED", f"DEK-Info: AES-256-CBC,{MARK}", "", *key[1:], MARK + "=="]
+        for lines in (key, key + [f"-----END RSA {PEM}"], locked, [key[0], "Version: x", "Comment: y", "", *key[1:], "=" + MARK[:4]]):
             clean = common.redact("\n".join(before + line for line in lines + ["1 failed"]))
             self.assertEqual(left(clean), [])
             self.assertIn("1 failed", clean)

@@ -67,9 +67,10 @@ KEY = r"PRIVATE KEY(?: BLOCK)?-----"
 REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for pattern, flags, replacement in (
     # Without an end: what looks like lines of a key, not the messages after it.
     (r"-----BEGIN [A-Z0-9 ]{0,40}" + KEY + r"(?:(?:(?!-----BEGIN ).){0,20000}?-----END [A-Z0-9 ]{0,40}" + KEY +
-     r"|(?:\s*(?:\\{1,8}[nr])?(?:[A-Za-z0-9+/=]{9,}|[A-Za-z0-9+/=]+(?=[ \t]*(?:\r?\n|\Z))|(?:Proc-Type|DEK-Info): [^\r\n]*)"
+     r"|(?:\s*(?:\\{1,8}[nr])?(?:[A-Za-z0-9+/=]{9,}|[A-Za-z0-9+/=]+(?=[ \t]*(?:\r?\n|\Z))|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\r\n]*)"
      # In a log every line may begin with a time.
-     r"|\r?\n[^\r\n]{0,200}?[A-Za-z0-9+/=]{48,}(?=[ \t]*(?:\r?\n|\Z)))*)", 0, "[REDACTED]"),
+     r"|\r?\n[^\r\n]{0,200}?[A-Za-z0-9+/=]{48,}(?=[ \t]*(?:\r?\n|\Z))"
+     r"|\r?\n[^\r\n]{0,200}?\d{4}-\d\d-\d\dT[\d:.]{8,20}Z[ \t]*(?:[A-Za-z0-9+/=]*(?=[ \t]*(?:\r?\n|\Z))|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID): [^\r\n]*))*)", 0, "[REDACTED]"),
     (r"((?:authorization|cookie|x-api-key)" + QUOTE + r"?\]?[ \t]*(?::=|===?|=>|[:=]|,(?=[ \t]*" + QUOTE + "))" + SPACE + r"(?:\[[ \t]*)?(?:[bruf]{0,2}" + QUOTE + ")?)"
      r"(?:\s*(?:bearer|basic|digest|token)(?:\s|\\{1,8}[nrt])+)?"
      r"(?:=" + QUOTE + r"[^\"'\r\n]*[\"']?|[^\r\n\"'\\])+(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]+(?=\s|\Z))?", 1, r"\1[REDACTED]"),
