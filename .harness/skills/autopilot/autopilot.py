@@ -178,7 +178,7 @@ class Autopilot:
         return run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", older, newer], folder or self.control,
                    check=False).returncode == 0
 
-    def api(self, path: str) -> dict:
+    def api(self, path: str):
         return json.loads(run(["gh", "api", f"repos/{self.repo}/{path}"]).stdout)
 
     def show(self, revision: str, path: str) -> str:
@@ -418,10 +418,10 @@ class Autopilot:
     def newest_pull(self, task: dict) -> dict:
         if not task.get("branch"):
             return {}
-        pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "all", "--head", task["branch"],
-                                "--json", "number,state,author,isCrossRepository"]).stdout)
-        # Anybody can open a pull request from a fork whose branch has the same name.
-        pulls = [p for p in pulls if not p["isCrossRepository"] and p["author"]["login"] == self.state["login"]]
+        # GitHub itself leaves out forks here. Anybody can open many pull requests from a fork with the same branch name.
+        found = self.api(f"pulls?state=all&head={self.repo.split('/')[0]}:{task['branch']}&per_page=100")
+        pulls = [{"number": p["number"], "state": "MERGED" if p["merged_at"] else p["state"].upper()} for p in found
+                 if (p["head"]["repo"] or {}).get("full_name") == self.repo and p["user"]["login"] == self.state["login"]]
         return max(pulls, key=lambda p: p["number"], default={})
 
     def prepare(self, task: dict) -> None:

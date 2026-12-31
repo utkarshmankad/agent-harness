@@ -53,6 +53,10 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
 elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
 elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
+elif a[0] == "api" and a[1].startswith("repos/me/demo/pulls?"):
+    q = dict(x.split("=") for x in a[1].split("?")[1].split("&")); assert q["state"] == "all"; owner, b = q["head"].split(":")
+    print(json.dumps([{"number": p["number"], "state": "open" if p["state"] == "OPEN" else "closed", "merged_at": "x" if p["state"] == "MERGED" else None, "user": p["author"], "head": {"ref": p["headRefName"], "repo": {"full_name": "me/demo"}}}
+                      for p in sorted(db["pulls"], key=lambda p: -p["number"]) if owner == "me" and p["headRefName"] == b and not p["isCrossRepository"]][:int(q["per_page"])]))
 elif a[1] == "repos/me/demo/pulls":
     number = len(db["pulls"]) + 1; field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
     db["pulls"].append({"number": number, "title": field("title"), "body": pathlib.Path(field("body")[1:]).read_text(), "headRefName": field("head"), "headRefOid": tip(field("head")), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save()

@@ -233,6 +233,14 @@ class WithContainer(Flow):
         self.assertEqual((theirs["body"], ours["number"], ours["title"]), ("theirs", 2, "feat(m01): x"))
         self.assertIn("PR #2", self.git("show", "feat/m01-x:plan.md", cwd=self.dir / "remote"))
 
+    def test_many_strangers_cannot_hide_our_pull_request(self):
+        self.github(gate="pending")
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + BODY}])
+        self.tick()
+        ours = self.pulls()[0]
+        self.github(pulls=[{**ours, "state": "CLOSED"}, *({**ours, "number": n, "author": {"login": "someone"}, "isCrossRepository": True} for n in range(2, 60))])
+        self.assertIn("PR #1 for M01 was closed without merging", self.tick())
+
     def test_logins_must_be_there_private_and_of_the_right_kind(self):
         token = self.home / "github-token"
         for change, reason in ((lambda: token.unlink(), "is missing"), (lambda: token.write_text("gho_synthetic"), "does not hold"),
