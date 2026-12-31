@@ -229,6 +229,11 @@ class WithContainer(Flow):
             "branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": f"feat(m01): x\n\nused {secret}{BODY}"})
         self.assertNotIn(secret, (self.home / "state.json").read_text())
 
+    def test_a_branch_whose_name_looks_like_a_secret(self):
+        secret = "ghp_" + "SYNTHETIC" * 4
+        self.refused("name that looks like a secret", {"branch": f"fix/{secret}", "files": {"b.txt": "1"}, "pull": f"fix: x{BODY}"})
+        self.assertNotIn(secret, (self.home / "state.json").read_text() + (self.home / "autopilot.log").read_text())
+
     def test_a_description_that_only_mentions_secrets_is_published_as_it_is(self):
         text = "- the refresh token:\n\n### Handling of the password:\n\nAuthorization:\n"
         self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": f"feat(m01): x\n\n{text}{BODY}"}],

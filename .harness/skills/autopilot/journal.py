@@ -21,7 +21,7 @@ RANGE = {"mb": (0.01, 1000), "files": (0, 100), "days": (1, 3650)}
 SHORT, LONG = 500, 100_000  # characters in a line: an event, and a line of a transcript
 SECRET_NAME = re.compile(r"(?i)token|secret|passw|passphrase|(?:api|access|private|account)_?key|credential|(?<!config)_key(?:_|$)|_pat(?:_|$)|auth(?!or)|(?:^|_)(?:pass|pwd)(?:_|$)")
 # In a line for a person: what may announce a secret, up to the end of the line.
-ANNOUNCED = re.compile(r"((?:" + common.NAME + r"|authorization|cookie)[\w.-]{0,60}\s{0,3}[:=>\"'()\[\]{,|-]).+", re.I)
+ANNOUNCED = re.compile(r"((?:" + common.NAME + r"|authorization|cookie)[\w.-]{0,60}(?:\s{0,3}[:=>\"'()\[\]{,|]|\s{0,3}->|\s-)).+", re.I)
 CUT = 4096                  # longer than the longest usual secret, a private key
 KNOWN: set = set()  # secrets this process has read
 
@@ -58,7 +58,7 @@ class Redactor:
         self.known = [re.compile(spaced(form) + (r"(?:[\w+/-]?={1,2})?" if form in encoded else "")) for form in sorted(forms | encoded, key=len, reverse=True)]
 
     def clean(self, text: str) -> str:
-        text = common.COLOUR.sub("", text)
+        text = common.plain(text)
         for pattern in self.known:
             text = pattern.sub("[REDACTED]", text)
         return common.redact(text)

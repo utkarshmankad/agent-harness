@@ -59,6 +59,10 @@ MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's
 MAX_LINE = 10_000_000
 THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
 
+# What follows a word such as 'token' in ordinary text: a short plain word after a colon, a variable, or a stand-in for a value.
+ORDINARY = re.compile(r"(?i)(" + common.NAME + r"[\w.-]{0,60})(?::[ \t]+`?(?-i:[A-Z]?[a-z]{1,12})(?![\w@$!%&*#/+=:-]|[ \t]*[=|\[<'\"])|[ \t]*[:=][ \t]*`?"
+                      r"(?:none|null|nil|undefined|true|false|\.\.\.|\$\{\{[^}\r\n]{0,100}\}\}|\$\{?\w{1,60}\}?|<[^<>\r\n]{1,60}>)(?![\w@$!%&*#/+=:-]))")
+
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
 When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
 Decide implementation details yourself, and write them under "Decisions" in the pull request. If a choice would change
@@ -85,6 +89,10 @@ BUSY = "the autopilot is working right now. Try again later, or stop it first."
 
 class Stop(Exception):
     """A message for the person at the command line."""
+
+
+class Refused(Exception):
+    """What the agent did cannot be used. It is told why, and tries again."""
 
 
 class Blocked(Exception):
@@ -156,6 +164,9 @@ def notice(title: str, text: str) -> None:
         run(["osascript", "-e", script, text[:200], title], check=False)
 
 
+OWN_GROUP = False  # whether this program leads a process group with nothing in it but what it started itself
+
+
 def hourly() -> bool:
     """For a message that comes back every round, because nothing can be stored about it."""
     return time.time() % 3600 < EVERY
@@ -163,12 +174,14 @@ def hourly() -> bool:
 
 def end_tree(process: subprocess.Popen) -> None:
     """End a program and everything it started, also when it does not want to."""
-    listing = run(["ps", "-A", "-o", "pid=,ppid="], check=False).stdout
+    listing = run(["ps", "-A", "-o", "pid=,ppid=,pgid="], check=False).stdout
     children, found = {}, [process.pid]
-    for pid, parent in (map(int, line.split()) for line in listing.splitlines()):
+    for pid, parent, group in (map(int, line.split()) for line in listing.splitlines()):
         children.setdefault(parent, []).append(pid)
+        if OWN_GROUP and group == os.getpgrp() and pid not in (os.getpid(), process.pid):
+            found.append(pid)  # left in the background: its parent is gone, but the group is still this program's
     for pid in found:
-        found += children.get(pid, [])
+        found += [p for p in children.get(pid, []) if p not in found]
     for how in (signal.SIGTERM, signal.SIGKILL):
         for pid in found:
             with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -195,7 +208,7 @@ class Autopilot:
             raise Stop(f"the autopilot was never started for {key}")
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.repo = self.state["repo"]
-        self.boxed, self.modules = True, {}
+        self.boxed, self.modules, self.told = True, {}, False
         for folder in (HOME, self.dir):
             folder.chmod(0o700)
         try:
@@ -219,19 +232,16 @@ class Autopilot:
     def stopped(self, reason: str) -> None:
         """Nothing happens from here on until the owner has looked. The owner hears of it even when the log is what failed."""
         reason = journal.brief(reason)
+        self.save(blocked=reason)  # on a full disk this fails, and 'main' tells the owner
         try:
-            self.save(blocked=reason)
-            try:
-                self.log(f"FOR YOU: stopped: {reason}")
-            except journal.Unwritable as exc:
-                if "cannot write the log" not in reason:
-                    reason += f"; {exc}"
+            self.log(f"FOR YOU: stopped: {reason}")
+        except journal.Unwritable as exc:
+            if "cannot write the log" not in reason:
+                reason += f"; {exc}"
+            with contextlib.suppress(OSError):
                 self.save(blocked=reason)
-        except OSError as exc:  # a full disk: the next round comes here again
-            if hourly():
-                self.notify(f"it cannot store anything: {exc.strerror}. {reason}")
-            return
         self.notify(f"stopped: {reason}")
+        self.told = True
 
     def notify(self, text: str) -> None:
         notice(f"Autopilot: {self.repo}", text)
@@ -347,10 +357,15 @@ class Autopilot:
             return self.work(self.task_for(name), (
                 f"Do milestone {name} from plan.md. If a branch for it exists already, continue there."))
         self.save(task=None)
-        if finished and not self.state.get("finished"):
+        if finished:
+            self.all_done()
+        return False
+
+    def all_done(self) -> None:
+        if not self.state.get("finished"):
+            self.save()  # when nothing can be stored, it would be said in every round
             self.tell_owner("every milestone in plan.md is done")
             self.save(finished=True)  # after it, so that it is said again when it could not be written
-        return False
 
     # ------------------------------------------------------------------ pull requests
 
@@ -447,6 +462,7 @@ class Autopilot:
         """Say it once for each commit. True when the current task cannot continue without this pull request."""
         told = self.state.get("told", {})
         if told.get(str(number)) != sha:
+            self.save()  # when nothing can be stored, it would be said in every round
             self.tell_owner(f"PR #{number} waits for you: {reason}")
             self.save(told={**told, str(number): sha})
         task = self.state.get("task")
@@ -480,7 +496,10 @@ class Autopilot:
         self.save(task=task)
         outcome, detail = self.agent(task, f"{request}\n\n{RULES}" + (f"\n\n{BOXED}" if self.boxed else ""))
         try:
-            work = self.take_work(task) if self.boxed else self.keep_work(task)
+            work, refused = self.take_work(task) if self.boxed else self.keep_work(task), ""
+        except Refused as exc:
+            work, refused = None, str(exc)
+            self.log(f"{task['name']}: not published: {refused}")
         except Stop as exc:  # never start Claude again and again on top of this
             raise Blocked(f"could not save the agent's work: {exc}") from exc
         if outcome == "limit":
@@ -495,7 +514,7 @@ class Autopilot:
             if task["errors"] >= MAX_ERRORS:
                 raise Blocked(f"the agent failed {MAX_ERRORS} times in a row: {detail}")
             return False
-        task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused="")
+        task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused=refused)
         blocked = re.search(r"^\W*BLOCKED:", detail, re.M)  # in the answer itself: cleaning it could take the word out
         if work and not blocked:
             task["publish"] = work
@@ -509,6 +528,8 @@ class Autopilot:
 
     def publish_saved(self, task: dict) -> None:
         """Publish what the agent handed over. When the network fails, the next round tries this again, not the agent."""
+        if len(task["publish"]) == 3:  # stored by a version that did not look for secrets
+            task["publish"] = [*task["publish"][:2], *self.presentable(task["publish"][2])]
         self.save(task=task)
         task["refused"] = journal.clean(self.publish(task, *task["publish"]))
         del task["publish"]
@@ -557,7 +578,7 @@ class Autopilot:
     def allowed(self, branch: str) -> str:
         """Its name goes into the log, the state and to GitHub as it is."""
         if journal.clean(branch) != branch:
-            raise Blocked("the agent's branch has a name that looks like a secret")
+            raise Refused("your branch has a name that looks like a secret. Give the same work a branch with another name.")
         return branch
 
     # ------------------------------------------------------------------ the agent's container
@@ -628,9 +649,12 @@ class Autopilot:
     def presentable(text: str) -> tuple:
         """The text of the pull request, which GitHub may show to everybody, and the first line with a secret or 0. A cleaned
         text is never published: what the gate looks for could be missing, and the agent would not know why."""
-        cleaned = journal.clean(text)
-        pairs = enumerate(itertools.zip_longest(text.splitlines(), cleaned.splitlines()), 1)
-        return cleaned, next((n for n, (a, b) in pairs if a != b), 1) if cleaned != text else 0
+        plain = ORDINARY.sub(r"\1-", text)
+        cleaned = journal.clean(plain)
+        if cleaned == plain:
+            return text, 0
+        pairs = enumerate(itertools.zip_longest(plain.splitlines(), cleaned.splitlines()), 1)
+        return journal.clean(text), next((n for n, (a, b) in pairs if a != b), 1)
 
     def not_ours(self, task: dict, branch: str) -> str:
         """Why the agent may not touch this branch on GitHub. Empty when it is new, or belongs to the task."""
@@ -913,7 +937,7 @@ def register(folder: Path) -> str:
 def status(pilot: Autopilot) -> str:
     state, task = pilot.state, pilot.state.get("task")
     if state.get("blocked"):
-        now = f"BLOCKED: {state['blocked']}\nFix that, then run: autopilot.py resume {state['folder']}"
+        now = f"BLOCKED: {journal.brief(state['blocked'])}\nFix that, then run: autopilot.py resume {state['folder']}"
     elif state.get("wait_until", 0) > time.time():
         now = f"waiting until {time.strftime('%a %d %b %H:%M', time.localtime(state['wait_until']))}, then continues"
     elif state.get("finished"):
@@ -923,7 +947,7 @@ def status(pilot: Autopilot) -> str:
     lines = [f"{pilot.repo}: {now}", f"running: {'yes' if plist(pilot.key).exists() else 'no, use start'}"]
     if task:
         lines.append(f"task: {task['name']}, branch {task['branch'] or '-'}\nwhat it does: {pilot.dir / 'agent.log'}")
-    return "\n".join([*map(journal.brief, "\n".join(lines).split("\n")), *pilot.journal.last(8)])
+    return "\n".join([*lines, *pilot.journal.last(8)])
 
 
 def limits(pilot: Autopilot, args: argparse.Namespace) -> str:
@@ -955,13 +979,14 @@ def main(argv: list) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "tick":
+            pilot = None
             try:
                 pilot = Autopilot(args.key)
+                pilot.tick()
             except OSError as exc:
-                if hourly():
-                    notice("Autopilot", f"{args.key}: it cannot use its folder: {exc.strerror}")
+                if hourly() and not (pilot and pilot.told):
+                    notice(f"Autopilot: {args.key}", f"it cannot store anything or not use its folder: {exc.strerror}")
                 raise
-            pilot.tick()
             return 0
         folder = args.folder.expanduser().resolve()
         if args.command in ("login", "start"):
@@ -998,4 +1023,8 @@ def main(argv: list) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["tick"]:  # nobody types this one, so it can leave the group of a shell
+        with contextlib.suppress(PermissionError):  # it leads one already, as under launchd
+            os.setpgid(0, 0)
+        OWN_GROUP = os.getpgrp() == os.getpid()
     sys.exit(main(sys.argv[1:]))
