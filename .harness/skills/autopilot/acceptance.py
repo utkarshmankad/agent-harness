@@ -66,6 +66,7 @@ because the change is wrong, reject it. Change nothing in the repository itself.
 """
 PROOF = "It must fail without the change, because otherwise it proves nothing."
 MAY = "If the change is meant to alter what the product does, it should fail without it."
+PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf")
 BOX = re.compile(r"^\s*- \[[ xX]\] (\S.*(?:\n(?!\s*- |\s*\n).+)*)", re.M)
 
 
@@ -89,6 +90,13 @@ def request(name: str, milestone: dict | None, title: str, constitution: str, de
     return REQUEST.format(
         proof=PROOF if milestone else MAY, purpose=purpose, evidence=evidence, constitution=constitution or "None.", design=design or "None.",
         criteria="\n".join(f"{n}. {text}" for n, text in enumerate(asked, 1)) or "None.")
+
+
+def report(results: list) -> str:
+    """How the test ended, with and without the change. The output is quoted, so that it cannot pass for one of these lines."""
+    both = [(f"{which} the change", code, output) for which, (code, output) in zip(("with", "without"), results)]
+    return "\n".join([f"{which}: exit code {code}" for which, code, _ in both]
+                     + [f"What the test printed {which}, as a JSON string: {json.dumps(output)}" for which, _, output in both]) or "There is no test."
 
 
 def specification(*parts) -> str:

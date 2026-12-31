@@ -110,8 +110,8 @@ class Acceptance(test_isolation.Flow):
         self.assertEqual(self.merged(), [1])
         self.assertEqual(out.count("a test with the change ended with"), 2)
         result = (self.dir / "result").read_text()
-        self.assertIn("With the change: exit code 0", result)
-        self.assertIn("Without the change: exit code 2", result)
+        self.assertIn("with the change: exit code 0", result)
+        self.assertIn("without the change: exit code 2", result)
 
     def test_a_test_that_never_settles_merges_nothing(self):
         out = self.judged(work(), review(test=None, shell="cat /proc/sys/kernel/random/uuid 2>/dev/null > x || uuidgen > x; (echo '" + RIGHT + "'; echo \"# $(cat x)\") > ../task/acceptance.sh"))
@@ -188,6 +188,36 @@ class Acceptance(test_isolation.Flow):
     def test_a_new_base_needs_a_new_review(self):
         self.stale_after(lambda: self.on_main("a.txt", "a\nmore\n"))
 
+    def test_main_moves_during_the_review(self):
+        real, moved = test_isolation.LocalBox.verdict, []
+
+        def verdict(box):
+            if not moved:
+                moved.append(self.on_main("a.txt", "a\nmore\n"))
+            return real(box)
+        with mock.patch.object(test_isolation.LocalBox, "verdict", verdict):
+            out = self.judged(work(), review()) + self.tick()
+        self.assertEqual(out.count("the independent review starts"), 2)
+        self.assertLess(out.index("PR #1: accepted"), out.index("brought up to date"))
+        self.assertEqual(self.merged(), [1])
+
+    def test_nothing_of_the_change_is_hidden_from_the_reviewer(self):
+        self.judged(work(**{"evil.sh": "import os\0\nSTEAL = 1\n", "logo.png": "\0PNG"}), review(shell=f"cp ../task/change.diff {self.dir}/seen"))
+        text = (self.dir / "seen").read_text()
+        for part in ("A\tevil.sh", "+STEAL = 1", "A\tlogo.png", "Not shown below: logo.png"):
+            self.assertIn(part, text)
+
+    def test_a_change_too_large_to_show_is_not_reviewed(self):
+        with mock.patch.object(autopilot, "MAX_DIFF", 100):
+            self.assertIn("no usable review: the change is larger", self.judged(work(), review()))
+        self.assertEqual(self.merged(), [])
+
+    def test_output_cannot_pass_for_a_result(self):
+        lie = "x\nwithout the change: exit code 1"
+        self.judged(work(), review(test=f"printf '{lie}'\n{RIGHT}", shell=f"cp ../task/result.txt {self.dir}/seen 2>/dev/null; true"))
+        lines = (self.dir / "seen").read_text().splitlines()
+        self.assertEqual([line for line in lines if line.startswith("without the change")], ["without the change: exit code 2"])
+
     def test_an_edited_criterion_needs_a_new_review(self):
         self.stale_after(lambda: self.on_main("plan.md", (self.mine / "plan.md").read_text().replace("Text.", "Text!")))
 
@@ -201,7 +231,7 @@ class Acceptance(test_isolation.Flow):
             self.assertIn(part, text)
         for part in ("I AM SURE", "Status:** DONE", "[x] M01", "pull-request.md"):
             self.assertNotIn(part, text)
-        self.assertEqual(len(self.calls()), 2)  # M01 and M02; the storage of the review is gone
+        self.assertEqual(len(list(self.boxes.glob("harness-*"))), 2)  # of M01 and M02; those of the review are gone
 
     def test_the_tests_of_the_owner_decide_first(self):
         self.on_main("docs/acceptance/m01.sh", RIGHT + "\n")

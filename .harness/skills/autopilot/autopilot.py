@@ -564,8 +564,7 @@ class Autopilot:
                 if test.strip():
                     box.sweep()
                     results = [self.try_test(number, commit, test) for commit in (sha, "")]
-                files = {**files, "request.md": acceptance.AGAIN, "acceptance.sh": test, "result.txt": "\n\n".join(
-                    f"{which} the change: exit code {code}. The output ends with:\n{output}" for which, (code, output) in zip(("With", "Without"), results)) or "No test."}
+                files = {**files, "request.md": acceptance.AGAIN, "acceptance.sh": test, "result.txt": acceptance.report(results)}
             else:
                 raise acceptance.Unclear(f"the reviewer changed its test {MAX_TURNS - 1} times")
         finally:
@@ -593,8 +592,7 @@ class Autopilot:
                 tree = self.tree_with_plan(sha, self.git("rev-parse", "-q", "--verify", "origin/main:plan.md", check=False), folder)
                 new = self.git("commit-tree", tree, "-p", "origin/main", "-m", "the change to review")
                 if "review.md" in files:
-                    diff = self.git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "origin/main", new)
-                    files = {**files, "change.diff": diff if len(diff) < MAX_DIFF else diff[:MAX_DIFF] + "\n[cut here: read the files]\n"}
+                    files = {**files, "change.diff": self.diff("origin/main", new)}
             self.git("update-ref", f"refs/remotes/origin/{ref}", new)
             bundle = Path(folder, "github")
             try:
@@ -607,6 +605,16 @@ class Autopilot:
                 box.drop()
                 raise
         return box
+
+    def diff(self, old: str, new: str) -> str:
+        """All of a change, also of a file that looks binary, because that could hide code. Pictures and fonts are only named."""
+        plain = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", old, new]
+        names = self.git(*plain, "--name-status")
+        left_out = [p for p in self.git(*plain, "--name-only", "-z").split("\0") if p.lower().endswith(acceptance.PICTURES)]
+        text = self.git(*plain, "--text", "--", ".", *(f":(exclude,literal,top){p}" for p in left_out))
+        if len(text) > MAX_DIFF:
+            raise acceptance.Unclear(f"the change is larger than {MAX_DIFF} characters")
+        return f"{names}\n\nNot shown below: {', '.join(left_out) or 'nothing'}\n\n{text}\n"
 
     def try_test(self, number: int, sha: str, test: str) -> tuple:
         """(exit code, end of the output) of a test in a container of its own, which has no login for the model.
