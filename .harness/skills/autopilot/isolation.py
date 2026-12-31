@@ -90,6 +90,9 @@ def image() -> str:
         for file in files:
             shutil.copy(file, folder)
         docker("build", "-q", "-t", name, folder, timeout=1800)
+    for old in docker("image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "agent-harness").split():
+        if old != name:
+            docker("image", "rm", old, check=False)  # Docker keeps it when a container still uses it
     return name
 
 
@@ -129,7 +132,8 @@ class Box:
         self.sweep()
         docker("volume", "create", "--label", self.label, self.name)
         process = self.inside("prepare", order, bundle)
-        process.stdout.read(1000)
+        with process.stdout as output:
+            output.read(1000)
         if process.wait(600):
             raise Unavailable("the container could not take over the branches")
 
@@ -160,9 +164,11 @@ class Box:
     def collect(self, order: dict) -> tuple:
         """(what the container says about itself, a bundle of commits). Nothing in it may be believed unchecked."""
         process = self.inside("collect", order)
-        answer = process.stdout.read(MAX_ANSWER + 1)
+        with process.stdout as output:
+            answer = output.read(MAX_ANSWER + 1)
         if len(answer) > MAX_ANSWER:
             process.kill()
+            process.wait()
             self.sweep()
             raise Unavailable(f"the agent's work is larger than {MAX_ANSWER // 1024 // 1024} MB")
         if process.wait(600):
@@ -179,6 +185,8 @@ class Box:
         if self.proxy:
             self.proxy.kill()
             self.proxy.wait()
+            self.proxy.stdin.close()
+            self.proxy.stdout.close()
             self.proxy = None
         for what, listing in (("container", ["container", "ls", "-aq"]), ("network", ["network", "ls", "-q"])):
             found = docker(*listing, "--filter", f"label={self.label}").split()

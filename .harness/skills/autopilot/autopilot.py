@@ -480,6 +480,7 @@ class Autopilot:
             self.git("bundle", "create", "-q", bundle, "--remotes=origin")
             self.box.prepare({"branch": task["branch"], "interrupted": task["interrupted"], "files": self.__dict__.pop("files", {}),
                               "name": who[0] or "agent-harness", "email": who[1] or "agent-harness@localhost"}, bundle.read_bytes())
+        self.box.forget_others()
         self.git("fetch", "-q", "--prune", "origin")  # takes the kept branches out again
 
     def take_work(self, task: dict) -> tuple | None:
@@ -610,6 +611,7 @@ class Autopilot:
                 process.wait()
             finally:
                 timer.cancel()
+                process.stdout.close()
                 if end:
                     end()  # also ends everything the agent started
         answer = str((result or {}).get("result") or "")

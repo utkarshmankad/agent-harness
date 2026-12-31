@@ -23,6 +23,7 @@ def tip(b): return subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/h
 def save(): (home / "github.json").write_text(json.dumps(db))
 def opt(name): return a[a.index(name) + 1]
 with open(home / "gh-calls", "a") as fh: fh.write(json.dumps(a) + "\n")
+with open(home / "gh-logins", "a") as fh: fh.write(os.environ.get("GH_TOKEN", "owner") + "\n")
 if os.environ.get("OFFLINE"): sys.exit("network down")
 for p in db["pulls"]:
     if p["state"] == "OPEN" and tip(p["headRefName"]): p["headRefOid"] = tip(p["headRefName"])
@@ -51,6 +52,13 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     print(json.dumps({"workflow_runs": runs}))
 elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
+elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
+elif a[:2] == ["pr", "create"]:
+    number = len(db["pulls"]) + 1; body = pathlib.Path(opt("--body-file")).read_text()
+    db["pulls"].append({"number": number, "title": opt("--title"), "body": body, "headRefName": opt("--head"), "headRefOid": tip(opt("--head")), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save()
+    print("https://github.com/me/demo/pull/%d" % number)
+elif a[:2] == ["pr", "edit"]:
+    next(p for p in db["pulls"] if str(p["number"]) == a[2]).update(title=opt("--title"), body=pathlib.Path(opt("--body-file")).read_text()); save()
 else: sys.exit("unexpected gh call: %s" % a)
 """
 # Plays the next line of script.json: what the agent does and how its run ends.
