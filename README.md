@@ -133,13 +133,13 @@ The first session builds the container, which takes a few minutes and about 5 GB
 - The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review, and the next reviewer is told what the last one found. A rejection stays until the files change. A change with more than 2 million characters is not reviewed and waits for you.
 - If the review rejects the change, the author gets the reasons and repairs it. After 4 attempts, or 3 reviews without a usable answer, the autopilot stops and asks you. If you think the review is wrong, merge the pull request yourself, or run `autopilot resume FOLDER` for another review.
 
-**What it costs.** Usually one short session of the smallest model for each pull request: Haiku with medium effort. A larger one finds more; `reviewer: sonnet` or `opus` chooses it. The tests themselves run on your computer and use no model. A second turn is needed only when the test ends otherwise than the verdict needs. Changes to nothing but `docs/*.md` (without `docs/plans/`), `README.md` and `CHANGELOG.md` use no model. To use none at all, write your own tests and set `acceptance: tests`. The review runs only with `auto_merge: on` and in the container.
+**What it costs.** Usually one short session of a smaller model for each pull request: Sonnet with medium effort. The tests themselves run on your computer and use no model. A second turn is needed only when the test ends otherwise than the verdict needs. Changes to nothing but `docs/*.md` (without `docs/plans/`), `README.md` and `CHANGELOG.md` use no model. To use none at all, write your own tests and set `acceptance: tests`. The review runs only with `auto_merge: on` and in the container.
 
 | In `harness.yaml` on `main` | |
 |---|---|
 | `acceptance: on`, or no such line | as above |
 | `acceptance: tests` | no model. Only your own tests decide, see below. A pull request without a test for its milestone, or without a milestone, waits for you |
-| `reviewer: haiku`, `sonnet` or `opus` | which model reviews. `haiku` when the line is missing |
+| `reviewer: haiku`, `sonnet` or `opus` | which model reviews. `sonnet` when the line is missing |
 | `acceptance: off` | no review, and the log says so at every merge |
 | `reviewer: .harness/review.sh` | your own reviewer instead of Claude. A Bash script that is started for each turn, does what `/work/task/request.md` says, and writes `acceptance.sh` and `verdict.json` beside it. `CLAUDE` in `acceptance.py` is the example. It must not run code of the change itself |
 

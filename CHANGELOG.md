@@ -8,7 +8,7 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 - **A result counts for exactly one commit, one `main` and one set of criteria.** Without a usable result nothing is merged.
 - **Your own acceptance tests:** `docs/acceptance/m01.sh` and so on. Only you can change them.
 - **A pull request that changes `docs/design.md` waits for you,** because work is judged by it.
-- **It is kept cheap:** usually one session of Haiku for each pull request, and none when only documentation changed. `reviewer:` chooses haiku, sonnet, opus or a script of your own. `acceptance: tests` uses no model: only your own tests decide.
+- **It is kept cheap:** usually one session of Sonnet for each pull request, and none when only documentation changed. `reviewer:` chooses haiku, sonnet, opus or a script of your own. `acceptance: tests` uses no model: only your own tests decide.
 - `acceptance: off` in `harness.yaml` on `main` brings the old way back.
 
 **Before you update:** the review needs the container. With `isolation: none`, every green pull request now waits for you, unless you also set `acceptance: off`. It uses extra model usage for each pull request. The project's own gate must have this version before its `harness.yaml` may use the two new lines, because an older one does not know them.

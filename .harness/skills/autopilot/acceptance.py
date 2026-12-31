@@ -13,7 +13,7 @@ import re
 # The reviewer is one command, started in /work/repo once for each turn. It reads request.md, and writes beside it.
 # Claude gets no tool that runs code: what runs beside the reviewer could write the verdict. Its test runs elsewhere.
 CLAUDE = """if [ -e /work/task/result.txt ]; then how=--resume; else how=--session-id; fi
-exec claude -p "$(cat /work/task/request.md)" $how 5e551011-0000-4000-8000-000000000000 --model haiku --effort medium --output-format stream-json --verbose \\
+exec claude -p "$(cat /work/task/request.md)" $how 5e551011-0000-4000-8000-000000000000 --model sonnet --effort medium --output-format stream-json --verbose \\
   --restricted --strict-mcp-config --tools Read,Grep,Glob,Write --add-dir /work/task --permission-mode acceptEdits --permission-prompts none
 """
 # Changes to nothing else need no model. Other Markdown can be part of the product, such as a prompt, and docs/plans/ instructs the agent.
@@ -77,7 +77,7 @@ BOX = re.compile(r"^\s*- \[[ xX]\] (\S.*(?:\n(?!\s*- |\s*\n).+)*)", re.M)
 
 
 def command(model: str) -> str:
-    return CLAUDE.replace("--model haiku ", f"--model {model} ")
+    return CLAUDE.replace("--model sonnet ", f"--model {model} ")
 
 
 class Unclear(Exception):

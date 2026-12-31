@@ -27,8 +27,8 @@ isolation: container
 # off   = nobody but the author.
 acceptance: on
 
-# Which model reviews: haiku, sonnet or opus. The larger, the more usage, and the more it finds. haiku is also the meaning when the line is missing.
-reviewer: haiku
+# Which model reviews: haiku, sonnet or opus. The larger, the more usage. sonnet is also the meaning when the line is missing.
+reviewer: sonnet
 
 # The stack of each code folder. This decides which jobs CI runs.
 # folder: profile      (profiles: python, java, javascript, rust; TypeScript uses javascript)

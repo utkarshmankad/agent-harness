@@ -860,7 +860,7 @@ class RealContainer(Boxed):
             start = next(e for e in events if e.get("subtype") == "init")
             self.assertEqual(sorted(start["tools"]), ["Glob", "Grep", "Read", "Write"], out[-2000:])
             self.assertEqual(start["mcp_servers"], [])
-            self.assertIn("haiku", start["model"])
+            self.assertIn("sonnet", start["model"])
             self.assertIn("BLUEBIRD", next(e for e in events if e["type"] == "result")["result"])
 
     def test_the_image_brings_the_fixed_versions(self):
