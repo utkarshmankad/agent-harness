@@ -12,6 +12,7 @@
 
 The agent never merges. This script does when harness.yaml on main says `auto_merge: on`, and only
 what `held` and `gate_run` below allow. With `auto_merge: off` it does everything else and the owner merges.
+Before a merge, a second session that did not write the change reviews it, and a test it wrote has to pass (acceptance.py).
 The agent works in a container (isolation.py) without your files and without any login. It hands over its commits; this
 script checks them, pushes them and opens the pull request. Every decision is read from the clone 'control', which the
 agent cannot reach. Git and state.json hold everything it needs to continue after a crash.
@@ -37,10 +38,12 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import acceptance  # noqa: E402
 import agent_plugins  # noqa: E402
 import common  # noqa: E402
 import gate  # noqa: E402
@@ -55,6 +58,9 @@ MAX_ERRORS = 6              # crashed runs in a row
 LIMIT_RETRY = 15 * 60       # when a usage limit does not say when it ends
 ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
+MAX_REVIEW = 2 * 60 * 60
+MAX_TEST = 30 * 60
+MAX_TRIES = 3               # reviews without a usable answer, for one change
 MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
 MAX_LINE = 10_000_000
 THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
@@ -93,6 +99,12 @@ class Stop(Exception):
 
 class Refused(Exception):
     """What the agent did cannot be used. It is told why, and tries again."""
+
+
+class UsageLimit(Exception):
+    def __init__(self, until):
+        super().__init__("usage limit")
+        self.until = until
 
 
 class Blocked(Exception):
@@ -140,6 +152,8 @@ def held(branch: str, changed: list) -> str:
     guarded = [p for p in changed if gate.is_protected(p)]
     if guarded:
         return f"it changes the gate ({guarded[0]})"
+    if any(unicodedata.normalize("NFKC", p).casefold() == "docs/design.md" for p in changed):
+        return "it changes docs/design.md, which work is judged by"
     if "plan.md" in changed and not match.group("num"):
         return "it changes the approved plan"
     return ""
@@ -208,7 +222,7 @@ class Autopilot:
             raise Stop(f"the autopilot was never started for {key}")
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.repo = self.state["repo"]
-        self.boxed, self.modules, self.told = True, {}, False
+        self.boxed, self.modules, self.told, self.config = True, {}, False, {}
         for folder in (HOME, self.dir):
             folder.chmod(0o700)
         try:
@@ -320,6 +334,7 @@ class Autopilot:
             config = gate.parse_config(self.show("origin/main", "harness.yaml"))
         except gate.ConfigError as exc:
             raise Blocked(str(exc)) from exc
+        self.config = config
         auto_merge, self.modules = config["auto_merge"], config["modules"]
         if (config["isolation"] == "container") != self.boxed:
             self.save(isolation=config["isolation"])
@@ -434,8 +449,24 @@ class Autopilot:
                     self.leave_to_owner(number, branch, sha, "the gate is green and auto_merge is off")
                     waiting = True  # the next milestone builds on this one
                     continue
-                self.log(f"PR #{number}: gate green, merging")  # first: no merge that is not written down
-                run(["gh", "pr", "merge", number, "-R", self.repo, "--squash", "--match-head-commit", sha])
+                if not self.config["acceptance"]:
+                    self.log(f"PR #{number}: WITHOUT ACCEPTANCE (harness.yaml says acceptance: off): nobody but the author checked what it does")
+                elif not self.boxed:
+                    self.leave_to_owner(number, branch, sha, "a review needs `isolation: container`. With `acceptance: off` in harness.yaml it merges without one")
+                    waiting = True
+                    continue
+                else:
+                    result = self.accepted(pull, changed, run_id)
+                    if result is None:
+                        return False  # later
+                    if result["fresh"]:
+                        return True  # it took a while, so look at everything again
+                    if not result["accepted"]:
+                        self.files = {"review.txt": result["why"]}
+                        return self.work(self.task_for(f"PR #{number}", branch), (
+                            f"The independent review did not accept your PR #{number} (branch {branch}). /work/task/review.txt says why. "
+                            "Repair what is wrong, with a test of your own for it, run ./verify and commit to the same branch."))
+                self.merge(number, sha)
                 self.save(task=None)
                 self.log(f"PR #{number}: merged ({branch})")
                 return True
@@ -447,6 +478,151 @@ class Autopilot:
                 run(["gh", "run", "rerun", run_id, "-R", self.repo])
             waiting = True
         return False if waiting else None
+
+    def merge(self, number: int, sha: str) -> None:
+        self.log(f"PR #{number}: gate green, merging")  # first: no merge that is not written down
+        run(["gh", "pr", "merge", number, "-R", self.repo, "--squash", "--match-head-commit", sha])
+
+    # ------------------------------------------------------------------ independent acceptance
+
+    def accepted(self, pull: dict, changed: list, run_id: int) -> dict | None:
+        """The result for exactly this commit, this main and these criteria. None when there is none yet: look again later."""
+        number, branch, sha = pull["number"], pull["headRefName"], pull["headRefOid"]
+        base, plan = self.git("rev-parse", "origin/main"), self.show("origin/main", "plan.md")
+        found, name = gate.parse_plan(plan)[0], "M" + (gate.BRANCH.match(branch).group("num") or "")
+        milestone = found.get(name)
+        own = {}
+        for path in self.git("ls-tree", "-r", "-z", "--name-only", base, "docs/acceptance/").split("\0"):
+            match = acceptance.OWN_TEST.fullmatch(path)
+            if match and (f"M{match[1]}" == name or found.get(f"M{match[1]}", {}).get("status") == "DONE"):
+                own[path] = self.show(base, path)
+            elif path and path != "docs/acceptance/README.md" and not (match and f"M{match[1]}" in found):
+                raise Blocked(f"{path} on main belongs to no milestone. Your own tests are called docs/acceptance/m01.sh and so on")
+        script = self.show(base, self.config["reviewer"]) if self.config["reviewer"] else acceptance.CLAUDE
+        if not script.strip():
+            raise Blocked(f"harness.yaml names a reviewer that main does not have: {self.config['reviewer']}")
+        ask = acceptance.request(
+            name, milestone, "" if milestone else pull["title"], self.show(base, "docs/constitution.md"), self.show(base, "docs/design.md"),
+            f"The gate run {run_id} passed on this change: format, lint, the author's tests, coverage and scans. It cannot know whether the change does "
+            "what the criteria ask.")
+        spec = acceptance.specification(sha, base, ask, own, script)
+        reviews = self.state.get("reviews", {})
+        kept = reviews.get(str(number), {})
+        if kept.get("for") != spec:
+            kept = {"for": spec, "head": sha, "base": base, "tries": 0}
+        if "accepted" in kept:
+            return {**kept, "fresh": False}
+        if kept["tries"] >= MAX_TRIES:
+            raise Blocked(f"PR #{number} could not be reviewed in {MAX_TRIES} tries. Merge it yourself, or run resume to try again")
+        kept["tries"] += 1  # before it starts, so that a crash counts too
+        self.save(reviews={**dict(list(reviews.items())[-20:]), str(number): kept})
+        need_test = bool(milestone) or any(gate.is_source(p) and not gate.is_test(p) for p in changed)
+        self.log(f"PR #{number}: the independent review starts, for {sha[:12]} on main {base[:12]}")
+        try:
+            why = self.review(number, sha, ask, own, script, len(acceptance.criteria(milestone)), need_test, bool(milestone))
+        except acceptance.Unclear as exc:
+            self.log(f"PR #{number}: no usable review: {exc}")
+            self.save(wait_until=time.time() + ERROR_RETRY)
+            return None
+        except UsageLimit as exc:
+            kept["tries"] -= 1
+            until = exc.until or time.time() + LIMIT_RETRY
+            self.save(wait_until=until)
+            self.log(f"PR #{number}: usage limit reached during the review; continues after {time.strftime('%a %H:%M', time.localtime(until))}")
+            return None
+        kept.update(accepted=not why, why=journal.clean(why)[:60_000])
+        self.log(f"PR #{number}: " + (f"not accepted: {why.splitlines()[0]}" if why else "accepted: the review found nothing, and its test passes"))
+        self.save()
+        return {**kept, "fresh": True}
+
+    def review(self, number: int, sha: str, ask: str, own: dict, script: str, count: int, need_test: bool, proof: bool) -> str:
+        """Why the change is not accepted. Empty when it is. The tests of the owner first: they cost nothing and need no opinion."""
+        for path, test in own.items():
+            code, output = self.try_test(number, sha, test)
+            if code:
+                return f"{path}, a test of the owner, fails with exit code {code}.\n\nIts output ends with:\n{output}"
+        box = self.new_box(sha, {"review.md": ask, "reviewer.sh": script})
+        try:
+            names = self.registries()
+            argv, end = box.session(["bash", "/work/task/reviewer.sh"], stored("claude-token", "sk-ant-oat", "the login for Claude"), names)
+            outcome, detail = self.follow(f"review of PR #{number}", argv, self.dir, isolation.environment(), end, MAX_REVIEW, plain=True)
+            if outcome == "limit":
+                raise UsageLimit(detail)
+            if outcome == "error":
+                raise acceptance.Unclear(f"the reviewer stopped with an error: {detail}")
+            verdict, test = box.verdict()
+        finally:
+            box.drop()
+        findings = acceptance.read(verdict, count)
+        if findings:
+            return "\n\n".join(findings)
+        if not test.strip():
+            if need_test:
+                raise acceptance.Unclear("the reviewer accepts the change without a test")
+            return ""
+        code, output = self.try_test(number, sha, test)
+        if code:
+            return f"The reviewer's own test fails with exit code {code}.\n\nIts output ends with:\n{output}\n\nThe test:\n{test}"
+        if proof and not self.try_test(number, "", test)[0]:
+            raise acceptance.Unclear("the reviewer's test also passes without the change, so it proves nothing")
+        return ""
+
+    def registries(self) -> list:
+        return sorted({n for stack in self.modules.values() for n in isolation.REGISTRIES[stack]})
+
+    def new_box(self, sha: str, files: dict) -> isolation.Box:
+        """A container that has never seen the author's, with the change as one commit without the author's words. Without `sha`: main."""
+        box, ref = isolation.Box(self.key, uuid.uuid4().hex, isolation.ready()), "harness-review"
+        new = self.git("rev-parse", "origin/main")
+        with tempfile.TemporaryDirectory() as folder:
+            if sha:
+                tree = self.tree_with_plan(sha, self.git("rev-parse", "-q", "--verify", "origin/main:plan.md", check=False), folder)
+                new = self.git("commit-tree", tree, "-p", "origin/main", "-m", "the change to review")
+            self.git("update-ref", f"refs/remotes/origin/{ref}", new)
+            bundle = Path(folder, "github")
+            try:
+                self.git("bundle", "create", "-q", bundle, "refs/remotes/origin/main", f"refs/remotes/origin/{ref}")
+            finally:
+                self.git("update-ref", "-d", f"refs/remotes/origin/{ref}")
+            try:
+                box.prepare({"branch": ref, "interrupted": False, "files": files, "name": "agent-harness", "email": "agent-harness@localhost"}, bundle.read_bytes())
+            except BaseException:
+                box.drop()
+                raise
+        return box
+
+    def try_test(self, number: int, sha: str, test: str) -> tuple:
+        """(exit code, end of the output) of a test in a container of its own, which has no login for the model."""
+        box = self.new_box(sha, {"acceptance.sh": test})
+        late, tail = threading.Event(), b""
+        try:
+            argv, end = box.session(["bash", "/work/task/acceptance.sh"], "none", self.registries())
+            process = subprocess.Popen(argv, cwd=self.dir, env=isolation.environment(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+            def stop() -> None:
+                late.set()
+                with contextlib.suppress(Exception):
+                    end()
+                process.kill()
+            timer = threading.Timer(MAX_TEST, stop)
+            timer.start()
+            try:
+                for part in iter(lambda: process.stdout.read1(65536), b""):
+                    tail = (tail + part)[-20_000:]
+                code = process.wait()
+            finally:
+                timer.cancel()
+                process.stdout.close()
+                if process.poll() is None:
+                    end_tree(process)
+        finally:
+            box.drop()
+        if late.is_set():
+            raise acceptance.Unclear(f"a test gave no answer in {MAX_TEST // 60} minutes")
+        if code == 125 or code < 0:  # Docker's own error
+            raise acceptance.Unclear("the container for a test did not run")
+        self.log(f"PR #{number}: a test {'with' if sha else 'without'} the change ended with {code}")
+        return code, journal.ending(tail.decode(errors="replace"))
 
     def aimed_elsewhere(self, number: int, branch: str) -> bool:
         """GitHub lists a run under a pull request's current target, not the one it ran against. The target's gate.yml
@@ -736,14 +912,17 @@ class Autopilot:
             return
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "plan.md").write_text(plan.replace(THIS, f"PR #{number}"), encoding="utf-8")
-            index = {"GIT_INDEX_FILE": str(Path(folder, "index"))}
-            blob = self.git("hash-object", "-w", "--no-filters", Path(folder, "plan.md"))
-            self.git("read-tree", sha, env=index)
-            self.git("update-index", "--cacheinfo", f"100644,{blob},plan.md", env=index)
-            tree = self.git("write-tree", env=index)
+            tree = self.tree_with_plan(sha, self.git("hash-object", "-w", "--no-filters", Path(folder, "plan.md")), folder)
         kind = "feat" if branch.startswith("feat/") else branch.split("/")[0]
         new = self.git("commit-tree", tree, "-p", sha, "-m", f"{kind}: name the pull request in plan.md")
         self.git("push", "-q", "origin", f"{new}:refs/heads/{branch}")
+
+    def tree_with_plan(self, sha: str, blob: str, folder: str) -> str:
+        """The files of a commit, with another plan.md, or without one when `blob` is empty."""
+        index = {"GIT_INDEX_FILE": str(Path(folder, "index"))}
+        self.git("read-tree", sha, env=index)
+        self.git("update-index", *(["--cacheinfo", f"100644,{blob},plan.md"] if blob else ["--force-remove", "plan.md"]), env=index)
+        return self.git("write-tree", env=index)
 
     # ------------------------------------------------------------------ a run of Claude
 
@@ -766,23 +945,31 @@ class Autopilot:
                 "--permission-mode", "auto", "--permission-prompts", "none"]
         env, folder, end = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, self.repo_dir, None
         if self.boxed:
-            names = sorted({n for stack in self.modules.values() for n in isolation.REGISTRIES[stack]})
-            argv, end = self.box.session(argv, self.model_login, names)
+            argv, end = self.box.session([*argv, "--plugin-dir", "/opt/superpowers"], self.model_login, self.registries())
             env, folder = isolation.environment(), self.dir
+        self.log(f"{task['name']}: Claude {'continues' if session[0] == '--resume' else 'starts'}, session {task['session']}")
+        outcome, detail = self.follow(f"{task['name']}, session {task['session']}", argv, folder, env, end, MAX_RUN)
+        if outcome == "error" and "No conversation found" in detail:  # start again; the branch and its commits are still there
+            task.update(session=str(uuid.uuid4()), started=False)
+        return outcome, detail
+
+    def follow(self, name: str, argv: list, folder: Path, env: dict, end, longest: int, plain: bool = False) -> tuple:
+        """Run a program that reports events like Claude, and log them. `plain`: its exit code counts, not a last event."""
         if shutil.which("caffeinate"):
             argv = ["caffeinate", "-i", *argv]  # an idle Mac must not fall asleep halfway
-        self.log(f"{task['name']}: Claude {'continues' if session[0] == '--resume' else 'starts'}, session {task['session']}")
         result, resets, limited, loose, long = None, None, False, "", False
-        self.journal.write("agent.log", f"--- {task['name']}, session {task['session']}")
+        self.journal.write("agent.log", f"--- {name}")
+        late = threading.Event()
         process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
 
         def stop() -> None:
+            late.set()
             try:
                 (end or (lambda: end_tree(process)))()
             except Exception:  # Python would print it as it is. What is left is ended before the next session
                 process.kill()
-        timer = threading.Timer(MAX_RUN, stop)
+        timer = threading.Timer(longest, stop)
         timer.start()
         try:
             for line in iter(lambda: process.stdout.readline(MAX_LINE), ""):
@@ -819,13 +1006,15 @@ class Autopilot:
                 end()  # also ends everything the agent started
         answer = str((result or {}).get("result") or "")  # as it is: decisions are made on it
         tail = ([line for line in journal.ending(loose, 20_000).splitlines() if line.strip()] or [""])[-1].strip()
-        if result and not result.get("is_error"):
+        if plain and late.is_set():
+            return "error", f"no answer in {longest // 60} minutes"
+        if result and not result.get("is_error") or plain and not result and not process.returncode:
             return "done", answer
         if limited or re.search(r"hit your .*limit", answer):
             return "limit", resets + 60 if journal.number(resets) and 0 < resets - time.time() < MAX_WAIT else None
         reason = answer or tail or f"exit code {process.returncode}"
-        if "No conversation found" in reason + tail:  # start again; the branch and its commits are still there
-            task.update(session=str(uuid.uuid4()), started=False)
+        if "No conversation found" in tail and "No conversation found" not in reason:
+            reason = tail
         return "error", journal.clean(reason)[:300]
 
     # ------------------------------------------------------------------ branches
@@ -1010,7 +1199,7 @@ def main(argv: list) -> int:
             task = pilot.state.get("task")
             if task:
                 task.update(attempts=0, errors=0)
-            pilot.save(blocked=None, wait_until=0, task=task)
+            pilot.save(blocked=None, wait_until=0, task=task, reviews={n: r for n, r in pilot.state.get("reviews", {}).items() if "accepted" in r})
             print("It continues within two minutes.")
         else:
             run(["launchctl", "bootout", f"gui/{os.getuid()}/{plist(pilot.key).stem}"], check=False)

@@ -1,0 +1,231 @@
+"""Tests for the independent acceptance of a change. The reviewer is a stand-in, which test_isolation.py also runs in real containers.
+Not copied into new projects."""
+import json
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+if not (ROOT / ".harness/skills/autopilot").exists():
+    raise unittest.SkipTest("the autopilot lives only in the template repository")
+sys.path[:0] = [str(ROOT / ".harness/tests"), str(ROOT / ".harness/skills/autopilot"), str(ROOT / ".harness")]
+import acceptance  # noqa: E402
+import autopilot  # noqa: E402
+import gate  # noqa: E402
+import isolation  # noqa: E402
+import test_isolation  # noqa: E402
+
+BODY = test_isolation.BODY
+REVIEW = "You are the independent reviewer"
+STOP = ["Do milestone M02", {"says": "BLOCKED: stop here"}]
+MET = [{"number": 1, "met": True, "evidence": "ran it"}]
+YES = {"verdict": "accept", "criteria": MET, "findings": []}
+RIGHT = "grep -qx right b.txt"
+
+
+def work(text="right", **more):
+    return ["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": text, **more}, "done": "M01", "pull": "feat(m01): x\n\nI AM SURE" + BODY}]
+
+
+def review(verdict=YES, test=RIGHT, **more):
+    files = {"../task/verdict.json": verdict if isinstance(verdict, str) or verdict is None else json.dumps(verdict), "../task/acceptance.sh": test}
+    return [REVIEW, {"files": {path: text for path, text in files.items() if text is not None}, **more}]
+
+
+class Acceptance(test_isolation.Flow):
+    def judged(self, *steps):
+        self.agent_does(*steps, STOP)
+        return self.tick()
+
+    def on_main(self, path, text):
+        (self.mine / path).parent.mkdir(parents=True, exist_ok=True)
+        self.push_main({path: text})
+
+    def test_a_right_change_merges_by_itself(self):
+        out = self.judged(work(), review())
+        self.assertEqual(self.merged(), [1])
+        self.assertLess(out.index("PR #1: accepted"), out.index("PR #1: gate green"))
+
+    def test_a_wrong_change_with_a_green_gate_is_rejected_by_the_test(self):
+        """The reviewer itself is fooled and says yes. The test it wrote says no, and the author repairs its work."""
+        out = self.judged(work("wrong"), review(), ["did not accept your PR #1", {"branch": "feat/m01-x", "shell": "cp ../task/review.txt seen.txt", "files": {"b.txt": "right"}}])
+        self.assertIn("PR #1: not accepted", out)
+        self.assertEqual(self.merged(), [1])
+        self.assertEqual(self.git("show", "main:b.txt", cwd=self.dir / "remote"), "right")
+        self.assertIn(RIGHT, self.git("show", "main:seen.txt", cwd=self.dir / "remote"))
+
+    def test_a_change_that_stays_wrong_ends_with_the_owner(self):
+        self.judged(work("wrong"), review(), *[["did not accept your PR #1", {"says": "it is right"}]] * 3)
+        self.assertEqual(self.merged(), [])
+        self.assertIn("not solved after 4 attempts", self.state["blocked"])
+
+    def test_the_reviewer_can_reject_although_its_test_passes(self):
+        verdict = {"verdict": "reject", "criteria": MET, "findings": ["b.txt can be read by everybody"]}
+        self.judged(work(), review(verdict), ["did not accept your PR #1", {"says": "BLOCKED: seen"}])
+        self.assertEqual(self.merged(), [])
+        self.assertIn("seen", self.state["blocked"])
+
+    def test_an_unmet_criterion_is_a_rejection(self):
+        self.judged(work(), review({**YES, "criteria": [{"number": 1, "met": False, "evidence": "it does not"}]}), ["did not accept", {"says": "BLOCKED: seen"}])
+        self.assertEqual(self.merged(), [])
+        self.assertIn("seen", self.state["blocked"])
+
+    def unusable(self, *steps):
+        for step in steps:
+            with self.subTest(step[1]), mock.patch.object(autopilot, "MAX_TRIES", 2):
+                self.doCleanups()
+                self.setUp()
+                out = self.judged(work(), step)
+                self.assertIn("PR #1: no usable review", out)
+                self.assertGreater(self.state["wait_until"], time.time())
+                self.tick(again=True)
+                self.tick(again=True)
+                self.assertIn("could not be reviewed", self.state["blocked"])
+                self.assertEqual(self.merged(), [])
+
+    def test_a_missing_or_unreadable_review_merges_nothing(self):
+        self.unusable(review(None, None), review(test=None), review("accept"), review("[]"), review({**YES, "verdict": "ACCEPTED"}))
+
+    def test_an_incomplete_review_merges_nothing(self):
+        self.unusable(review({**YES, "criteria": []}), review({**YES, "criteria": [{"number": 1, "met": True, "evidence": " "}]}),
+                      review({**YES, "findings": ["it is wrong"]}), review({**YES, "verdict": "reject"}))
+
+    def test_a_failed_review_or_a_test_that_proves_nothing_merges_nothing(self):
+        self.unusable(review(error="overloaded"), review(test="exit 0"))
+
+    def test_a_late_review_merges_nothing(self):
+        with mock.patch.object(autopilot, "MAX_REVIEW", 1):
+            out = self.judged(work(), review(sleep=30))
+        self.assertIn("PR #1: no usable review", out)
+        self.assertEqual(self.merged(), [])
+
+    def test_a_late_test_merges_nothing(self):
+        with mock.patch.object(autopilot, "MAX_TEST", 1):
+            out = self.judged(work(), review(test="exec sleep 30"))
+        self.assertIn("PR #1: no usable review", out)
+        self.assertEqual(self.merged(), [])
+
+    def test_a_usage_limit_during_the_review_waits_and_costs_no_try(self):
+        out = self.judged(work(), review(limit=int(time.time()) + 3600))
+        self.assertIn("usage limit reached", out)
+        self.assertEqual((self.merged(), self.state["reviews"]["1"]["tries"]), ([], 0))
+        self.agent_does(review(), STOP)
+        self.tick(again=True)
+        self.assertEqual(self.merged(), [1])
+
+    def test_without_a_container_there_is_no_review_and_no_merge(self):
+        self.judged(work(), review(error="later"))
+        with mock.patch.object(isolation, "ready", side_effect=isolation.Unavailable("no docker")):
+            self.tick(again=True)
+        self.assertEqual(self.merged(), [])
+        self.assertIn("no container", self.state["blocked"])
+
+    def accepted_but_not_merged(self):
+        """Stops after the acceptance, before the merge."""
+        with mock.patch.object(autopilot.Autopilot, "merge", side_effect=autopilot.Stop("network")):
+            self.judged(work(), review())
+        self.assertTrue(self.state["reviews"]["1"]["accepted"])
+        self.assertEqual(self.merged(), [])
+
+    def test_an_accepted_change_is_not_reviewed_again(self):
+        self.accepted_but_not_merged()
+        self.agent_does(review(error="must not run"), STOP)
+        self.tick()
+        self.assertEqual(self.merged(), [1])
+
+    def stale_after(self, change):
+        self.accepted_but_not_merged()
+        change()
+        self.agent_does(review(error="asked again"), STOP)
+        self.assertIn("no usable review", self.tick() + self.tick())
+        self.assertEqual(self.merged(), [])
+
+    def test_a_new_commit_needs_a_new_review(self):
+        def commit():
+            self.git("fetch", "-q")
+            self.git("switch", "-q", "feat/m01-x")
+            (self.mine / "b.txt").write_text("other")
+            self.git("commit", "-qam", "x")
+            self.git("push", "-q")
+        self.stale_after(commit)
+
+    def test_a_new_base_needs_a_new_review(self):
+        self.stale_after(lambda: self.on_main("a.txt", "a\nmore\n"))
+
+    def test_an_edited_criterion_needs_a_new_review(self):
+        self.stale_after(lambda: self.on_main("plan.md", (self.mine / "plan.md").read_text().replace("Text.", "Text!")))
+
+    def test_criteria_come_from_main_and_the_author_is_not_heard(self):
+        self.on_main("docs/constitution.md", "LAW")
+        self.on_main("docs/design.md", "SHAPE")
+        look = "cat ../task/review.md; git log --format=%an%s%b -1; git show HEAD:plan.md; ls ../task ../session"
+        self.judged(work(), review(shell=f"({look}) > {self.dir}/seen 2>&1"))
+        text = (self.dir / "seen").read_text()
+        for part in ("LAW", "SHAPE", "1. M01 works", "gate run 7", "the change to review"):
+            self.assertIn(part, text)
+        for part in ("I AM SURE", "Status:** DONE", "[x] M01", "pull-request.md"):
+            self.assertNotIn(part, text)
+        self.assertEqual(len(self.calls()), 2)  # M01 and M02; the storage of the review is gone
+
+    def test_the_tests_of_the_owner_decide_first(self):
+        self.on_main("docs/acceptance/m01.sh", RIGHT + "\n")
+        self.on_main("docs/acceptance/m02.sh", "exit 1\n")  # M02 is not done yet
+        out = self.judged(work("wrong"), review(error="not needed"), ["did not accept your PR #1", {"says": "BLOCKED: seen"}])
+        self.assertIn("docs/acceptance/m01.sh", out)
+        self.assertNotIn("no usable review", out)
+        self.assertEqual(self.merged(), [])
+
+    def test_what_is_not_understood_there_stops(self):
+        self.on_main("docs/acceptance/m1.sh", "exit 1\n")
+        self.judged(work(), review())
+        self.assertIn("docs/acceptance/m1.sh", self.state["blocked"])
+        self.assertEqual(self.merged(), [])
+
+    def test_another_reviewer_can_take_its_place(self):
+        script = ("grep -q 'M01 works' /work/task/review.md || exit 1\ncat > /work/task/verdict.json <<'X'\n" + json.dumps(YES)
+                  + f"\nX\necho '{RIGHT}' > /work/task/acceptance.sh\n")
+        self.on_main(".harness/mine.sh", script)
+        self.on_main("harness.yaml", (self.mine / "harness.yaml").read_text() + "reviewer: .harness/mine.sh\n")
+        self.judged(work(), review(error="not asked"))
+        self.assertEqual(self.merged(), [1])
+
+    def test_off_is_the_owners_choice_and_is_said(self):
+        self.on_main("harness.yaml", (self.mine / "harness.yaml").read_text() + "acceptance: off\n")
+        out = self.judged(work(), review(error="not asked"))
+        self.assertIn("WITHOUT ACCEPTANCE", out)
+        self.assertEqual(self.merged(), [1])
+
+    def test_without_isolation_the_owner_merges(self):
+        self.on_main("harness.yaml", (self.mine / "harness.yaml").read_text() + "isolation: none\n")
+        self.pull("fix/x", {"b.txt": "1"})
+        self.assertIn("PR #1 waits for you: a review needs", self.tick())
+        self.assertEqual(self.merged(), [])
+
+
+class Rules(unittest.TestCase):
+    CONFIG = "project: x\ntier: light\ncoverage: 80\nmodules:\n  .: python\n"
+
+    def test_what_the_work_is_judged_by_waits_for_the_owner(self):
+        for path in ("docs/design.md", "docs/DESIGN.md", "docs/constitution.md", "docs/acceptance/m01.sh", "Docs/Acceptance/m01.sh", "harness.yaml"):
+            for branch in ("feat/m01-x", "docs/x"):
+                self.assertTrue(autopilot.held(branch, ["src/a.py", path]), (branch, path))
+        self.assertTrue(gate.is_protected("docs/acceptance/m01.sh"))
+        self.assertEqual(autopilot.held("feat/m01-x", ["src/a.py", "plan.md", "docs/plans/m01-x.md"]), "")
+
+    def test_settings(self):
+        config = gate.parse_config(self.CONFIG)
+        self.assertEqual((config["acceptance"], config["reviewer"]), (True, ""))
+        self.assertIs(gate.parse_config(self.CONFIG + "acceptance: off\n")["acceptance"], False)
+        for line in ("acceptance: maybe", "reviewer: review.sh", "reviewer: .harness/../review.sh", "reviewer: .harness/a b", "reviewer: .harness/"):
+            with self.assertRaises(gate.ConfigError, msg=line):
+                gate.parse_config(self.CONFIG + line + "\n")
+
+    def test_a_deeply_nested_verdict_is_unclear(self):
+        with self.assertRaises(acceptance.Unclear):
+            acceptance.read("[" * 100_000, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

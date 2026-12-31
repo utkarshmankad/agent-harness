@@ -102,7 +102,7 @@ if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exi
 say(type="result", is_error=False, result=do.get("says", "ok"))
 """
 MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR:** PR of {0}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
-CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nisolation: none\nmodules:\n  .: python\n"
+CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nisolation: none\nacceptance: off\nmodules:\n  .: python\n"
 
 
 class Pilot(unittest.TestCase):
