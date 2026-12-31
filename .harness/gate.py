@@ -116,11 +116,10 @@ def parse_config(text: str) -> dict:
     cfg["auto_merge"] = cfg["auto_merge"] == "on"
     if cfg.setdefault("isolation", "container") not in ("container", "none"):
         raise ConfigError("harness.yaml: 'isolation' must be container or none")
-    if cfg.setdefault("acceptance", "on") not in ("on", "off"):
-        raise ConfigError("harness.yaml: 'acceptance' must be on or off")
-    cfg["acceptance"] = cfg["acceptance"] == "on"
-    if not re.fullmatch(r"(\.harness(/\w[\w.-]*)+)?", cfg.setdefault("reviewer", "")):
-        raise ConfigError("harness.yaml: 'reviewer' must be a script in .harness/")
+    if cfg.setdefault("acceptance", "on") not in ("on", "tests", "off"):
+        raise ConfigError("harness.yaml: 'acceptance' must be on, tests or off")
+    if not re.fullmatch(r"haiku|sonnet|opus|\.harness(/\w[\w.-]*)+", cfg.setdefault("reviewer", "sonnet")):
+        raise ConfigError("harness.yaml: 'reviewer' must be haiku, sonnet, opus or a script in .harness/")
     if not re.fullmatch(r"\d{1,3}", cfg.get("coverage", "")) or not 50 <= int(cfg["coverage"]) <= 100:
         raise ConfigError("harness.yaml: 'coverage' must be a whole number from 50 to 100")
     cfg["coverage"] = int(cfg["coverage"])

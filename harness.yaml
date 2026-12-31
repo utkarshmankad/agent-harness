@@ -22,9 +22,13 @@ auto_merge: on
 isolation: container
 
 # Who checks that a change does what its milestone asks, before the autopilot merges it?
-# on  = a second session that did not write it, with a test of its own. Also when the line is missing. Needs the container.
-# off = nobody but the author.
+# on    = a second session that did not write it, with a test of its own. Also when the line is missing. Needs the container.
+# tests = only your own tests in docs/acceptance/. Uses no model. Without a test for the milestone, the pull request waits for you.
+# off   = nobody but the author.
 acceptance: on
+
+# Which model reviews: haiku, sonnet or opus. The larger, the more usage. sonnet is also the meaning when the line is missing.
+reviewer: sonnet
 
 # The stack of each code folder. This decides which jobs CI runs.
 # folder: profile      (profiles: python, java, javascript, rust; TypeScript uses javascript)

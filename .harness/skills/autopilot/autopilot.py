@@ -459,7 +459,7 @@ class Autopilot:
                     self.leave_to_owner(number, branch, sha, "the gate is green and auto_merge is off")
                     waiting = True  # the next milestone builds on this one
                     continue
-                if not self.config["acceptance"]:
+                if self.config["acceptance"] == "off":
                     self.log(f"PR #{number}: WITHOUT ACCEPTANCE (harness.yaml says acceptance: off): nobody but the author checked what it does")
                 elif not self.boxed:
                     self.leave_to_owner(number, branch, sha, "a review needs `isolation: container`. With `acceptance: off` in harness.yaml it merges without one")
@@ -469,6 +469,10 @@ class Autopilot:
                     result = self.accepted(pull, changed)
                     if result is None:
                         return False  # later
+                    if "owner" in result:
+                        self.leave_to_owner(number, branch, sha, result["owner"])
+                        waiting = True
+                        continue
                     if result["fresh"]:
                         return True  # it took a while, so look at everything again
                     if not result["accepted"]:
@@ -508,9 +512,14 @@ class Autopilot:
                 own[path] = self.show(base, path)
             elif path and path != "docs/acceptance/README.md" and not (match and f"M{match[1]}" in found):
                 raise Blocked(f"{path} on main belongs to no milestone. Your own tests are called docs/acceptance/m01.sh and so on")
-        script = self.show(base, self.config["reviewer"]) if self.config["reviewer"] else acceptance.CLAUDE
+        reviewer, only_tests = self.config["reviewer"], self.config["acceptance"] == "tests"
+        mine = f"docs/acceptance/{name.lower()}.sh" if milestone else ""
+        if only_tests and (mine not in own if mine else not own):
+            return {"owner": f"there is no {mine or 'finished milestone with a test in docs/acceptance/'}, and harness.yaml says acceptance: tests"}
+        script = "no model" if only_tests or all(acceptance.DOCUMENTS.fullmatch(p) for p in changed) else \
+            self.show(base, reviewer) if "/" in reviewer else acceptance.command(reviewer)
         if not script.strip():
-            raise Blocked(f"harness.yaml names a reviewer that main does not have: {self.config['reviewer']}")
+            raise Blocked(f"harness.yaml names a reviewer that main does not have: {reviewer}")
         ask, untitled = (acceptance.request(
             name, milestone, title, self.show(base, "docs/constitution.md"), self.show(base, "docs/design.md"),
             "The gate passed on this change: format, lint, the author's tests, coverage and scans. It cannot know whether the change does "
@@ -536,9 +545,11 @@ class Autopilot:
         kept["tries"] += 1  # before it starts, so that a crash counts too
         self.save(reviews={**dict(list(reviews.items())[-20:]), str(number): kept})
         need_test = bool(milestone) or not all(p.endswith(".md") for p in changed)
-        self.log(f"PR #{number}: the independent review starts, for {sha[:12]} on main {base[:12]}")
+        self.log(f"PR #{number}: the independent {'check' if script == 'no model' else 'review'} starts, for {sha[:12]} on main {base[:12]}")
         try:
-            why = self.review(number, sha, {"review.md": ask, "reviewer.sh": script, **({"earlier.md": kept["earlier"]} if kept["earlier"] else {})}, own, len(acceptance.criteria(milestone)), need_test, bool(milestone))
+            why = self.own_tests(number, sha, own, mine if only_tests else "")
+            if not why and script != "no model":
+                why = self.review(number, sha, {"review.md": ask, "reviewer.sh": script, **({"earlier.md": kept["earlier"]} if kept["earlier"] else {})}, len(acceptance.criteria(milestone)), need_test, bool(milestone))
         except acceptance.Unclear as exc:
             self.log(f"PR #{number}: no usable review: {exc}")
             kept["last"] = journal.clean(exc)[:300]
@@ -552,16 +563,23 @@ class Autopilot:
             self.log(f"PR #{number}: usage limit reached during the review; continues after {time.strftime('%a %H:%M', time.localtime(until))}")
             return None
         kept.update(accepted=not why, earlier=kept["earlier"] if why else "", why=journal.clean(why)[:60_000])
-        self.log(f"PR #{number}: " + (f"not accepted: {why.splitlines()[0]}" if why else "accepted: the review found nothing, and its test passes"))
+        self.log(f"PR #{number}: " + (f"not accepted: {why.splitlines()[0]}" if why else "accepted: " + (
+            "the review found nothing, and its test passes" if script != "no model" else "the tests of the owner pass" if only_tests else "only documentation changed, so no model was asked")))
         self.save()
         return {**kept, "fresh": True}
 
-    def review(self, number: int, sha: str, given: dict, own: dict, count: int, need_test: bool, proof: bool) -> str:
-        """Why the change is not accepted. Empty when it is. The tests of the owner first: they cost nothing and need no opinion."""
+    def own_tests(self, number: int, sha: str, own: dict, proof: str) -> str:
+        """Why the change is not accepted. Empty when it is. These come first: they cost nothing and need no opinion."""
         for path, test in own.items():
             code, output = self.try_test(number, sha, test)
             if code:
                 return f"{path}, a test of the owner, fails with exit code {code}.\n\n{acceptance.quoted(output)}"
+        if proof and not self.try_test(number, "", own[proof])[0]:  # nothing else decides, and only the owner can repair it
+            raise Blocked(f"{proof} also passes without the change of PR #{number}, so it proves nothing. Repair it on main, or merge the pull request yourself")
+        return ""
+
+    def review(self, number: int, sha: str, given: dict, count: int, need_test: bool, proof: bool) -> str:
+        """Why the reviewer or its test does not accept the change. Empty when both do."""
         box, test, files = None, "", {**given, "request.md": acceptance.FIRST}
         try:
             for turn in range(MAX_TURNS):
@@ -581,6 +599,8 @@ class Autopilot:
                 if test.strip():
                     box.sweep()
                     results = [self.try_test(number, commit, test) for commit in (sha, "")]
+                if acceptance.expected(verdict, results, count, proof):
+                    break
                 files = {**files, "request.md": acceptance.AGAIN, "acceptance.sh": test, "result.txt": acceptance.report(results)}
             else:
                 raise acceptance.Unclear(f"the reviewer changed its test {MAX_TURNS - 1} times")

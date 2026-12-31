@@ -129,19 +129,21 @@ The first session builds the container, which takes a few minutes and about 5 GB
 **Independent acceptance.** A green gate shows that a change passes its author's tests, not that it does what you asked. So before the autopilot merges, a second Claude session reviews the change in a container of its own:
 
 - It judges by the milestone, the constitution and the design on `main`. It gets the change as one commit, without the description, the ticked boxes or anything else the author says about it. Comments in the code it does see.
-- It can read and write files but run nothing, so the change cannot interfere with it. It has to write a test, unless only Markdown files changed. The autopilot runs that test in other new containers, with and without the change, and shows the reviewer the result before it decides. The test must pass with the change and, for a milestone, fail without it. If the test fails, nothing is merged, whatever the reviewer thinks.
+- It can read and write files but run nothing, so the change cannot interfere with it. It has to write a test, unless only Markdown files changed. The autopilot runs that test in other new containers, with and without the change. The test must pass with the change and, for a milestone, fail without it. If the test fails, nothing is merged, whatever the reviewer thinks.
 - The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review, and the next reviewer is told what the last one found. A rejection stays until the files change. A change with more than 2 million characters is not reviewed and waits for you.
 - If the review rejects the change, the author gets the reasons and repairs it. After 4 attempts, or 3 reviews without a usable answer, the autopilot stops and asks you. If you think the review is wrong, merge the pull request yourself, or run `autopilot resume FOLDER` for another review.
 
-The review uses extra model usage for every pull request. It runs only with `auto_merge: on` and in the container.
+**What it costs.** Usually one short session of a smaller model for each pull request: Sonnet with medium effort. The tests themselves run on your computer and use no model. A second turn is needed only when the test ends otherwise than the verdict needs. Changes to nothing but `docs/*.md`, `README.md` and `CHANGELOG.md` use no model. To use none at all, write your own tests and set `acceptance: tests`. The review runs only with `auto_merge: on` and in the container.
 
 | In `harness.yaml` on `main` | |
 |---|---|
 | `acceptance: on`, or no such line | as above |
+| `acceptance: tests` | no model. Only your own tests decide, see below. A pull request of a milestone without one waits for you |
+| `reviewer: haiku`, `sonnet` or `opus` | which model reviews. `sonnet` when the line is missing |
 | `acceptance: off` | no review, and the log says so at every merge |
 | `reviewer: .harness/review.sh` | your own reviewer instead of Claude. A Bash script that is started for each turn, does what `/work/task/request.md` says, and writes `acceptance.sh` and `verdict.json` beside it. `CLAUDE` in `acceptance.py` is the example. It must not run code of the change itself |
 
-**Your own acceptance tests.** Put a Bash script in `docs/acceptance/m01.sh` that ends with 0 when milestone M01 works. It runs in a new container, started in the project's folder, before M01 is merged and for every later pull request. Only you can change these files, on a `harness/*` branch. Add one before its milestone starts. This is the strongest check, because no model decides anything in it.
+**Your own acceptance tests** are optional: without them, the review above decides alone. Put a Bash script in `docs/acceptance/m01.sh` that ends with 0 when milestone M01 works. It runs in a new container, started in the project's folder, before M01 is merged and for every later pull request. With `acceptance: tests` it must also fail without the change. Only you can change these files, on a `harness/*` branch. Add one before its milestone starts. This is the strongest check, because no model decides anything in it.
 
 **Auto-merge on or off.** Set it in `harness.yaml`. A change takes effect once it is on `main`:
 

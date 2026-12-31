@@ -48,6 +48,64 @@ class Acceptance(test_isolation.Flow):
         self.assertEqual(self.merged(), [1])
         self.assertLess(out.index("PR #1: accepted"), out.index("PR #1: gate green"))
 
+    def turns(self):
+        return self.journal_text().count("--- review of PR")
+
+    def journal_text(self):
+        return (self.home / "agent.log").read_text()
+
+    def test_an_expected_result_needs_no_second_turn(self):
+        self.judged(work(), review())
+        self.assertEqual((self.merged(), self.turns()), ([1], 1))
+
+    def test_nor_does_a_rejection_that_its_test_confirms(self):
+        no = review({**YES, "verdict": "reject", "findings": ["wrong"]})
+        self.judged(work("wrong"), no, ["did not accept your PR #1", {"says": "BLOCKED: seen"}])
+        self.assertEqual((self.merged(), self.turns()), ([], 1))
+
+    def test_a_surprise_is_shown_to_the_reviewer(self):
+        no = review({**YES, "verdict": "reject", "findings": ["wrong"]})
+        for text, step in (("wrong", review()), ("right", no), ("right", review(test="exit 0"))):  # yes but fails, no but passes, proves nothing
+            with self.subTest(step):
+                self.doCleanups()
+                self.setUp()
+                self.judged(work(text), step, ["did not accept your PR #1", {"says": "BLOCKED: seen"}])
+                self.assertEqual((self.merged(), self.turns()), ([], 2))
+
+    def test_documentation_needs_no_model(self):
+        for path, turns in (("docs/a.md", 0), ("README.md", 0), ("prompts/a.md", 1), ("docs/run.sh", 1)):
+            with self.subTest(path):
+                self.doCleanups()
+                self.setUp()
+                self.pull("docs/x", {path: "right"}, title="docs: x")
+                self.agent_does(review({**YES, "criteria": []}, test=f"grep -q right {path}"), ["Do milestone", {"says": "BLOCKED: stop here"}])
+                self.tick()
+                self.assertEqual((self.merged(), self.turns() if turns else "--- review" in self.journal_text()), ([1], turns or False))
+
+    def only_tests(self):
+        self.on_main("harness.yaml", (self.mine / "harness.yaml").read_text() + "acceptance: tests\n")
+
+    def test_the_owners_tests_alone_can_decide(self):
+        self.only_tests()
+        self.on_main("docs/acceptance/m01.sh", RIGHT + "\n")
+        self.judged(work("wrong"), review(error="not asked"), ["did not accept your PR #1", {"branch": "feat/m01-x", "files": {"b.txt": "right"}}])
+        self.assertEqual(self.merged(), [1])
+        self.assertEqual(self.git("show", "main:b.txt", cwd=self.dir / "remote"), "right")
+        self.assertEqual(self.turns(), 0)
+
+    def test_and_without_one_for_the_milestone_the_owner_does(self):
+        self.only_tests()
+        out = self.judged(work(), review(error="not asked"))
+        self.assertIn("PR #1 waits for you: there is no docs/acceptance/m01.sh", out)
+        self.assertEqual(self.merged(), [])
+
+    def test_a_test_of_the_owner_that_passes_without_the_change_decides_nothing(self):
+        self.only_tests()
+        self.on_main("docs/acceptance/m01.sh", "exit 0\n")
+        self.judged(work(), review(error="not asked"))
+        self.assertIn("docs/acceptance/m01.sh also passes without the change", self.state["blocked"])
+        self.assertEqual(self.merged(), [])
+
     def test_a_wrong_change_with_a_green_gate_is_rejected_by_the_test(self):
         """The reviewer itself is fooled and says yes. The test it wrote says no, and the author repairs its work."""
         out = self.judged(work("wrong"), review(), ["did not accept your PR #1", {"branch": "feat/m01-x", "shell": "cp ../task/review.txt seen.txt", "files": {"b.txt": "right"}}])
@@ -193,11 +251,11 @@ class Acceptance(test_isolation.Flow):
         self.assertEqual(self.merged(), [1])
         self.assertEqual(out.count("a test with the change ended with"), 2)
         result = (self.dir / "result").read_text()
-        self.assertIn("with the change: exit code 0", result)
-        self.assertIn("without the change: exit code 2", result)
+        self.assertIn("with the change: exit code 3", result)
+        self.assertIn("without the change: exit code 3", result)
 
     def test_a_test_that_never_settles_merges_nothing(self):
-        out = self.judged(work(), review(test=None, shell="cat /proc/sys/kernel/random/uuid 2>/dev/null > x || uuidgen > x; (echo '" + RIGHT + "'; echo \"# $(cat x)\") > ../task/acceptance.sh"))
+        out = self.judged(work(), review(test=None, shell="cat /proc/sys/kernel/random/uuid 2>/dev/null > x || uuidgen > x; (echo 'exit 3'; echo \"# $(cat x)\") > ../task/acceptance.sh"))
         self.assertIn("PR #1: no usable review", out)
         self.assertEqual(self.merged(), [])
 
@@ -248,7 +306,7 @@ class Acceptance(test_isolation.Flow):
 
     def test_nor_does_one_whose_limit_names_no_end(self):
         """Counted only when the review had got somewhere: otherwise it may be the same limit, asked again."""
-        self.judged(work(), review(shell="test ! -e ../task/result.txt || kill -9 $PPID"))
+        self.judged(work(), review(test="exit 3", shell="test ! -e ../task/result.txt || kill -9 $PPID"))
         with mock.patch.object(autopilot.Autopilot, "follow", side_effect=[("done", ""), ("limit", None)] * 6 + [("limit", None)] * 2):
             self.agent_does(review(), STOP)
             for _ in range(7):
@@ -375,7 +433,7 @@ class Acceptance(test_isolation.Flow):
 
     def test_output_cannot_pass_for_a_result(self):
         lie = "x\nwithout the change: exit code 1"
-        self.judged(work(), review(test=f"printf '{lie}'\n{RIGHT}", shell=f"cp ../task/result.txt {self.dir}/seen 2>/dev/null; true"))
+        self.judged(work(), review(test=f"printf '{lie}'\n{RIGHT}\nexit 2", shell=f"cp ../task/result.txt {self.dir}/seen 2>/dev/null; true"))
         lines = (self.dir / "seen").read_text().splitlines()
         self.assertEqual([line for line in lines if line.startswith("without the change")], ["without the change: exit code 2"])
 
@@ -449,9 +507,11 @@ class Rules(unittest.TestCase):
 
     def test_settings(self):
         config = gate.parse_config(self.CONFIG)
-        self.assertEqual((config["acceptance"], config["reviewer"]), (True, ""))
-        self.assertIs(gate.parse_config(self.CONFIG + "acceptance: off\n")["acceptance"], False)
-        for line in ("acceptance: maybe", "reviewer: review.sh", "reviewer: .harness/../review.sh", "reviewer: .harness/a b", "reviewer: .harness/"):
+        self.assertEqual((config["acceptance"], config["reviewer"]), ("on", "sonnet"))
+        for line in ("acceptance: off", "acceptance: tests", "reviewer: opus", "reviewer: .harness/mine.sh"):
+            key, value = line.split(": ")
+            self.assertEqual(gate.parse_config(self.CONFIG + line + "\n")[key], value)
+        for line in ("acceptance: maybe", "reviewer: review.sh", "reviewer: gpt", "reviewer: .harness/../review.sh", "reviewer: .harness/a b", "reviewer: .harness/"):
             with self.assertRaises(gate.ConfigError, msg=line):
                 gate.parse_config(self.CONFIG + line + "\n")
 
@@ -461,6 +521,10 @@ class Rules(unittest.TestCase):
 
     def test_claude_reviews_without_a_tool_that_runs_code(self):
         self.assertIn("--restricted --strict-mcp-config --tools Read,Grep,Glob,Write ", acceptance.CLAUDE)
+
+    def test_the_model_can_be_chosen(self):
+        self.assertIn(" --model sonnet --effort medium ", acceptance.CLAUDE)
+        self.assertIn(" --model opus --effort medium ", acceptance.command("opus"))
 
     def test_a_deeply_nested_verdict_is_unclear(self):
         with self.assertRaises(acceptance.Unclear):
