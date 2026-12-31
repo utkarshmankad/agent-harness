@@ -516,7 +516,7 @@ class Autopilot:
         mine = f"docs/acceptance/{name.lower()}.sh" if milestone else ""
         if only_tests and (mine not in own if mine else not own):
             return {"owner": f"there is no {mine or 'finished milestone with a test in docs/acceptance/'}, and harness.yaml says acceptance: tests"}
-        script = "no model" if only_tests or all(acceptance.DOCUMENTS.fullmatch(p) for p in changed) else \
+        script = "no model" if only_tests or changed and all(acceptance.DOCUMENTS.fullmatch(p) for p in changed) else \
             self.show(base, reviewer) if "/" in reviewer else acceptance.command(reviewer)
         if not script.strip():
             raise Blocked(f"harness.yaml names a reviewer that main does not have: {reviewer}")
