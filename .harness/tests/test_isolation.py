@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,7 @@ n, do = next(((i, s[1]) for i, s in enumerate(steps) if s[0] in prompt and i not
 used.write_text(json.dumps(gone + [n]))
 flag = "--resume" if "--resume" in a else "--session-id"
 with open("../home/calls", "a") as f: f.write(json.dumps([n, flag, a[a.index(flag) + 1]]) + "\n")
+if "before" in do: subprocess.run(["sh", "-c", do["before"]], check=True)
 if "branch" in do and subprocess.run(["git", "switch", "-q", do["branch"]], capture_output=True).returncode: git("switch", "-q", "-c", do["branch"])
 if "shell" in do: subprocess.run(["sh", "-c", do["shell"]], check=True)
 for path, text in do.get("files", {}).items(): pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True); pathlib.Path(path).write_text(text)
@@ -90,8 +92,10 @@ class LocalBox(isolation.Box):
         return subprocess.Popen([sys.executable, "-c", script, str(PILOT / "container"), str(self.work), command], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def prepare(self, order, bundle):
+        new = not self.work.exists()
         self.work.mkdir(parents=True, exist_ok=True)
         self.exchange("prepare", order, bundle)
+        return new
 
     def session(self, claude, login, names):
         assert login == "sk-ant-oat-synthetic"
@@ -189,12 +193,16 @@ class WithContainer(Flow):
         self.assertEqual([c[1] for c in (first, second, third, last)], ["--session-id", "--resume", "--resume", "--session-id"])
         self.assertEqual(len({first[2], second[2], third[2]}), 1)
 
-    def refused(self, reason, *steps):
+    def refused(self, reason, step):
         """The work never reaches GitHub, and the agent is told why."""
-        self.agent_does(["Do milestone M01", steps[0]], ["did not publish your work", {"says": "BLOCKED: stop here"}])
-        out = self.tick()
-        self.assertIn(reason, out)
+        self.refuses(reason, step)
         self.assertEqual((self.remote_branches(), self.pulls()), (["main"], []))
+
+    def refuses(self, reason, step):
+        self.agent_does(["Do milestone M01", step], ["did not publish your work", {"says": "BLOCKED: stop here"}])
+        there = {b: self.git("rev-parse", b, cwd=self.dir / "remote") for b in self.remote_branches()}
+        self.assertIn(reason, self.tick())
+        self.assertEqual({b: self.git("rev-parse", b, cwd=self.dir / "remote") for b in self.remote_branches()}, there)
         self.assertEqual([c[0] for c in self.calls()], [0, 1])
 
     def test_a_workflow_never_reaches_github(self):
@@ -305,11 +313,142 @@ class WithContainer(Flow):
             with mock.patch.object(LocalBox, "collect", return_value=({"branch": branch, "sha": "x", "new": True, "pull": ""}, b"")):
                 self.assertIn("a name that is not allowed", self.tick(), branch)
             (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None}))
-        for bundle in (b"", b"not a bundle", b"# v2 git bundle\n" + b"0" * 40 + b" refs/heads/fix/x\n\nPACK"):
+        other = self.dir / "other"  # another repository on this computer; Git follows a file that only names it
+        self.git("init", "-q", "-b", "fix/x", str(other))
+        self.git("commit", "-q", "--allow-empty", "-m", "OTHER REPOSITORY", cwd=other)
+        forged = f"gitdir: {other}/.git".encode()
+        for bundle in (forged, forged + b"\0" + b"# v2 git bundle\n", b"", b"not a bundle", b"# v2 git bundle\n" + b"0" * 40 + b" refs/heads/fix/x\n\nPACK"):
             with mock.patch.object(LocalBox, "collect", return_value=({"branch": "fix/x", "sha": "x", "new": True, "pull": ""}, bundle)):
                 self.assertIn("could not save the agent's work", self.tick())
+            self.assertEqual(self.git("for-each-ref", "refs/agent", cwd=self.home / "control"), "")
             (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None}))
         self.assertEqual((self.remote_branches(), self.pulls()), (["main"], []))
+
+    def test_an_object_that_breaks_gits_rules_is_not_taken_over(self):
+        self.agent_does(["Do milestone M01", {"branch": "fix/x", "commit": False, "pull": "fix: x" + BODY, "shell":
+            "b=$(echo x | git hash-object -w --stdin); t=$(printf '100644 blob %s\t.git' $b | git mktree); git update-ref refs/heads/fix/x $(git commit-tree $t -p HEAD -m x); git reset -q"}])
+        self.assertIn("could not save the agent's work", self.tick())
+        self.assertEqual(self.remote_branches(), ["main"])
+
+    def elses(self, branch, **extra):
+        """Somebody else's branch on GitHub, and a pull request for it if `extra` says so."""
+        sha = self.pull(branch, {"theirs.txt": "1"}, **extra)
+        if not extra:
+            self.github(pulls=[])
+        return sha
+
+    def test_the_agent_cannot_take_over_a_branch_that_is_not_its_own(self):
+        for number, (step, extra) in enumerate((
+                ({"files": {"b.txt": "1"}}, {}), ({"commit": False}, {}),
+                ({"files": {"b.txt": "1"}}, {"isDraft": True}), ({"commit": False}, {"isDraft": True}),
+                ({"files": {"b.txt": "1"}}, {"author": {"login": "someone"}}))):
+            with self.subTest(step=step, extra=extra):
+                branch = f"fix/theirs{number}"
+                sha = self.elses(branch, **extra)
+                before = self.pulls()
+                self.agent_does(["Do milestone M01", {"before": f"git switch -q -c {branch} origin/{branch}", "branch": branch, "pull": "fix: mine now" + BODY, **step}],
+                                ["did not publish your work", {"says": "BLOCKED: stop here"}])
+                reason = "is a draft" if extra.get("isDraft") else "belongs to someone else" if extra else f"{branch} on GitHub is not yours"
+                self.assertIn(reason, self.tick())
+                self.assertEqual((self.git("rev-parse", branch, cwd=self.dir / "remote"), self.pulls(), self.merged()), (sha, before, []))
+                (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None, "task": None}))
+
+    def test_its_own_draft_is_left_alone(self):
+        sha = self.elses("feat/m01-x", isDraft=True)
+        self.agent_does(["Do milestone M01", {"before": "git switch -q -c feat/m01-x origin/feat/m01-x", "branch": "feat/m01-x", "pull": "feat(m01): x" + BODY}],
+                        ["did not publish your work", {"says": "BLOCKED: stop here"}])
+        self.assertIn("is a draft", self.tick())
+        self.assertEqual(self.git("rev-parse", "feat/m01-x", cwd=self.dir / "remote"), sha)
+
+    def test_a_colleagues_pull_request_for_the_same_milestone_is_left_alone(self):
+        sha = self.elses("feat/m01-x", author={"login": "someone"})
+        before = self.pulls()
+        self.refuses("belongs to someone else", {"before": "git switch -q -c feat/m01-x origin/feat/m01-x", "branch": "feat/m01-x", "files": {"b.txt": "1"}, "pull": "feat(m01): mine" + BODY})
+        self.assertEqual((self.git("rev-parse", "feat/m01-x", cwd=self.dir / "remote"), self.pulls()), (sha, before))
+
+    def test_a_milestone_that_somebody_began_is_continued(self):
+        self.elses("feat/m01-x")
+        self.agent_does(["Do milestone M01", {"before": "git switch -q -c feat/m01-x origin/feat/m01-x", "branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + BODY}],
+                        ["Do milestone M02", {"says": "BLOCKED: stop here"}])
+        self.tick()
+        self.assertEqual(self.merged(), [1])
+
+    def test_an_older_version_of_a_branch_does_not_replace_it(self):
+        self.elses("feat/m01-x")
+        self.refuses("has commits that yours does not have", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "pull": "feat(m01): x" + BODY})
+
+    def test_a_merged_branch_cannot_be_used_to_run_for_ever(self):
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + BODY}],
+                        *[[part, {"before": "git switch -q -C feat/m01-x", "branch": "feat/m01-x", "commit": False}] for part in ("Do milestone M02", *["is merged already"] * 9)])
+        with mock.patch.object(autopilot.Autopilot, "clean", lambda pilot: None):  # the branch is still on GitHub
+            self.assertIn("M02 is not solved after 4 attempts", self.tick())
+        self.assertEqual(len(self.calls()), 5)
+
+    def test_a_lost_volume_loses_the_session_but_not_the_work(self):
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "half"}, "limit": int(time.time()) + 3600}])
+        self.tick()
+        session = self.state["task"]["session"]
+        shutil.rmtree(next(self.boxes.glob("harness-*")))
+        self.agent_does(["You were interrupted", {"branch": "feat/m01-x", "shell": "grep -q half b.txt", "files": {"c.txt": "2"}, "done": "M01", "pull": "feat(m01): x" + BODY}],
+                        ["Do milestone M02", {"says": "BLOCKED: stop here"}])
+        self.tick(again=True)
+        self.assertEqual(self.merged(), [1])
+        self.assertEqual(self.git("show", "main:b.txt", cwd=self.dir / "remote"), "half")
+        first = next(c for c in self.calls() if c[0] == 0)
+        self.assertEqual(first[1], "--session-id")
+        self.assertNotEqual(first[2], session)
+
+    def test_unfinished_work_of_an_older_version_is_pointed_out(self):
+        self.git("clone", "-q", str(self.dir / "remote"), str(self.home / "repo"), cwd=self.dir)
+        task = {"name": "M01", "branch": "feat/m01-x", "session": str(uuid.uuid4()), "started": True, "attempts": 0, "errors": 0, "interrupted": True, "request": "Do milestone M01"}
+        (self.home / "state.json").write_text(json.dumps({**self.state, "task": task}))
+        self.assertIn(f"unfinished work of an older version is in {self.home / 'repo'}", self.tick())
+        self.assertEqual(self.calls(), [])
+
+    def test_publishing_is_tried_again_without_another_session(self):
+        self.agent_does(["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + BODY}], ["Do milestone M02", {"says": "BLOCKED: stop here"}])
+        real, fail = autopilot.Autopilot.git, ["push", "commit-tree"]
+
+        def flaky(pilot, *args, **options):
+            if fail and args[0] == fail[0]:
+                raise autopilot.Stop("network down")
+            return real(pilot, *args, **options)
+        with mock.patch.object(autopilot.Autopilot, "git", flaky):
+            for _ in range(2):
+                for _ in range(3):
+                    self.assertIn("will retry: network down", self.tick())
+                fail.pop(0)
+            self.tick()
+        self.assertEqual((self.merged(), [c[0] for c in self.calls()].count(0), len(self.pulls())), ([1], 1, 1))
+
+    def test_work_without_a_common_past_is_refused(self):
+        self.refuses("has nothing in common with main", {"before": "git switch -q --orphan feat/m01-x", "branch": "feat/m01-x", "files": {"b.txt": "1"}, "pull": "feat(m01): x" + BODY})
+
+    def test_nor_one_that_was_added_in_a_merge_and_removed_later(self):
+        self.refused("touch the gate (.github/workflows/x.yml)", {
+            "branch": "feat/m01-x", "pull": "feat(m01): x" + BODY,
+            "shell": "git commit -q --allow-empty -m a; git switch -qc side HEAD^; git commit -q --allow-empty -m b; git switch -q feat/m01-x; git merge -q --no-commit --no-ff side; "
+                     "mkdir -p .github/workflows; echo x > .github/workflows/x.yml; git add -A; git commit -qm m; "
+                     "git switch -qc other; git commit -q --allow-empty -m c; git switch -q feat/m01-x; git commit -q --allow-empty -m d; git merge -q --no-commit --no-ff other; "
+                     "git rm -q .github/workflows/x.yml; git commit -qm n"})
+
+    def test_ssh_is_never_used(self):
+        self.agent_does(["Do milestone M01", {"says": "BLOCKED: stop here"}])
+        self.tick()
+        self.git("remote", "set-url", "origin", "git@github.com:me/demo.git", cwd=self.home / "control")
+        with mock.patch.object(autopilot.Autopilot, "step", return_value=False):
+            (self.home / "state.json").write_text(json.dumps({**self.state, "blocked": None}))
+            self.tick()
+        self.assertEqual(self.git("remote", "get-url", "origin", cwd=self.home / "control"), "https://github.com/me/demo.git")
+        with mock.patch.dict(os.environ, self.env):
+            self.assertEqual(autopilot.github_login("me--demo")["GIT_SSH_COMMAND"], "false")
+
+    def test_a_branch_that_needs_the_owner_to_be_updated_waits_for_them(self):
+        self.pull("fix/x", {"b.txt": "1"})
+        self.push_main({"c.txt": "new"})
+        self.github(conflict="refusing to allow a Personal Access Token to update workflow `.github/workflows/gate.yml` without `workflow` scope")
+        self.agent_does(["Do milestone M01", {"says": "BLOCKED: stop here"}])
+        self.assertIn("PR #1 waits for you: main changed a workflow", self.tick())
 
 
 class Proxy(unittest.TestCase):
@@ -369,6 +508,9 @@ class Proxy(unittest.TestCase):
         url = {"type": "url", "url": "https://evil.example/?all-the-code"}
         for body in ({"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}, {"tools": [{"type": "web_search_20250305", "name": "s"}]},
                      {"tools": [{"type": "code_execution_20250825", "name": "c"}]}, {"tools": [{"type": "something_new", "name": "c"}]},
+                     {"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "file", "file_id": "f"}}]}]}, {"something_new": 1},
+                     {"messages": [{"role": "system", "content": [{"type": "tool_addition", "tools": [{"type": "web_fetch_20250910", "name": "f"}]}]}]},
+                     {"messages": [{"role": "system", "content": [{"type": "x", "tool": {"type": "mcp_toolset", "mcp_server_name": "f"}}]}]},
                      {"mcp_servers": [url]}, {"mcp_servers": []}, {"container": "c"}, {"messages": [{"role": "user", "content": [{"type": "image", "source": url}]}]},
                      {"messages": [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "document", "source": url}]}]}]}):
             self.assertEqual(self.ask("POST", "/v1/messages", json.dumps(body).encode())[0].status, 403, body)
@@ -383,6 +525,10 @@ class Proxy(unittest.TestCase):
         self.assertEqual(self.ask("POST", "/v1/messages", json.dumps(good).encode())[0].status, 200)
         self.assertEqual(json.loads(self.seen[0][2]), good)
 
+    def test_an_endless_request_is_refused(self):
+        with mock.patch.object(proxy, "MAX_REQUEST", 10):
+            self.assertEqual(self.ask("POST", "/v1/messages", b'{"messages": []}')[0].status, 413)
+
     def test_only_this_session_may_use_the_login(self):
         for given in ({}, {"Authorization": "Bearer guess"}, {"x-api-key": SECRET}):
             self.assertEqual(self.ask("POST", "/v1/messages", secret=None, **given)[0].status, 401)
@@ -396,6 +542,64 @@ class Proxy(unittest.TestCase):
             client.connect(self.tunnel.server_address)
             client.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
             return client.recv(100).split()[1].decode(), connect.called
+
+    @staticmethod
+    def hello(name):
+        """The first bytes a real TLS client sends."""
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        with contextlib.suppress(ssl.SSLWantReadError):
+            context.wrap_bio(incoming, outgoing, server_hostname=name).do_handshake()
+        return outgoing.read()
+
+    def through(self, *parts):
+        """What reaches the other side after CONNECT registry.example:443 when these parts are sent."""
+        here, there = socket.socketpair()
+        there.settimeout(1.5)
+        with mock.patch.object(proxy, "public_address", return_value="93.184.216.34"), mock.patch.object(proxy.socket, "create_connection", return_value=here), \
+                there, socket.socket() as client:
+            client.settimeout(5)
+            client.connect(self.tunnel.server_address)
+            client.sendall(b"CONNECT registry.example:443 HTTP/1.1\r\n\r\n")
+            self.assertIn(b"200", client.recv(100))
+            for part in parts:
+                with contextlib.suppress(OSError):  # refused already
+                    client.sendall(part)
+                    time.sleep(0.05)
+            with contextlib.suppress(OSError):
+                client.shutdown(socket.SHUT_WR)
+            got = b""
+            with contextlib.suppress(OSError):
+                while part := there.recv(65536):
+                    got += part
+            return got
+
+    def test_the_tunnel_leads_only_to_the_name_it_was_opened_for(self):
+        """Many sites share the address of a registry. The name inside the TLS greeting decides which one answers."""
+        good = self.hello("registry.example")
+        self.assertEqual(self.through(good), good)
+        self.assertEqual(self.through(good[:3], good[3:50], good[50:]), good)
+        records = b"".join(b"\x16\x03\x01" + len(p).to_bytes(2, "big") + p for p in (good[5:60], good[60:]))
+        self.assertEqual(self.through(records), records)  # one greeting in two records is allowed
+        for bad in (self.hello("evil.example"), self.hello("registry.example.evil.example"), self.hello(None), b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+                    b"\x16\x03\x01\xff\xff" + b"x" * 300, good[:40]):
+            self.assertEqual(self.through(bad), b"", bad[:60])
+
+    def test_an_encrypted_or_doubled_name_is_refused(self):
+        def greeting(*extensions):
+            block = b"".join(kind.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data for kind, data in extensions)
+            body = b"\x03\x03" + b"r" * 32 + b"\0" + b"\0\x02\x13\x01" + b"\x01\0" + len(block).to_bytes(2, "big") + block
+            return b"\x16\x03\x01" + (len(body) + 4).to_bytes(2, "big") + b"\x01" + len(body).to_bytes(3, "big") + body
+
+        def name(text):
+            entry = b"\0" + len(text).to_bytes(2, "big") + text
+            return 0, len(entry).to_bytes(2, "big") + entry
+        good = greeting(name(b"registry.example"))
+        self.assertEqual(self.through(good), good)
+        for bad in (greeting(name(b"registry.example"), (0xFE0D, b"hidden")), greeting(name(b"registry.example"), name(b"evil.example")), greeting(),
+                    greeting((0, name(b"registry.example")[1] + b"x"))):
+            self.assertEqual(self.through(bad), b"")
 
     def test_only_listed_names_get_a_tunnel(self):
         self.assertEqual(self.tunnel_to("registry.example:443"), ("502", True))  # tried; the stand-in network is down
@@ -421,6 +625,23 @@ class FailsClosed(unittest.TestCase):
             with self.answers(colima_ssh=(0, "proc /proc proc rw 0 0\n" + mount + "\n")), mock.patch.object(sys, "platform", "darwin"):
                 with self.assertRaisesRegex(isolation.Unavailable, "can reach folders of this Mac"):
                     isolation.ready()
+
+    def test_the_machine_is_started_without_shared_folders(self):
+        with self.answers(colima_status=(1, ""), colima_ssh=(0, "proc /proc proc rw 0 0\n")) as run, mock.patch.object(sys, "platform", "darwin"):
+            isolation.machine()
+        start = next(call.args[0] for call in run.call_args_list if call.args[0][1] == "start")
+        self.assertEqual(start[start.index("--mount") + 1], "none")
+
+    def test_a_container_that_cannot_be_ended_stops_everything(self):
+        with mock.patch.object(isolation, "docker", side_effect=lambda *a, **k: "abc" if a[:2] == ("container", "ls") else ""):
+            with self.assertRaisesRegex(isolation.Unavailable, "cannot be stopped"):
+                isolation.Box("x", "12345678", "image").sweep()
+
+    def test_storage_of_finished_tasks_is_removed(self):
+        box, removed = isolation.Box("x", "12345678", "image"), []
+        with mock.patch.object(isolation, "docker", side_effect=lambda *a, **k: f"{box.name} harness-x-old" if a[1] == "ls" else removed.append(a[-1])):
+            box.forget_others()
+        self.assertEqual(removed, ["harness-x-old"])
 
     def test_what_cannot_be_checked_is_refused(self):
         for outputs, reason in (({"colima_ssh": (1, "")}, "cannot see what"), ({"colima_ssh": (0, "")}, "cannot see what"),
@@ -516,6 +737,8 @@ class RealContainer(Boxed):
             ip=$(getent hosts proxy | cut -d' ' -f1); gate="${ip%.*}.1"; echo "proxy is $ip"
             for p in 22 53 80 111 2375 2376; do timeout 2 bash -c "</dev/tcp/$gate/$p" 2>/dev/null && echo "machine $p YES"; done
             timeout 3 bash -c 'exec 3<>/dev/udp/1.1.1.1/53; echo x >&3; head -c1 <&3' && echo 'udp YES'
+            curl -s -m 9 -o /dev/null --connect-to example.com:443:pypi.org:443 https://example.com/ && echo "fronted YES"
+            curl -s -m 9 -o /dev/null --connect-to www.python.org:443:pypi.org:443 https://www.python.org/ && echo "fronted YES"
             curl -s -m 5 --noproxy '*' -X POST -d '{}' http://proxy:8080/v1/messages -w 'stranger %{http_code}\\n' -o /dev/null
             curl -s -m 5 --noproxy '*' -H "Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN" -X POST -d '{}' http://proxy:8080/v1/files -w 'files %{http_code}\\n' -o /dev/null""")
         self.assertIn("proxy https://pypi.org/simple/six/ YES", out)

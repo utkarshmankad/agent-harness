@@ -103,7 +103,8 @@ def github_login(key: str) -> dict:
     """A token for one repository, not the owner's own login, which could change every repository."""
     token = stored(f"{key}/github-token", "github_pat_", "the fine-grained GitHub token for this repository")
     return {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
-            "GIT_CONFIG_KEY_1": "credential.https://github.com.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential"}
+            "GIT_CONFIG_KEY_1": "credential.https://github.com.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential",
+            "GIT_SSH_COMMAND": "false"}  # never the owner's SSH key
 
 
 def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
@@ -199,6 +200,8 @@ class Autopilot:
                 self.choose_login()
                 if not (self.control / ".git").exists():
                     run(["gh", "repo", "clone", self.repo, self.control])
+                if self.boxed and re.match(r"(ssh://)?git@github\.com[:/]", self.git("remote", "get-url", "origin")):
+                    self.git("remote", "set-url", "origin", f"https://github.com/{self.repo}.git")  # where the token counts
                 while self.step():
                     pass
                 self.save(network_errors=0)
@@ -238,6 +241,9 @@ class Autopilot:
         if task and task["interrupted"]:
             return self.work(task, "You were interrupted, for example by a usage limit. Unfinished changes are still here, "
                                    "perhaps in a commit named 'wip'. Check git status and git log, then finish the task.")
+        if task and task.get("publish"):  # the network failed after the agent had finished
+            self.publish_saved(task)
+            return True
         if task and task.get("refused"):
             return self.work(task, f"The autopilot did not publish your work: {task['refused']}")
         busy = self.pull_requests(auto_merge)
@@ -307,6 +313,9 @@ class Autopilot:
                     self.log(f"PR #{number}: brought up to date with main")
                     waiting = True
                     continue
+                if "workflow" in done.stderr.lower():  # its token may not write workflows, not even those of main
+                    waiting |= self.leave_to_owner(number, branch, sha, "main changed a workflow; press 'Update branch' on GitHub")
+                    continue
                 if "conflict" not in (done.stdout + done.stderr).lower():
                     raise Stop(f"could not update PR #{number}: {done.stderr.strip()}")
                 return self.work(self.task_for(f"PR #{number}", branch), (
@@ -367,7 +376,7 @@ class Autopilot:
         task = self.state.get("task")
         if task and (task["name"] == name or (branch and task.get("branch") == branch)):
             return task
-        return {"name": name, "branch": branch, "session": str(uuid.uuid4()), "started": False,
+        return {"name": name, "branch": branch, "given": branch, "session": str(uuid.uuid4()), "started": False,
                 "attempts": 0, "errors": 0, "interrupted": False}
 
     def work(self, task: dict, request: str) -> bool:
@@ -405,9 +414,8 @@ class Autopilot:
             return False
         task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused="")
         if work and not re.search(r"^\W*BLOCKED:", detail, re.M):
-            task["refused"] = self.publish(task, *work)
-            if task["refused"]:
-                self.log(f"{task['name']}: not published: {task['refused']}")
+            task["publish"] = work
+            self.publish_saved(task)
         self.save(task=task)
         reason = re.search(r"^\W*BLOCKED:\W*(.+)$", detail, re.M)
         if reason:
@@ -415,13 +423,25 @@ class Autopilot:
         self.log(f"{task['name']}: the agent finished (attempt {task['attempts']})")
         return True
 
+    def publish_saved(self, task: dict) -> None:
+        """Publish what the agent handed over. When the network fails, the next round tries this again, not the agent."""
+        self.save(task=task)
+        task["refused"] = self.publish(task, *task["publish"])
+        del task["publish"]
+        self.save(task=task)
+        if task["refused"]:
+            self.log(f"{task['name']}: not published: {task['refused']}")
+
+    def pulls_of(self, branch: str) -> list:
+        """Every pull request from this branch of this repository, ours or not. GitHub itself leaves out forks here:
+        anybody can open many pull requests from a fork whose branch has the same name."""
+        found = self.api(f"pulls?state=all&head={self.repo.split('/')[0]}:{branch}&per_page=100")
+        return [{"number": p["number"], "state": "MERGED" if p["merged_at"] else p["state"].upper(), "draft": p["draft"],
+                 "ours": p["user"]["login"] == self.state["login"]}
+                for p in found if (p["head"]["repo"] or {}).get("full_name") == self.repo]
+
     def newest_pull(self, task: dict) -> dict:
-        if not task.get("branch"):
-            return {}
-        # GitHub itself leaves out forks here. Anybody can open many pull requests from a fork with the same branch name.
-        found = self.api(f"pulls?state=all&head={self.repo.split('/')[0]}:{task['branch']}&per_page=100")
-        pulls = [{"number": p["number"], "state": "MERGED" if p["merged_at"] else p["state"].upper()} for p in found
-                 if (p["head"]["repo"] or {}).get("full_name") == self.repo and p["user"]["login"] == self.state["login"]]
+        pulls = [p for p in self.pulls_of(task["branch"]) if p["ours"]] if task.get("branch") else []
         return max(pulls, key=lambda p: p["number"], default={})
 
     def prepare(self, task: dict) -> None:
@@ -469,6 +489,9 @@ class Autopilot:
 
     def prepare_box(self, task: dict) -> None:
         """Hand the branches of GitHub, and work that was kept but never pushed, to the task's container."""
+        if not task.get("box") and task["started"] and (self.repo_dir / ".git").exists():
+            raise Blocked(f"unfinished work of an older version is in {self.repo_dir} (branch {task['branch'] or 'none'}). Push what you want to "
+                          "keep, then rename or delete that folder")
         self.model_login = stored("claude-token", "sk-ant-oat", "the login for Claude")
         self.box = isolation.Box(self.key, task["session"] if not task.get("box") else task["box"], isolation.ready())
         task["box"] = task.get("box") or task["session"]
@@ -480,9 +503,12 @@ class Autopilot:
         with tempfile.TemporaryDirectory() as folder:
             bundle = Path(folder, "github")
             self.git("bundle", "create", "-q", bundle, "--remotes=origin")
-            self.box.prepare({"branch": task["branch"], "interrupted": task["interrupted"], "files": self.__dict__.pop("files", {}),
+            new = self.box.prepare({"branch": task["branch"], "interrupted": task["interrupted"], "files": self.__dict__.pop("files", {}),
                               "name": who[0] or "agent-harness", "email": who[1] or "agent-harness@localhost"}, bundle.read_bytes())
         self.box.forget_others()
+        if new and task["started"]:
+            self.log(f"{task['name']}: the container's storage is gone; the agent starts again from the last commit that was kept")
+            task.update(started=False, session=str(uuid.uuid4()))
         self.git("fetch", "-q", "--prune", "origin")  # takes the kept branches out again
 
     def take_work(self, task: dict) -> tuple | None:
@@ -494,14 +520,36 @@ class Autopilot:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,150}", branch) or run(["git", "check-ref-format", "--branch", branch], check=False).returncode:
             raise Blocked("the agent's branch has a name that is not allowed")
         if said["new"]:
+            # Git would follow a file that only names another repository of this computer.
+            if not bundle.startswith(b"# v2 git bundle\n"):
+                raise Stop("the container did not hand over a Git bundle")
             with tempfile.TemporaryDirectory() as folder:
                 file = Path(folder, "work")
                 file.write_bytes(bundle)
                 self.git("-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", file, f"+refs/heads/{branch}:refs/agent/{branch}")
-        task["branch"] = branch
+        if not self.not_ours(task, branch):
+            task["branch"] = branch
         sha = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False) or \
             self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False)
         return (branch, sha, said["pull"]) if sha else None
+
+    def not_ours(self, task: dict, branch: str) -> str:
+        """Why the agent may not touch this branch on GitHub. Empty when it is new, or belongs to the task."""
+        pulls = self.pulls_of(branch)
+        if any(p["state"] == "OPEN" and not p["ours"] for p in pulls):
+            return f"the open pull request of branch {branch} belongs to someone else. Use a new branch from origin/main."
+        pull = max((p for p in pulls if p["ours"]), key=lambda p: p["number"], default={})
+        if pull.get("state") == "MERGED":
+            return f"the pull request of branch {branch} is merged already. Use a new branch from origin/main."
+        if pull.get("draft") and pull["state"] == "OPEN":
+            return f"PR #{pull['number']} of branch {branch} is a draft, so the owner is still working on it."
+        milestone = re.fullmatch(r"M(\d\d)", task["name"])
+        if branch in (task["branch"], task.get("given")) or branch in self.state.get("branches", []) \
+                or milestone and branch.startswith(f"feat/m{milestone.group(1)}-"):
+            return ""
+        if self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False):
+            return f"branch {branch} on GitHub is not yours. Use a new branch from origin/main."
+        return ""
 
     def publish(self, task: dict, branch: str, sha: str, text: str) -> str:
         """Push the work and open its pull request. Otherwise why not, in words for the agent.
@@ -510,6 +558,12 @@ class Autopilot:
         match = gate.BRANCH.match(branch)
         if not match or match.group("kind") == "harness":
             return f"the branch name '{branch}' is not allowed. Use feat/mNN-slug for a milestone, or fix/slug, docs/slug and so on."
+        self.git("fetch", "-q", "--prune", "origin")
+        foreign = self.not_ours(task, branch)
+        if foreign:
+            return foreign
+        if not self.git("merge-base", "origin/main", sha, check=False):
+            return f"branch {branch} has nothing in common with main. Make a new branch from origin/main with the same work."
         # Every commit, and for a merge every file that differs from all its parents. Then the result as a whole.
         touched = self.git("log", "--format=", "--name-only", "--no-renames", "-z", "--diff-merges=combined", f"origin/main..{sha}")
         changed = self.git("diff", "--name-only", "--no-renames", "-z", f"origin/main...{sha}")
@@ -518,7 +572,8 @@ class Autopilot:
             return (f"its commits touch the gate ({', '.join(guarded[:5])}), which only the owner may change. Make a new branch from "
                     "origin/main with the same work, in which no commit touches these files.")
         there = self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False)
-        if there and not self.is_ancestor(there, sha):
+        done = bool(there) and there != sha and self.is_ancestor(sha, there)  # an earlier try got this far
+        if there and not done and not self.is_ancestor(there, sha):
             return f"branch {branch} on GitHub has commits that yours does not have. Merge origin/{branch} into it."
         title, _, body = text.strip().partition("\n")
         title, body = title.strip().lstrip("# ")[:250], body.strip()[:60_000]
@@ -527,7 +582,9 @@ class Autopilot:
             return "/work/task/pull-request.md is missing. Write the title on the first line, an empty line, then the description."
         if pull.get("state") != "OPEN" and self.is_ancestor(sha, "origin/main"):
             return "the branch has no commit of yours."
-        if there != sha:
+        if there != sha and not done:
+            if not there:
+                self.save(branches=[*self.state.get("branches", [])[-50:], branch])
             self.git("push", "-q", "origin", f"{sha}:refs/heads/{branch}")
         with tempfile.TemporaryDirectory() as folder:
             description = Path(folder, "body.md")
@@ -538,7 +595,8 @@ class Autopilot:
                 self.log(f"PR #{pull['number']}: opened for {branch}")
             elif title and body:
                 run(["gh", "api", "-X", "PATCH", f"repos/{self.repo}/pulls/{pull['number']}", "-f", f"title={title}", "-F", f"body=@{description}"])
-        self.fill_in_number(branch, sha, pull["number"])
+        if not done:
+            self.fill_in_number(branch, sha, pull["number"])
         self.git("update-ref", "-d", f"refs/agent/{branch}")
         return ""
 

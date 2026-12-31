@@ -3,7 +3,7 @@
 
 Port 8080 passes model requests on to Anthropic and adds the login, which the agent never sees. It refuses requests that
 make Anthropic open an address, because that would be a way out.
-Port 3128 opens a connection to the listed names, and to nothing else. It cannot see what is sent there.
+Port 3128 opens a TLS connection to the listed names, and to nothing else. It cannot see what is sent there.
 Started with the names as arguments, and on stdin the login and the secret that only this session's agent knows, a line each.
 Ends when stdin closes.
 """
@@ -27,6 +27,9 @@ MAX_REQUEST = 64 * 1024 * 1024
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
 
 
+FIELDS = {  # what Claude Code sends, or its documentation names. Anthropic may add fields that open addresses.
+    "model", "messages", "system", "tools", "tool_choice", "max_tokens", "stream", "metadata", "thinking", "output_config", "context_management",
+    "safeguards", "cache_control", "stop_sequences", "temperature", "top_p", "top_k", "service_tier", "speed"}
 TOOLS = re.compile(r"(custom|bash_\d+|text_editor_\d+|memory_\d+|tool_search_tool_[a-z0-9_]+)\Z")  # these open no address
 
 
@@ -35,9 +38,8 @@ def checked(body):
     ask = json.loads(body)
     if not isinstance(ask, dict) or not isinstance(ask.get("tools", []), list):
         raise ValueError("not a model request")
-    for field in ("mcp_servers", "container"):
-        if ask.get(field) is not None:
-            raise ValueError(f"'{field}' is not allowed here")
+    if set(ask) - FIELDS:
+        raise ValueError(f"{sorted(set(ask) - FIELDS)[:3]} is not on the list of allowed fields")
     for tool in ask.get("tools", []):
         if not isinstance(tool, dict) or not TOOLS.match(str(tool.get("type") or "custom")):
             raise ValueError("a tool that runs at Anthropic is not allowed here")
@@ -48,7 +50,10 @@ def checked(body):
             source = part.get("source")
             if isinstance(source, dict) and source.get("type") not in ("base64", "text", "content"):
                 raise ValueError("a picture or document by address is not allowed here")
-            todo += part.values()
+            kind = str(part.get("type"))  # tools can also be added in the middle of a conversation
+            if kind == "mcp_toolset" or re.search(r"_\d{8}\Z", kind) and not TOOLS.match(kind):
+                raise ValueError("a tool that runs at Anthropic is not allowed here")
+            todo += [value for key, value in part.items() if (kind, key) != ("tool_use", "input")]
         elif isinstance(part, list):
             todo += part
     return json.dumps(ask).encode()
@@ -109,6 +114,57 @@ class Model(http.server.BaseHTTPRequestHandler):
             upstream.close()
 
 
+def greeting(connection):
+    """The first message of a TLS client: (all bytes read, the server name in it). ValueError when it is anything else."""
+    raw = hello = b""
+    while len(hello) < 4 or len(hello) < 4 + int.from_bytes(hello[1:4], "big"):
+        head = exactly(connection, 5)
+        size = int.from_bytes(head[3:5], "big")
+        if head[:2] != b"\x16\x03" or not 0 < size <= 16384 or len(raw) > 65536:
+            raise ValueError("not TLS")
+        body = exactly(connection, size)
+        raw, hello = raw + head + body, hello + body
+        if hello[0] != 1:
+            raise ValueError("not a greeting")
+    if len(hello) != 4 + int.from_bytes(hello[1:4], "big"):
+        raise ValueError("more than a greeting")
+
+    def take(data, width):
+        size = int.from_bytes(data[:width], "big")
+        if len(data) < width + size:
+            raise ValueError("cut off")
+        return data[width:width + size], data[width + size:]
+    _, rest = take(hello[38:], 1)       # after the version and the random number: session
+    _, rest = take(rest, 2)             # ciphers
+    _, rest = take(rest, 1)             # compression
+    extensions, rest = take(rest, 2)
+    names = []
+    while extensions:
+        kind = int.from_bytes(extensions[:2], "big")
+        data, extensions = take(extensions[2:], 2)
+        if kind == 0xFE0D:
+            raise ValueError("the real name is encrypted")
+        if kind == 0:
+            entry, more = take(data, 2)
+            name, others = take(entry[1:], 2)
+            if entry[0] != 0 or more or others:
+                raise ValueError("more than one name")
+            names.append(name.decode("ascii"))
+    if rest or len(names) != 1:
+        raise ValueError("no single name")
+    return raw, names[0].lower()
+
+
+def exactly(connection, size):
+    data = b""
+    while len(data) < size:
+        part = connection.recv(size - len(data))
+        if not part:
+            raise ValueError("cut off")
+        data += part
+    return data
+
+
 def public_address(name):
     """An address on the internet. A listed name that points into a private network is refused."""
     found = [info[4][0] for info in socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)]
@@ -120,6 +176,7 @@ def public_address(name):
 class Tunnel(socketserver.StreamRequestHandler):
     names = frozenset()
     timeout = 60
+    rbufsize = 0  # nothing after the headers may disappear in a buffer
 
     def handle(self):
         line = self.rfile.readline(4096).decode("latin-1")
@@ -136,6 +193,13 @@ class Tunnel(socketserver.StreamRequestHandler):
             return
         with other:
             self.wfile.write(b"HTTP/1.1 200 connected\r\n\r\n")
+            try:  # many sites share a registry's address, and this name decides which one answers
+                first, name = greeting(self.connection)
+            except (ValueError, OSError, IndexError):
+                return
+            if name != match.group(1).lower():
+                return
+            other.sendall(first)
             ends = {self.connection: other, other: self.connection}
             while True:
                 ready, _, _ = select.select(list(ends), [], [], 300)

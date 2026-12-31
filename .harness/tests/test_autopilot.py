@@ -40,7 +40,7 @@ elif a[:2] == ["pr", "merge"]:
     git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", tip("main"), "-m", "squash"))
     p["state"] = "MERGED"; save()
 elif a[:3] == ["api", "-X", "PUT"]:
-    if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)")
+    if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)" if db["conflict"] is True else "gh: " + db["conflict"])
     p = next(p for p in db["pulls"] if "/%d/" % p["number"] in a[3]); b = p["headRefName"]
     git("update-ref", "refs/heads/" + b, git("commit-tree", git("merge-tree", "--write-tree", tip(b), tip("main")), "-p", tip(b), "-p", tip("main"), "-m", "update"))
 elif a[0] == "api" and "runs?head_sha=" in a[1]:
@@ -55,7 +55,7 @@ elif a[:2] == ["run", "rerun"]: pass
 elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
 elif a[0] == "api" and a[1].startswith("repos/me/demo/pulls?"):
     q = dict(x.split("=") for x in a[1].split("?")[1].split("&")); assert q["state"] == "all"; owner, b = q["head"].split(":")
-    print(json.dumps([{"number": p["number"], "state": "open" if p["state"] == "OPEN" else "closed", "merged_at": "x" if p["state"] == "MERGED" else None, "user": p["author"], "head": {"ref": p["headRefName"], "repo": {"full_name": "me/demo"}}}
+    print(json.dumps([{"number": p["number"], "state": "open" if p["state"] == "OPEN" else "closed", "merged_at": "x" if p["state"] == "MERGED" else None, "user": p["author"], "draft": p["isDraft"], "head": {"ref": p["headRefName"], "repo": {"full_name": "me/demo"}}}
                       for p in sorted(db["pulls"], key=lambda p: -p["number"]) if owner == "me" and p["headRefName"] == b and not p["isCrossRepository"]][:int(q["per_page"])]))
 elif a[1] == "repos/me/demo/pulls":
     number = len(db["pulls"]) + 1; field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]

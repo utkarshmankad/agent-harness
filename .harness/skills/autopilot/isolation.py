@@ -154,10 +154,13 @@ class Box:
                 self.image, "python3", "-I", "/opt/harness/inside.py", command]
         return subprocess.Popen(argv, env=environment(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
-    def prepare(self, order: dict, bundle: bytes) -> None:
+    def prepare(self, order: dict, bundle: bytes) -> bool:
+        """True when the task has no storage yet, so there is no session to continue either."""
         self.sweep()
+        new = self.name not in docker("volume", "ls", "-q", "--filter", f"label={self.label}").split()
         docker("volume", "create", "--label", self.label, self.name)
         self.exchange("prepare", order, bundle)
+        return new
 
     def session(self, claude: list, login: str, names: list) -> tuple:
         """(command that runs Claude in the container, function that ends it with everything it started)"""

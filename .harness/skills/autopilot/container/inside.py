@@ -30,13 +30,14 @@ def prepare():
     bundle = TASK / "github.bundle"
     with bundle.open("wb") as file:
         shutil.copyfileobj(sys.stdin.buffer, file)
-    if not (REPO / ".git").exists():
+    new = not (REPO / ".git").exists()  # also when the storage of an interrupted task was lost
+    if new:
         git("init", "-q", "-b", "main")
         git("config", "user.name", order["name"])
         git("config", "user.email", order["email"])
     git("fetch", "-q", "--prune", str(bundle), "+refs/remotes/origin/*:refs/remotes/origin/*")
     bundle.unlink()
-    if order["interrupted"]:
+    if order["interrupted"] and not new:
         return  # the agent continues exactly where it was
     branch = order["branch"]
     if not branch:
