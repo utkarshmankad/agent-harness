@@ -43,8 +43,11 @@ QUOTE = r"(?:\\{0,8}[\"'])"
 # Where a token may begin. In JSON the n of \n stands right before it.
 START = r"(?:(?<![A-Za-z0-9])|(?<=\\[nrtbf]))"
 NAME = r"(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credentials?|_auth\b)"
-# In quotes, also as b'...' or Secret('...'), up to the same quote, however deep the JSON is nested. Without quotes up to a space.
-VALUE = (r"(?:(?:[bruf]{1,2}|[\w.]{1,60}\()?(?P<quote>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=quote)).){0,1000}?(?<!\\)(?P=quote)|[^\r\n]*)"
+# Without quotes up to a space. In quotes up to the same quote, however deep the JSON is nested. What looks like code, such as
+# b'...', Secret('...') or 'a'+'b', to the end of the line: rather too much than a part of the secret.
+VALUE = (r"(?:[bruf]{0,2}(?P<three>(?P<one>\\{0,8}[\"'])(?P=one){2}).{0,4000}?(?P=three)"
+         r"|(?:[bruf]{1,2}|[\w.]{1,60}\()" + QUOTE + r"[^\r\n]*"
+         r"|(?P<quote>\\{0,8}[\"'])(?:(?:(?!(?<!\\)(?P=quote)).){0,1000}?(?<!\\)(?P=quote)(?:(?=[\w+(]|[\"'][^\s,:;}\])])[^\r\n]*)?|[^\r\n]*)"
          # A quote inside, but not the one that ends the string around it.
          # It ends at a line break, also at one that is written as \n.
          r"|(?:\\{0,8}(?P<inner>[\"'])(?![\s,:;&}\])]|\\{1,8}[nrt\"']|\Z)(?:(?!(?P=inner)|\\{1,8}[nr])[^\r\n])*(?P=inner)?|[^\s\"',;&])+)")
