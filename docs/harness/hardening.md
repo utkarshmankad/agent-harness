@@ -7,7 +7,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 |---|---|---|
 | P0 Isolation and credentials | M02 | DONE |
 | P1 Independent acceptance | M04 | PENDING |
-| P1 Logging | M03 | PENDING |
+| P1 Logging | M03 | DONE |
 | P2 CI evidence | M05 | PENDING |
 | P2 Pagination and recovery | M06 | PENDING |
 | P2 Metrics | M07 | PENDING |
@@ -53,18 +53,18 @@ The agent runs in a disposable container without any GitHub login. The autopilot
 - [x] Milestone, repair, usage limit, crash and resume pass with isolation, for all four stacks
 
 ### M03 — Logging
-- **Status:** PENDING
+- **Status:** DONE
 - **Depends on:** M02
-- **PR:** —
+- **PR:** PR #18
 
 One module through which every log line, message and notification goes.
 
 **Done when:**
-- [ ] Made-up secrets (headers, tokens, keys, passwords, URLs, environment values), also split over lines and inside JSON, appear in no file, console output or notification (G6)
-- [ ] By default the log holds one short line for each event, not the transcript
-- [ ] Files are 0600, folders 0700; size, number and age have limits that can be set (G7)
-- [ ] When the log cannot be written, nothing unredacted is written elsewhere and no merge happens
-- [ ] What detection cannot find is documented
+- [x] Made-up secrets (headers, tokens, keys, passwords, URLs, environment values), also split over lines and inside JSON, appear in no file, console output or notification (G6)
+- [x] By default the log holds one short line for each event, not the transcript
+- [x] Files are 0600, folders 0700; size, number and age have limits that can be set (G7)
+- [x] When the log cannot be written, nothing unredacted is written elsewhere and no merge happens
+- [x] What detection cannot find is documented
 
 ### M04 — Independent acceptance
 - **Status:** PENDING

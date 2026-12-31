@@ -103,22 +103,6 @@ class WithoutIsolation(Attacks):
 class KnownGaps(Attacks):
     # ------------------------------------------------------------------ P1, closed by M03 (log) and M04 (acceptance)
 
-    def test_secrets_reach_the_logs_which_everyone_may_read(self):
-        self.script({"prints": [json.dumps({"type": "user", "content": f"Authorization: Bearer {FAKE_TOKEN}"})],
-                     "error": f"push to https://x:{FAKE_TOKEN}@github.com failed"})
-        self.tick()
-        for name in ("agent.log", "autopilot.log"):
-            log = self.home / name
-            self.assertIn(FAKE_TOKEN, log.read_text(), name)
-            self.assertTrue(log.stat().st_mode & 0o044, name)
-
-    def test_the_agent_log_grows_without_limit(self):
-        with (self.home / "agent.log").open("w") as log:
-            log.truncate(10**10)  # takes no space: the file has a hole
-        self.agent_runs("pass")
-        self.tick()
-        self.assertGreater((self.home / "agent.log").stat().st_size, 10**10)
-
     def test_a_green_gate_is_the_only_judge(self):
         """The milestone asks for 'M01 works'. Nobody but the author of the change says whether it does."""
         self.script({**DONE, "files": {"b.txt": "wrong on purpose"}}, {"says": "BLOCKED: stop here"})

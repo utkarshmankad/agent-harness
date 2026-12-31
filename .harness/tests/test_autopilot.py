@@ -24,7 +24,7 @@ def save(): (home / "github.json").write_text(json.dumps(db))
 def opt(name): return a[a.index(name) + 1]
 with open(home / "gh-calls", "a") as fh: fh.write(json.dumps(a) + "\n")
 with open(home / "gh-logins", "a") as fh: fh.write(os.environ.get("GH_TOKEN", "owner") + "\n")
-if os.environ.get("OFFLINE"): sys.exit("network down")
+if os.environ.get("OFFLINE"): sys.exit("network down " + os.environ["OFFLINE"])
 for p in db["pulls"]:
     if p["state"] == "OPEN" and tip(p["headRefName"]): p["headRefOid"] = tip(p["headRefName"])
 if a[:2] == ["repo", "clone"]: subprocess.run(["git", "clone", "-q", str(home / "remote"), a[3]], check=True)
@@ -84,8 +84,10 @@ def say(**event): print(json.dumps(event), flush=True)
 if do.get("branch"):
     if subprocess.run(["git", "switch", "-q", do["branch"]], capture_output=True).returncode: git("switch", "-q", "-c", do["branch"])
 for path, text in do.get("files", {}).items(): pathlib.Path(path).write_text(text)
+if do.get("stubborn"): import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)
 for line in do.get("prints", []): print(line, flush=True)
 if do.get("python"): subprocess.run([sys.executable, "-c", do["python"]])  # whatever an agent, or code it runs, may do
+if "dies" in do: print(do["dies"], flush=True); sys.exit(3)  # without a result, like a crash
 if do.get("done"): p = pathlib.Path("plan.md"); p.write_text(p.read_text().replace("### %s — x\n- **Status:** PENDING" % do["done"], "### %s — x\n- **Status:** DONE" % do["done"]).replace("[ ] " + do["done"], "[x] " + do["done"]).replace("PR of " + do["done"], "PR #%d" % (len(json.loads((home / "github.json").read_text())["pulls"]) + 1)))
 if do.get("push"):
     git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "work"); git("push", "-q", "-u", "origin", "HEAD")
@@ -110,7 +112,7 @@ class Pilot(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp()).resolve()
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         (self.dir / "bin").mkdir()
-        for name, text in (("gh", GH), ("claude", CLAUDE), ("osascript", "#!/bin/sh\n"), ("caffeinate", '#!/bin/sh\nshift\nexec "$@"\n')):
+        for name, text in (("gh", GH), ("claude", CLAUDE), ("osascript", '#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE/notified"\n'), ("caffeinate", '#!/bin/sh\nshift\nexec "$@"\n')):
             (self.dir / "bin" / name).write_text(text)
             (self.dir / "bin" / name).chmod(0o755)
         who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
@@ -158,10 +160,13 @@ class Pilot(unittest.TestCase):
                             "isCrossRepository": False, "state": "OPEN", **extra}])
         return sha
 
-    def tick(self, code=0, **env):
+    def round(self, code=0, **env):
         done = subprocess.run([sys.executable, str(TOOL), "tick", "me--demo"], env={**self.env, **env}, capture_output=True, text=True)
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
-        return done.stdout
+        return done
+
+    def tick(self, code=0, **env):
+        return self.round(code, **env).stdout
 
     @property
     def state(self):

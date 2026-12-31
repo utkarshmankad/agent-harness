@@ -26,7 +26,7 @@ import gate  # noqa: E402
 
 # Belongs to the template itself, not to projects made from it.
 LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py",
-            ".harness/tests/test_security_baseline.py", ".harness/tests/test_isolation.py", ".harness/ruleset-tags.json", "docs/harness/", ".github/workflows/harness-e2e.yml",
+            ".harness/tests/test_security_baseline.py", ".harness/tests/test_isolation.py", ".harness/tests/test_journal.py", ".harness/ruleset-tags.json", "docs/harness/", ".github/workflows/harness-e2e.yml",
             "README.md", "CHANGELOG.md", "smoke-test.sh")
 README = """# {name}
 

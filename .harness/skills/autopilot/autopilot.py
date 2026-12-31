@@ -6,6 +6,7 @@
   autopilot.py status FOLDER   what it is doing, or why it stopped
   autopilot.py resume FOLDER   continue after you fixed what blocked it
   autopilot.py stop FOLDER     stop now; unfinished work is kept
+  autopilot.py log FOLDER      show or set the limits of its logs: --mb, --files, --days, --transcript
   autopilot.py clean FOLDER    only delete branches whose pull request was merged
   autopilot.py tick KEY        one round; launchd calls this every two minutes
 
@@ -20,18 +21,22 @@ Python 3.9+, needs git, gh and docker (on macOS also colima).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import getpass
+import itertools
 import json
 import os
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -40,6 +45,7 @@ import agent_plugins  # noqa: E402
 import common  # noqa: E402
 import gate  # noqa: E402
 import isolation  # noqa: E402
+import journal  # noqa: E402
 
 HOME = Path(os.environ.get("HARNESS_AUTOPILOT_HOME", "~/.local/state/agent-harness")).expanduser()
 AGENTS = Path("~/Library/LaunchAgents").expanduser()
@@ -52,6 +58,10 @@ MAX_RUN = 6 * 60 * 60
 MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
 MAX_LINE = 10_000_000
 THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
+
+# What follows a word such as 'token' in ordinary text: a sentence after a colon, a variable, or a stand-in for a value.
+ORDINARY = re.compile(r"(?i)(" + common.NAME + r"[\w.-]{0,60})(?::[ \t]+`?(?-i:[A-Z]?[a-z]{1,12}(?=[ \t]+[\w(]{1,20}\b)|(?:string|str|required|optional|missing|empty|hashed|unchanged|no|yes))(?![\w@$!%&*#/+=:-]|[ \t]*[=|\[<'\"])|[ \t]*[:=][ \t]*`?"
+                      r"(?:none|null|nil|undefined|true|false|\.\.\.|\$\{\{ ?[a-z]{1,20}\.\w{1,60} ?\}\}|(?-i:\$\{?[A-Z][A-Z0-9_]{0,60}\}?)|<[a-z -]{1,60}>)(?![\w@$!%&*#/+=:-]))")
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
 When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
@@ -74,8 +84,15 @@ The autopilot checks your commits, pushes them, opens the pull request and fills
 its commits touches a gate file, also when a later commit takes that back."""
 
 
+BUSY = "the autopilot is working right now. Try again later, or stop it first."
+
+
 class Stop(Exception):
     """A message for the person at the command line."""
+
+
+class Refused(Exception):
+    """What the agent did cannot be used. It is told why, and tries again."""
 
 
 class Blocked(Exception):
@@ -96,7 +113,7 @@ def stored(name: str, prefix: str, what: str) -> str:
     text = path.read_text(encoding="utf-8").strip()
     if not text.startswith(prefix):
         raise Blocked(f"{path} does not hold {what}. {how}")
-    return text
+    return journal.remember(text)
 
 
 def github_login(key: str) -> dict:
@@ -111,7 +128,7 @@ def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | Non
     done = subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
                           env={**os.environ, **LOGIN, **(env or {})})
     if check and done.returncode:
-        raise Stop(f"'{' '.join(map(str, argv[:5]))}' failed: {(done.stderr or done.stdout).strip()[-500:]}")
+        raise Stop(f"'{journal.clean(' '.join(map(str, argv[:5])))}' failed: {journal.ending(done.stderr or done.stdout).strip()[-500:]}")
     return done
 
 
@@ -140,6 +157,49 @@ def next_milestone(plan: str) -> tuple:
     return None, bool(found) and all(i["status"] == "DONE" for i in found.values())
 
 
+def notice(title: str, text: str) -> None:
+    text = journal.brief(text)
+    if shutil.which("osascript"):
+        script = "on run a\ndisplay notification (item 1 of a) with title (item 2 of a)\nend run"
+        run(["osascript", "-e", script, text[:200], title], check=False)
+
+
+OWN_GROUP = False  # whether this program leads a process group with nothing in it but what it started itself
+
+
+def hourly() -> bool:
+    """For a message that comes back every round, because nothing can be stored about it."""
+    return time.time() % 3600 < EVERY
+
+
+def end_tree(process: subprocess.Popen) -> None:
+    """End a program and everything it started, also when it does not want to."""
+    listing = run(["ps", "-A", "-o", "pid=,ppid=,pgid="], check=False).stdout
+    children, found = {}, [process.pid]
+    for pid, parent, group in (map(int, line.split()) for line in listing.splitlines()):
+        children.setdefault(parent, []).append(pid)
+        if OWN_GROUP and group == os.getpgrp() and pid not in (os.getpid(), process.pid):
+            found.append(pid)  # left in the background: its parent is gone, but the group is still this program's
+    for pid in found:
+        found += [p for p in children.get(pid, []) if p not in found]
+    for how in (signal.SIGTERM, signal.SIGKILL):
+        for pid in found:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, how)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(3)
+    process.wait()
+
+
+def private(path: Path, text: str) -> None:
+    """Replace a file at once, readable for the owner only."""
+    new = path.with_name(path.name + ".new")
+    new.unlink(missing_ok=True)
+    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+        file.write(text)
+    os.replace(new, path)
+
+
 class Autopilot:
     def __init__(self, key: str):
         self.key, self.dir = key, HOME / key
@@ -148,27 +208,43 @@ class Autopilot:
             raise Stop(f"the autopilot was never started for {key}")
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.repo = self.state["repo"]
-        self.boxed, self.modules = True, {}
+        self.boxed, self.modules, self.told = True, {}, False
+        for folder in (HOME, self.dir):
+            folder.chmod(0o700)
+        try:
+            self.journal = journal.Journal(self.dir, self.state.get("log"))
+        except ValueError as exc:
+            raise Stop(f"{self.dir / 'state.json'}: {exc}") from exc
 
     # ------------------------------------------------------------------ small helpers
 
     def save(self, **changes) -> None:
         self.state.update(changes)
-        temporary = self.dir / "state.json.new"
-        temporary.write_text(json.dumps(self.state, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, self.dir / "state.json")
+        private(self.dir / "state.json", json.dumps(self.state, indent=2) + "\n")
 
     def log(self, text: str) -> None:
-        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {text}"
-        print(line, flush=True)
-        with (self.dir / "autopilot.log").open("a", encoding="utf-8") as log:
-            log.write(line + "\n")
+        print(self.journal.write("autopilot.log", text), flush=True)  # when it cannot be written, it is not shown either
 
     def tell_owner(self, text: str) -> None:
         self.log(f"FOR YOU: {text}")
-        if shutil.which("osascript"):
-            script = "on run a\ndisplay notification (item 1 of a) with title (item 2 of a)\nend run"
-            run(["osascript", "-e", script, text[:200], f"Autopilot: {self.repo}"], check=False)
+        self.notify(text)
+
+    def stopped(self, reason: str) -> None:
+        """Nothing happens from here on until the owner has looked. The owner hears of it even when the log is what failed."""
+        reason = journal.brief(reason)
+        self.save(blocked=reason)  # on a full disk this fails, and 'main' tells the owner
+        try:
+            self.log(f"FOR YOU: stopped: {reason}")
+        except journal.Unwritable as exc:
+            if "cannot write the log" not in reason:
+                reason += f"; {exc}"
+            with contextlib.suppress(OSError):
+                self.save(blocked=reason)
+        self.notify(f"stopped: {reason}")
+        self.told = True
+
+    def notify(self, text: str) -> None:
+        notice(f"Autopilot: {self.repo}", text)
 
     def git(self, *args, check: bool = True, cwd: Path | None = None, env: dict | None = None) -> str:
         """Runs in the control clone unless told otherwise, and never runs hooks a project or an agent put there."""
@@ -188,15 +264,15 @@ class Autopilot:
     # ------------------------------------------------------------------ one round
 
     def tick(self) -> None:
-        with (self.dir / "lock").open("w") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+        with self.lock() as lock:
+            if not lock:
                 return  # the previous round is still working
             self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
-            if self.state.get("blocked") or self.state.get("wait_until", 0) > time.time():
-                return
+            idle = self.state.get("blocked") or self.state.get("wait_until", 0) > time.time()
             try:
+                self.journal.tidy_all()
+                if idle:
+                    return
                 self.choose_login()
                 if not (self.control / ".git").exists():
                     run(["gh", "repo", "clone", self.repo, self.control])
@@ -206,20 +282,36 @@ class Autopilot:
                     pass
                 self.save(network_errors=0)
             except Blocked as exc:
-                self.save(blocked=str(exc))
-                self.tell_owner(f"stopped: {exc}")
+                self.stopped(str(exc))
+            except journal.Unwritable as exc:
+                if not self.state.get("blocked"):
+                    self.stopped(str(exc))
             except isolation.Unavailable as exc:  # nothing ran, and nothing may run on this computer instead
-                self.save(blocked=f"no container for the agent: {exc}")
-                self.tell_owner(f"stopped: {self.state['blocked']}")
+                self.stopped(f"no container for the agent: {exc}")
             except Stop as exc:  # usually the network; the next round tries again
                 self.save(network_errors=self.state.get("network_errors", 0) + 1)
-                self.log(f"will retry: {exc}")
-                if self.state["network_errors"] == 30:
-                    self.tell_owner(f"30 rounds in a row failed: {exc}")
+                try:
+                    self.log(f"will retry: {exc}")
+                    if self.state["network_errors"] == 30:
+                        self.tell_owner(f"30 rounds in a row failed: {exc}")
+                except journal.Unwritable as problem:
+                    self.stopped(str(problem))
             except Exception as exc:  # a bug here must not start Claude every two minutes
-                self.save(blocked=f"the autopilot itself failed: {type(exc).__name__}: {exc}")
-                self.tell_owner(self.state["blocked"])
+                where = " < ".join(f"{Path(f.filename).name}:{f.lineno} in {f.name}" for f in reversed(traceback.extract_tb(exc.__traceback__)[-5:]))
+                self.stopped(f"the autopilot itself failed in {where}: {type(exc).__name__}: {journal.brief(exc)[:200]}")
                 raise
+
+    @contextlib.contextmanager
+    def lock(self):
+        """Yields False when another round is working."""
+        with os.fdopen(os.open(self.dir / "lock", os.O_WRONLY | os.O_CREAT, 0o600), "w") as file:
+            os.fchmod(file.fileno(), 0o600)
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield False
+                return
+            yield True
 
     def step(self) -> bool:
         """Do the most urgent thing. True means: look again at once."""
@@ -265,10 +357,15 @@ class Autopilot:
             return self.work(self.task_for(name), (
                 f"Do milestone {name} from plan.md. If a branch for it exists already, continue there."))
         self.save(task=None)
-        if finished and not self.state.get("finished"):
-            self.save(finished=True)
-            self.tell_owner("every milestone in plan.md is done")
+        if finished:
+            self.all_done()
         return False
+
+    def all_done(self) -> None:
+        if not self.state.get("finished"):
+            self.save()  # when nothing can be stored, it would be said in every round
+            self.tell_owner("every milestone in plan.md is done")
+            self.save(finished=True)  # after it, so that it is said again when it could not be written
 
     # ------------------------------------------------------------------ pull requests
 
@@ -337,9 +434,10 @@ class Autopilot:
                     self.leave_to_owner(number, branch, sha, "the gate is green and auto_merge is off")
                     waiting = True  # the next milestone builds on this one
                     continue
+                self.log(f"PR #{number}: gate green, merging")  # first: no merge that is not written down
                 run(["gh", "pr", "merge", number, "-R", self.repo, "--squash", "--match-head-commit", sha])
-                self.log(f"PR #{number}: gate green, merged ({branch})")
                 self.save(task=None)
+                self.log(f"PR #{number}: merged ({branch})")
                 return True
             if verdict == "failed":
                 return self.work(self.task_for(f"PR #{number}", branch), (
@@ -362,10 +460,11 @@ class Autopilot:
 
     def leave_to_owner(self, number: int, branch: str, sha: str, reason: str) -> bool:
         """Say it once for each commit. True when the current task cannot continue without this pull request."""
-        if self.state.setdefault("told", {}).get(str(number)) != sha:
-            self.state["told"][str(number)] = sha
-            self.save()
+        told = self.state.get("told", {})
+        if told.get(str(number)) != sha:
+            self.save()  # when nothing can be stored, it would be said in every round
             self.tell_owner(f"PR #{number} waits for you: {reason}")
+            self.save(told={**told, str(number): sha})
         task = self.state.get("task")
         return bool(task and task.get("branch") == branch)
 
@@ -392,12 +491,15 @@ class Autopilot:
         else:
             if not self.boxed:
                 self.prepare(task)
-            task["request"] = request
+            task["request"] = journal.clean(request)
         task["interrupted"] = True  # until the agent ends normally; survives a crash or a power cut
         self.save(task=task)
         outcome, detail = self.agent(task, f"{request}\n\n{RULES}" + (f"\n\n{BOXED}" if self.boxed else ""))
         try:
-            work = self.take_work(task) if self.boxed else self.keep_work(task)
+            work, refused = self.take_work(task) if self.boxed else self.keep_work(task), ""
+        except Refused as exc:
+            work, refused = None, str(exc)
+            self.log(f"{task['name']}: not published: {refused}")
         except Stop as exc:  # never start Claude again and again on top of this
             raise Blocked(f"could not save the agent's work: {exc}") from exc
         if outcome == "limit":
@@ -412,21 +514,24 @@ class Autopilot:
             if task["errors"] >= MAX_ERRORS:
                 raise Blocked(f"the agent failed {MAX_ERRORS} times in a row: {detail}")
             return False
-        task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused="")
-        if work and not re.search(r"^\W*BLOCKED:", detail, re.M):
+        task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused=refused)
+        blocked = re.search(r"^\W*BLOCKED:", detail, re.M)  # in the answer itself: cleaning it could take the word out
+        if work and not blocked:
             task["publish"] = work
             self.publish_saved(task)
         self.save(task=task)
-        reason = re.search(r"^\W*BLOCKED:\W*(.+)$", detail, re.M)
-        if reason:
-            raise Blocked(f"{task['name']}: {reason.group(1).strip()}")
+        if blocked:
+            reason = re.search(r"^\W*BLOCKED:\W*(.+)$", journal.clean(detail), re.M)
+            raise Blocked(f"{task['name']}: {reason.group(1).strip() if reason else 'the agent stopped, and its reason looks like a secret'}")
         self.log(f"{task['name']}: the agent finished (attempt {task['attempts']})")
         return True
 
     def publish_saved(self, task: dict) -> None:
         """Publish what the agent handed over. When the network fails, the next round tries this again, not the agent."""
+        if len(task["publish"]) == 3:  # stored by a version that did not look for secrets
+            task["publish"] = [*task["publish"][:2], *self.presentable(task["publish"][2])]
         self.save(task=task)
-        task["refused"] = self.publish(task, *task["publish"])
+        task["refused"] = journal.clean(self.publish(task, *task["publish"]))
         del task["publish"]
         self.save(task=task)
         if task["refused"]:
@@ -468,7 +573,13 @@ class Autopilot:
             self.git("add", "-A", cwd=repo)
             self.git("commit", "-q", "-m", f"wip: unfinished work on {task['name']}", cwd=repo)
         if branch and branch not in ("main", "master"):
-            task["branch"] = branch
+            task["branch"] = self.allowed(branch)
+
+    def allowed(self, branch: str) -> str:
+        """Its name goes into the log, the state and to GitHub as it is."""
+        if journal.clean(branch) != branch:
+            raise Refused("your branch has a name that looks like a secret. Give the same work a branch with another name.")
+        return branch
 
     # ------------------------------------------------------------------ the agent's container
 
@@ -484,7 +595,7 @@ class Autopilot:
         if not self.boxed:
             return f"`gh run view {run_id} --log-failed`"
         text = run(["gh", "run", "view", run_id, "-R", self.repo, "--log-failed"], check=False).stdout
-        self.files = {"failed.log": common.redact(text[-200_000:]) or "GitHub gave no log for this run.\n"}
+        self.files = {"failed.log": journal.ending(text)[-200_000:] or "GitHub gave no log for this run.\n"}
         return "/work/task/failed.log"
 
     def prepare_box(self, task: dict) -> None:
@@ -519,6 +630,7 @@ class Autopilot:
             return None
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,150}", branch) or run(["git", "check-ref-format", "--branch", branch], check=False).returncode:
             raise Blocked("the agent's branch has a name that is not allowed")
+        self.allowed(branch)
         if said["new"]:
             # Git would follow a file that only names another repository of this computer.
             if not bundle.startswith(b"# v2 git bundle\n"):
@@ -531,7 +643,21 @@ class Autopilot:
             task["branch"] = branch
         sha = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False) or \
             self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False)
-        return (branch, sha, said["pull"]) if sha else None
+        return (branch, sha, *self.presentable(said["pull"])) if sha else None
+
+    @staticmethod
+    def presentable(text: str) -> tuple:
+        """The text of the pull request, which GitHub may show to everybody, and the first line with a secret or 0. A cleaned
+        text is never published: what the gate looks for could be missing, and the agent would not know why."""
+        def excuse(match) -> str:  # but not a token that is written like a variable
+            value = match.group()[len(match.group(1)):]
+            return match.group(1) + "-" if common.redact(value) == value else match.group()
+        plain = ORDINARY.sub(excuse, text) if journal.Redactor().known_out(text) == text else text
+        cleaned = journal.clean(plain)
+        if cleaned == plain:
+            return text, 0
+        pairs = enumerate(itertools.zip_longest(plain.splitlines(), cleaned.splitlines()), 1)
+        return journal.clean(text), next((n for n, (a, b) in pairs if a != b), 1)
 
     def not_ours(self, task: dict, branch: str) -> str:
         """Why the agent may not touch this branch on GitHub. Empty when it is new, or belongs to the task."""
@@ -551,13 +677,16 @@ class Autopilot:
             return f"branch {branch} on GitHub is not yours. Use a new branch from origin/main."
         return ""
 
-    def publish(self, task: dict, branch: str, sha: str, text: str) -> str:
+    def publish(self, task: dict, branch: str, sha: str, text: str, secret: int = 0) -> str:
         """Push the work and open its pull request. Otherwise why not, in words for the agent.
 
         A workflow runs as soon as its branch is pushed, with rights it chooses itself. So this comes before the push."""
         match = gate.BRANCH.match(branch)
         if not match or match.group("kind") == "harness":
             return f"the branch name '{branch}' is not allowed. Use feat/mNN-slug for a milestone, or fix/slug, docs/slug and so on."
+        if secret:
+            return (f"/work/task/pull-request.md, line {secret}, holds what looks like a secret. Describe it in other words, without the value and "
+                    "without a form such as 'password: x'.")
         self.git("fetch", "-q", "--prune", "origin")
         foreign = self.not_ours(task, branch)
         if foreign:
@@ -643,45 +772,61 @@ class Autopilot:
         if shutil.which("caffeinate"):
             argv = ["caffeinate", "-i", *argv]  # an idle Mac must not fall asleep halfway
         self.log(f"{task['name']}: Claude {'continues' if session[0] == '--resume' else 'starts'}, session {task['session']}")
-        result, resets, limited, tail = None, None, False, ""
-        with (self.dir / "agent.log").open("a", encoding="utf-8") as log:
-            process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            timer = threading.Timer(MAX_RUN, end or process.terminate)
-            timer.start()
+        result, resets, limited, loose, long = None, None, False, "", False
+        self.journal.write("agent.log", f"--- {task['name']}, session {task['session']}")
+        process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+
+        def stop() -> None:
             try:
-                for line in iter(lambda: process.stdout.readline(MAX_LINE), ""):
-                    log.write(line)
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        tail = line.strip() or tail
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    info = event.get("rate_limit_info") or {}
-                    if event.get("type") == "rate_limit_event":
-                        limited = info.get("status") == "rejected"
-                        resets = info.get("resetsAt") if limited else None
-                    if event.get("type") == "assistant" and event.get("error") == "rate_limit":
-                        limited = True
-                    if event.get("type") == "result":
-                        result = event
-                process.wait()
-            finally:
-                timer.cancel()
-                process.stdout.close()
-                if end:
-                    end()  # also ends everything the agent started
-        answer = str((result or {}).get("result") or "")
+                (end or (lambda: end_tree(process)))()
+            except Exception:  # Python would print it as it is. What is left is ended before the next session
+                process.kill()
+        timer = threading.Timer(MAX_RUN, stop)
+        timer.start()
+        try:
+            for line in iter(lambda: process.stdout.readline(MAX_LINE), ""):
+                try:
+                    event = json.loads(line)
+                except (ValueError, RecursionError):  # an error message, perhaps with half a secret in each line
+                    if not long and len(line) < MAX_LINE:  # otherwise a piece of an event
+                        loose = (loose + line)[-30_000:]
+                    long = not line.endswith("\n")
+                    self.journal.write("agent.log", f"prints {len(line)} characters")
+                    continue
+                if self.journal.limits["transcript"]:
+                    self.journal.write("agent.log", line, journal.LONG)
+                else:
+                    self.journal.write("agent.log", journal.describe(event))
+                if not isinstance(event, dict):
+                    continue
+                info = event.get("rate_limit_info")
+                info = info if isinstance(info, dict) else {}
+                if event.get("type") == "rate_limit_event":
+                    limited = info.get("status") == "rejected"
+                    resets = info.get("resetsAt") if limited else None
+                if event.get("type") == "assistant" and event.get("error") == "rate_limit":
+                    limited = True
+                if event.get("type") == "result":
+                    result = event
+            process.wait()
+        finally:
+            timer.cancel()
+            process.stdout.close()
+            if process.poll() is None:  # the log broke: the agent must not go on without one
+                end_tree(process)
+            if end:
+                end()  # also ends everything the agent started
+        answer = str((result or {}).get("result") or "")  # as it is: decisions are made on it
+        tail = ([line for line in journal.ending(loose, 20_000).splitlines() if line.strip()] or [""])[-1].strip()
         if result and not result.get("is_error"):
             return "done", answer
         if limited or re.search(r"hit your .*limit", answer):
-            return "limit", resets + 60 if isinstance(resets, (int, float)) and 0 < resets - time.time() < MAX_WAIT else None
+            return "limit", resets + 60 if journal.number(resets) and 0 < resets - time.time() < MAX_WAIT else None
         reason = answer or tail or f"exit code {process.returncode}"
         if "No conversation found" in reason + tail:  # start again; the branch and its commits are still there
             task.update(session=str(uuid.uuid4()), started=False)
-        return "error", reason[:300]
+        return "error", journal.clean(reason)[:300]
 
     # ------------------------------------------------------------------ branches
 
@@ -759,7 +904,7 @@ def start(folder: Path) -> str:
 def login(folder: Path) -> str:
     """Ask for the two logins and store them so that only the owner can read them. They are never shown."""
     repo, key = key_of(folder)
-    (HOME / key).mkdir(parents=True, exist_ok=True)
+    (HOME / key).mkdir(mode=0o700, parents=True, exist_ok=True)
     print(f"1. GitHub: github.com/settings/personal-access-tokens/new\n   Only the repository {repo}. Permissions: Contents, Pull requests and "
           "Actions 'Read and write', Issues 'Read'. Nothing else.\n2. Claude: run 'claude setup-token' in another window.\n"
           "Press Enter to keep what is stored.")
@@ -780,7 +925,7 @@ def register(folder: Path) -> str:
     """Create or refresh the state, keeping an unfinished task."""
     repo, key = key_of(folder)
     login = run(["gh", "api", "user", "--jq", ".login"]).stdout.strip()
-    (HOME / key).mkdir(parents=True, exist_ok=True)
+    (HOME / key).mkdir(mode=0o700, parents=True, exist_ok=True)
     path = HOME / key / "state.json"
     old = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     text = run(["gh", "api", f"repos/{repo}/contents/harness.yaml?ref=main", "-H", "Accept: application/vnd.github.raw+json"], check=False).stdout
@@ -788,15 +933,14 @@ def register(folder: Path) -> str:
         isolated = gate.parse_config(text)["isolation"]
     except gate.ConfigError:
         isolated = "container"  # the first round says what is wrong with the file
-    path.write_text(json.dumps({**old, "repo": repo, "login": login, "folder": str(folder), "isolation": isolated, "blocked": None}, indent=2) + "\n",
-                    encoding="utf-8")
+    private(path, json.dumps({**old, "repo": repo, "login": login, "folder": str(folder), "isolation": isolated, "blocked": None}, indent=2) + "\n")
     return key
 
 
 def status(pilot: Autopilot) -> str:
     state, task = pilot.state, pilot.state.get("task")
     if state.get("blocked"):
-        now = f"BLOCKED: {state['blocked']}\nFix that, then run: autopilot.py resume {state['folder']}"
+        now = f"BLOCKED: {journal.brief(state['blocked'])}\nFix that, then run: autopilot.py resume {state['folder']}"
     elif state.get("wait_until", 0) > time.time():
         now = f"waiting until {time.strftime('%a %d %b %H:%M', time.localtime(state['wait_until']))}, then continues"
     elif state.get("finished"):
@@ -806,8 +950,21 @@ def status(pilot: Autopilot) -> str:
     lines = [f"{pilot.repo}: {now}", f"running: {'yes' if plist(pilot.key).exists() else 'no, use start'}"]
     if task:
         lines.append(f"task: {task['name']}, branch {task['branch'] or '-'}\nwhat it does: {pilot.dir / 'agent.log'}")
-    log = pilot.dir / "autopilot.log"
-    return "\n".join(lines + (log.read_text(encoding="utf-8").splitlines()[-8:] if log.exists() else []))
+    return "\n".join([*lines, *pilot.journal.last(8)])
+
+
+def limits(pilot: Autopilot, args: argparse.Namespace) -> str:
+    """Show or change what the logs may take. Not during a round, which would write its older state over it."""
+    given = {name: getattr(args, name) for name in journal.LIMITS if getattr(args, name) is not None}
+    new = journal.checked({**(pilot.state.get("log") or {}), **given})
+    if given:
+        with pilot.lock() as lock:
+            if not lock:
+                raise Stop(BUSY)
+            pilot.state = json.loads((pilot.dir / "state.json").read_text(encoding="utf-8"))
+            pilot.save(log=new)
+    return (f"Each log: at most {new['mb']} MB in a file, {new['files']} older files, {new['days']} days. "
+            f"agent.log holds {'everything the agent does, with known kinds of secrets removed' if new['transcript'] else 'one short line for each event'}.")
 
 
 def main(argv: list) -> int:
@@ -816,10 +973,23 @@ def main(argv: list) -> int:
     for name in ("login", "start", "status", "resume", "stop", "clean"):
         commands.add_parser(name).add_argument("folder", type=Path)
     commands.add_parser("tick").add_argument("key")
+    log = commands.add_parser("log")
+    log.add_argument("folder", type=Path)
+    log.add_argument("--mb", type=float)
+    log.add_argument("--files", type=int)
+    log.add_argument("--days", type=int)
+    log.add_argument("--transcript", action=argparse.BooleanOptionalAction)
     args = parser.parse_args(argv)
     try:
         if args.command == "tick":
-            Autopilot(args.key).tick()
+            pilot = None
+            try:
+                pilot = Autopilot(args.key)
+                pilot.tick()
+            except OSError as exc:
+                if hourly() and not (pilot and pilot.told):
+                    notice(f"Autopilot: {args.key}", f"it cannot store anything or not use its folder: {exc.strerror}")
+                raise
             return 0
         folder = args.folder.expanduser().resolve()
         if args.command in ("login", "start"):
@@ -828,9 +998,14 @@ def main(argv: list) -> int:
         pilot = Autopilot(key_of(folder)[1])
         if args.command == "status":
             print(status(pilot))
+        elif args.command == "log":
+            print(limits(pilot, args))
         elif args.command == "clean":
-            pilot.choose_login()
-            pilot.clean()
+            with pilot.lock() as lock:
+                if not lock:
+                    raise Stop(BUSY)
+                pilot.choose_login()
+                pilot.clean()
         elif args.command == "resume":
             task = pilot.state.get("task")
             if task:
@@ -841,11 +1016,18 @@ def main(argv: list) -> int:
             run(["launchctl", "bootout", f"gui/{os.getuid()}/{plist(pilot.key).stem}"], check=False)
             plist(pilot.key).unlink(missing_ok=True)
             print("Stopped. Unfinished work is kept; 'start' continues it.")
-    except (Stop, Blocked, isolation.Unavailable) as exc:
-        print(exc, file=sys.stderr)
+    except (Stop, Blocked, isolation.Unavailable, journal.Unwritable, ValueError) as exc:
+        print(journal.clean(exc), file=sys.stderr)
+        return 1
+    except Exception as exc:  # Python would print it as it is
+        print(journal.clean(f"{type(exc).__name__}: {exc}"), file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["tick"]:  # nobody types this one, so it can leave the group of a shell
+        with contextlib.suppress(PermissionError):  # it leads one already, as under launchd
+            os.setpgid(0, 0)
+        OWN_GROUP = os.getpgrp() == os.getpid()
     sys.exit(main(sys.argv[1:]))
