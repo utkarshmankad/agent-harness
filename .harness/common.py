@@ -38,8 +38,8 @@ def owned_files(root: Path, name: str, cfg: dict, extensions: tuple) -> list:
 
 # Between two characters of a secret that was split over lines, also as \n inside JSON.
 BREAK = r"(?:[ \t]{0,40}(?:\r?\n|\\{1,8}[nr])[ \t]{0,40})?"
-# Before a value: the next line only when it is indented. Otherwise "the token:" would swallow the heading after it.
-SPACE = r"[ \t]*(?:(?:\r?\n|\\{1,8}[nr])[ \t]+)?"
+# Before a value: the next line only when it is indented, or when it is a single word. Otherwise "the token:" would swallow the heading after it.
+SPACE = r"[ \t]*(?:(?:\r?\n|\\{1,8}[nr])[ \t]+|\r?\n(?=[^\s#*>|-]\S{5,200}(?<!:)[ \t]*(?:\r?\n|\Z)))?"
 QUOTE = r"(?:\\{0,8}[\"'])"
 REST = r"[^\r\n]*"
 COLOUR = re.compile(r"\x1b\[[0-9;]{0,20}m")  # may stand between a name and its value
@@ -66,7 +66,9 @@ KEY = r"PRIVATE KEY(?: BLOCK)?-----"
 REDACT = [(re.compile(pattern, re.I | re.S if flags else re.S), replacement) for pattern, flags, replacement in (
     # Without an end: what looks like lines of a key, not the messages after it.
     (r"-----BEGIN [A-Z0-9 ]{0,40}" + KEY + r"(?:(?:(?!-----BEGIN ).){0,20000}?-----END [A-Z0-9 ]{0,40}" + KEY +
-     r"|(?:\s*(?:\\{1,8}[nr])?(?:[A-Za-z0-9+/=]{9,}|[A-Za-z0-9+/=]+(?=[ \t]*(?:\r?\n|\Z))|(?:Proc-Type|DEK-Info): [^\r\n]*))*)", 0, "[REDACTED]"),
+     r"|(?:\s*(?:\\{1,8}[nr])?(?:[A-Za-z0-9+/=]{9,}|[A-Za-z0-9+/=]+(?=[ \t]*(?:\r?\n|\Z))|(?:Proc-Type|DEK-Info): [^\r\n]*)"
+     # In a log every line may begin with a time.
+     r"|\r?\n[^\r\n]{0,200}?[A-Za-z0-9+/=]{48,}(?=[ \t]*(?:\r?\n|\Z)))*)", 0, "[REDACTED]"),
     (r"((?:authorization|cookie|x-api-key)" + QUOTE + r"?\]?[ \t]*(?::=|===?|=>|[:=]|,(?=[ \t]*" + QUOTE + "))" + SPACE + r"(?:\[[ \t]*)?(?:[bruf]{0,2}" + QUOTE + ")?)"
      r"(?:\s*(?:bearer|basic|digest|token)(?:\s|\\{1,8}[nrt])+)?"
      r"(?:=" + QUOTE + r"[^\"'\r\n]*[\"']?|[^\r\n\"'\\])+(?:\r?\n[ \t]+[A-Za-z0-9._~+/=-]+(?=\s|\Z))?", 1, r"\1[REDACTED]"),

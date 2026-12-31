@@ -154,6 +154,17 @@ def left(text):
 
 
 class Redaction(unittest.TestCase):
+    def test_a_key_in_a_log_whose_lines_begin_with_a_time(self):
+        before = "stack\tRun tests\t2026-12-31T14:43:18.1577378Z "
+        key = [f"-----BEGIN RSA {PEM}"] + [MARK * 7] * 5
+        for lines in (key, key + [f"-----END RSA {PEM}"]):
+            clean = common.redact("\n".join(before + line for line in lines + ["1 failed"]))
+            self.assertEqual(left(clean), [])
+            self.assertIn("1 failed", clean)
+
+    def test_a_value_alone_on_the_next_line(self):
+        self.assertEqual(common.redact(f"Enter password:\n{MARK}\nWelcome back"), "Enter password:\n[REDACTED]\nWelcome back")
+
     def test_no_kind_of_secret_is_left(self):
         for name, text in SECRETS.items():
             for around in ("{}", "before {} after", "x\n{}\ny"):
