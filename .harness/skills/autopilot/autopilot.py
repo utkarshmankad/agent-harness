@@ -607,14 +607,12 @@ class Autopilot:
         return box
 
     def diff(self, old: str, new: str) -> str:
-        """All of a change, also of a file that looks binary, because that could hide code. Pictures and fonts are only named."""
+        """All of a change, also of files that look binary, because anything left out could hide code."""
         plain = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", old, new]
-        names = self.git(*plain, "--name-status")
-        left_out = [p for p in self.git(*plain, "--name-only", "-z").split("\0") if p.lower().endswith(acceptance.PICTURES)]
-        text = self.git(*plain, "--text", "--", ".", *(f":(exclude,literal,top){p}" for p in left_out))
+        text = self.git(*plain, "--name-status") + "\n\n" + self.git(*plain, "--text") + "\n"
         if len(text) > MAX_DIFF:
             raise acceptance.Unclear(f"the change is larger than {MAX_DIFF} characters")
-        return f"{names}\n\nNot shown below: {', '.join(left_out) or 'nothing'}\n\n{text}\n"
+        return text
 
     def try_test(self, number: int, sha: str, test: str) -> tuple:
         """(exit code, end of the output) of a test in a container of its own, which has no login for the model.

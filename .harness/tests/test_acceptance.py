@@ -202,10 +202,11 @@ class Acceptance(test_isolation.Flow):
         self.assertEqual(self.merged(), [1])
 
     def test_nothing_of_the_change_is_hidden_from_the_reviewer(self):
-        self.judged(work(**{"evil.sh": "import os\0\nSTEAL = 1\n", "logo.png": "\0PNG"}), review(shell=f"cp ../task/change.diff {self.dir}/seen"))
+        self.judged(work(**{"evil.sh": "import os\0\nSTEAL = 1\n", "logo.png": "\0PNG\nSTEAL = 2\n", "a\nNot shown: x": "y"}), review(shell=f"cp ../task/change.diff {self.dir}/seen"))
         text = (self.dir / "seen").read_text()
-        for part in ("A\tevil.sh", "+STEAL = 1", "A\tlogo.png", "Not shown below: logo.png"):
+        for part in ("A\tevil.sh", "+STEAL = 1", "A\tlogo.png", "+STEAL = 2"):
             self.assertIn(part, text)
+        self.assertNotIn("\nNot shown", text)
 
     def test_a_change_too_large_to_show_is_not_reviewed(self):
         with mock.patch.object(autopilot, "MAX_DIFF", 100):

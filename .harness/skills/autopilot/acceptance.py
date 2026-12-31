@@ -66,7 +66,6 @@ because the change is wrong, reject it. Change nothing in the repository itself.
 """
 PROOF = "It must fail without the change, because otherwise it proves nothing."
 MAY = "If the change is meant to alter what the product does, it should fail without it."
-PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".otf")
 BOX = re.compile(r"^\s*- \[[ xX]\] (\S.*(?:\n(?!\s*- |\s*\n).+)*)", re.M)
 
 
