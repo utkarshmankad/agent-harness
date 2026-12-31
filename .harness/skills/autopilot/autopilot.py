@@ -73,6 +73,8 @@ RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
 When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
 Decide implementation details yourself, and write them under "Decisions" in the pull request. If a choice would change
 the scope, the constitution or what a milestone means, use BLOCKED instead.
+Somebody who does not know your reasons reviews the result against plan.md, the constitution and docs/design.md of main,
+with a test of their own. A pull request that changes docs/design.md waits for the owner: change it only when it would be wrong otherwise.
 Never merge. When the gate is green, the autopilot or the owner merges your pull request, and the branch is deleted.
 If CI, a scanner or a security review reports a security finding in this project's code or dependencies, confirm it and
 fix it before anything else. If it is in the gate files, describe it under "Decisions" in the pull request instead.

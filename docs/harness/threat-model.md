@@ -81,6 +81,11 @@ With `isolation: none` on `main`, the agent runs in the owner's account instead,
 | E29 | Only the owner can read the autopilot's folder and logs, and their size, number and age are limited (was G7) | `test_journal.Files.test_only_the_owner_can_read_them`, `test_journal.WholeAutopilot.test_files_are_private`, `test_journal.Files.test_size_and_number_are_limited`, `test_journal.Files.test_nothing_is_older_than_the_limit` |
 | E31 | A secret in the description of a pull request, or in the name of a branch, is not published. The agent is told, and describes it in other words or takes another name. The text is never changed behind its back | `test_isolation.WithContainer.test_a_secret_in_a_description_does_not_reach_github`, `test_isolation.WithContainer.test_a_description_that_only_mentions_secrets_is_published_as_it_is`, `test_journal.WholeAutopilot.test_a_secret_as_the_name_of_a_branch_is_refused` |
 | E30 | When the log cannot be written, the autopilot stops, tells the owner, and merges nothing. The agent and what it started are ended, also when they ignore the request; with `isolation: none`, a program that moved to a session of its own can escape this. When nothing at all can be stored, such as on a full disk, it says so about once an hour | `test_journal.WholeAutopilot.test_nor_does_a_program_it_left_in_the_background`, `test_journal.WholeAutopilot.test_also_when_git_fails_first`, `test_journal.WholeAutopilot.test_nor_when_it_ignores_the_request_to_end`, `test_journal.WholeAutopilot.test_the_owner_hears_of_a_full_disk`, `test_journal.WholeAutopilot.test_without_a_log_nothing_is_merged_or_started`, `test_journal.WholeAutopilot.test_a_log_that_breaks_during_a_run_stops_it`, `test_journal.WholeAutopilot.test_a_merge_is_written_down_before_it_happens` |
+| E32 | A change with a green gate that behaves wrongly is not merged when a test that its author did not write fails: the reviewer's, or the owner's in `docs/acceptance/`. The autopilot runs it in a container of its own, and the opinion of the reviewer cannot overrule it (was G8) | `test_acceptance.Acceptance.test_a_wrong_change_with_a_green_gate_is_rejected_by_the_test`, `test_acceptance.Acceptance.test_the_tests_of_the_owner_decide_first`, `test_acceptance.Acceptance.test_a_change_that_stays_wrong_ends_with_the_owner` |
+| E33 | Milestone, constitution, design and the owner's tests are read from `main`. A pull request that changes any of them waits for the owner; of the milestone, only its status and ticks may change (was G9) | `test_acceptance.Rules.test_what_the_work_is_judged_by_waits_for_the_owner`, `test_acceptance.Acceptance.test_criteria_come_from_main_and_the_author_is_not_heard` |
+| E34 | The reviewer is a new session in a new container. It gets no pull request text, commit message or ticked box of the author. Comments and other files in the change it does see | `test_acceptance.Acceptance.test_criteria_come_from_main_and_the_author_is_not_heard` |
+| E35 | A result counts only for its exact commit, `main` and criteria | `test_acceptance.Acceptance.test_a_new_commit_needs_a_new_review`, `test_acceptance.Acceptance.test_a_new_base_needs_a_new_review`, `test_acceptance.Acceptance.test_an_edited_criterion_needs_a_new_review` |
+| E36 | A review that failed, is missing, incomplete, unreadable or late merges nothing, and neither does a milestone's test that also passes without the change. Only `acceptance: off` on `main` merges without a review, and the log says so each time | `test_acceptance.Acceptance.test_a_missing_or_unreadable_review_merges_nothing`, `test_acceptance.Acceptance.test_an_incomplete_review_merges_nothing`, `test_acceptance.Acceptance.test_a_failed_review_or_a_test_that_proves_nothing_merges_nothing`, `test_acceptance.Acceptance.test_a_late_review_merges_nothing`, `test_acceptance.Acceptance.test_a_late_test_merges_nothing`, `test_acceptance.Acceptance.test_without_a_container_there_is_no_review_and_no_merge`, `test_acceptance.Acceptance.test_off_is_the_owners_choice_and_is_said` |
 
 E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere.
 
@@ -109,8 +114,6 @@ Each test passes **while the gap exists**. The milestone that closes it turns th
 
 | | Gap | Closed by | Shown by |
 |---|---|---|---|
-| G8 | Nobody but the author checks whether a change does what the milestone asks | M04 | `test_security_baseline.KnownGaps.test_a_green_gate_is_the_only_judge` |
-| G9 | The author may change `docs/design.md`, which its work is judged by, and the autopilot merges that | M04 | `test_security_baseline.KnownGaps.test_the_author_may_change_the_design_it_is_judged_by` |
 | G10 | The `VERIFIED` line in a pull request names a commit that nobody compares. CI's own run is what counts | M05 | `test_security_baseline.KnownGaps.test_evidence_in_a_pull_request_is_bound_to_nothing` |
 | G11 | A pull request that replaces `gate.yml` runs its own version. A job with the right name satisfies GitHub's merge button. The autopilot does not merge it (E2), but by then it has run: see G21 | M05, partly: GitHub's remedy needs an organization (decision 8) | `test_security_baseline.KnownGaps.test_the_required_check_is_only_a_name` |
 | G12 | `/new-project` believes a ruleset by its name, even when it is switched off | M05 | `test_security_baseline.KnownGaps.test_protection_is_believed_by_its_name` |
@@ -129,7 +132,7 @@ As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since
 | Finding | Result | Gaps |
 |---|---|---|
 | Isolation and credentials | Confirmed, and wider than reported: workflows (G21) and Git settings (G20) are ways out as well | G1 to G5, G20, G21, G23, G24 |
-| Independent acceptance | Confirmed | G8, G9 |
+| Independent acceptance | Closed by M04 | E32 to E36 |
 | Logging | Confirmed, also for `autopilot.log` | G6, G7 |
 | CI evidence | Confirmed in part. Ordinary pull requests are judged by `main`'s gate, a verdict counts only for its commit, and releases ship what was tested (E1, E7, E14) | G10 to G15 |
 | Pagination and recovery | Confirmed in part. Interrupted sessions and cleaning up are sound (E11, E12) | G16 to G18, G22 |
@@ -161,7 +164,11 @@ Mounted: one Docker volume for each task, with its clone and Claude's session, s
 
 **6. No silent way back.** Without a working container the autopilot stops and says why. The old way needs `isolation: none` in `harness.yaml` on `main`, which only the owner can merge.
 
-**7. Two kinds of acceptance (M04).** Tests that somebody other than the author wrote are **deterministic** and can prove a failure. A review by a separate model session is **probabilistic**: it can block a merge, but its approval is never the only reason for one.
+**7. Two kinds of acceptance (M04).** Tests that somebody other than the author wrote are **deterministic** and can prove a failure. A review by a separate model session is **probabilistic**: it can block a merge, but its approval is never the only reason for one. Left over:
+- **A reviewer can be wrong,** and so can the test it writes. It is the same kind of model as the author, so both may misread a criterion in the same way. Only `docs/acceptance/` does not depend on a model.
+- **The change can speak to the reviewer** through its comments and files. The reviewer is told not to obey, which is no protection by itself. What protects is the test, and that it must fail without the change.
+- **Code that sets out to deceive can win:** it runs beside the reviewer and could write the verdict and the test itself, or notice that it is being tested. This stage finds mistakes. Against malice there are the container, the protected files and the owner.
+- **For a change without a milestone** the only statement of purpose is its title, which the author wrote, and its test need not fail without the change.
 
 **8. A required workflow that lives outside the repository** would close G11 on GitHub itself. GitHub offers it only at organization or enterprise level [5], so a personal account cannot use it. There, the autopilot is the one that checks.
 

@@ -21,6 +21,11 @@ auto_merge: on
 # none      = on your computer, with everything you can do. The autopilot never switches to this by itself.
 isolation: container
 
+# Who checks that a change does what its milestone asks, before the autopilot merges it?
+# on  = a second session that did not write it, with a test of its own. Also when the line is missing. Needs the container.
+# off = nobody but the author.
+acceptance: on
+
 # The stack of each code folder. This decides which jobs CI runs.
 # folder: profile      (profiles: python, java, javascript, rust; TypeScript uses javascript)
 # Code in a folder that is not listed here FAILS the gate. It is never skipped.

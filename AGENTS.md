@@ -3,7 +3,7 @@
 ## Read first
 1. `docs/constitution.md`: what must never break.
 2. Your milestone's section in `plan.md`, not the whole file.
-3. `docs/design.md`: how it is built. Update it in the same PR when your work changes it.
+3. `docs/design.md`: how it is built. Update it in the same PR when your work changes it. That PR then waits for the owner, because work is judged by this file.
 4. `docs/plans/mNN-*.md` for that milestone, if it exists.
 
 Read any other document only when the milestone names it.
@@ -24,7 +24,7 @@ If the same problem beats you twice, set the milestone to `BLOCKED` with the rea
 
 ## Never
 - Merge a PR, push to `main`, push a version tag, publish or change a release, or change repository settings.
-- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.codex/`, `.agents/`, `AGENTS.override.md`, `.mcp.json`, `.gitattributes`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
+- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.codex/`, `.agents/`, `AGENTS.override.md`, `.mcp.json`, `.gitattributes`, `verify`, `harness.yaml`, this file, the constitution, `docs/acceptance/`) outside a `harness/*` branch.
 - Create a `harness/*` branch unless the owner asked for that change.
 - Skip, delete, hide or loosen a test to get a pass.
 - Silence a finding for a whole file, module or project. Fix it, or accept one named rule on one line or item and say why.

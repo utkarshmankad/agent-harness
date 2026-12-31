@@ -126,6 +126,23 @@ The first session builds the container, which takes a few minutes and about 5 GB
 
 **Logs.** They are in `~/.local/state/agent-harness/`, and only you can read them. `autopilot.log` holds what the autopilot decided, `agent.log` one short line for each thing the agent did. Known kinds of secrets are taken out, but no filter finds every secret, so look at a log before you share it. Each log takes at most 5 MB in a file, 3 older files and 30 days. Change that with `autopilot log ../my-project --mb 5 --files 3 --days 30`, or add `--transcript` to keep everything the agent says. When a log cannot be written, the autopilot stops and merges nothing.
 
+**Independent acceptance.** A green gate shows that a change passes its author's tests, not that it does what you asked. So before the autopilot merges, a second Claude session reviews the change in a container of its own:
+
+- It judges by the milestone, the constitution and the design on `main`. It gets the change as one commit, without the description, the ticked boxes or anything else the author says about it. Comments in the code it does see.
+- It has to write a test. The autopilot runs that test itself, in another new container. It must pass with the change and, for a milestone, fail without it. If the test fails, nothing is merged, whatever the reviewer thinks.
+- The result counts for exactly this commit, this `main` and these criteria. Anything new needs a new review.
+- If the review rejects the change, the author gets the reasons and repairs it. After 4 attempts, or 3 reviews without a usable answer, the autopilot stops and asks you.
+
+The review uses extra model usage for every pull request. It runs only with `auto_merge: on` and in the container.
+
+| In `harness.yaml` on `main` | |
+|---|---|
+| `acceptance: on`, or no such line | as above |
+| `acceptance: off` | no review, and the log says so at every merge |
+| `reviewer: .harness/review.sh` | your own reviewer instead of Claude. A Bash script that reads `/work/task/review.md` and writes `verdict.json` and `acceptance.sh` beside it, as that file explains. It has the tools and network of the agent's container |
+
+**Your own acceptance tests.** Put a Bash script in `docs/acceptance/m01.sh` that ends with 0 when milestone M01 works. It runs in a new container, started in the project's folder, before M01 is merged and for every later pull request. Only you can change these files, on a `harness/*` branch. Add one before its milestone starts. This is the strongest check, because no model decides anything in it.
+
 **Auto-merge on or off.** Set it in `harness.yaml`. A change takes effect once it is on `main`:
 
 | | Green pull requests | Everything else below |
@@ -136,7 +153,7 @@ The first session builds the container, which takes a few minutes and about 5 GB
 Every two minutes it does the first of these that applies:
 
 1. Continue work that was interrupted.
-2. With `auto_merge: on`, merge a pull request whose gate is green on its newest commit and that is up to date with `main`. If the gate is red, Claude repairs it.
+2. With `auto_merge: on`, merge a pull request whose gate is green on its newest commit that is up to date with `main` and that the independent review accepted. If the gate is red, Claude repairs it.
 3. Repair `main` when its gate is red, for example because of a new vulnerability. The gate also runs on `main` every night.
 4. Start the next milestone in a new Claude session.
 
@@ -147,14 +164,16 @@ Every two minutes it does the first of these that applies:
 **What still waits for you.** You get a notification, and `status` says why:
 
 - every green pull request when `auto_merge` is `off`
-- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`, `.gitattributes` and the constitution, or that change the plan
+- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`, `.gitattributes` the constitution and `docs/acceptance/`, or that change the plan or `docs/design.md`
+- with `isolation: none`, every green pull request, unless `acceptance` is `off`
+- a pull request that could not be reviewed
 - pull requests whose branch was ever aimed at a branch other than `main`
 - a leaked secret, or a question only you can answer
 - a task that is not solved after 4 attempts, or a pull request you closed
 
 To hold any other pull request, make it a draft.
 
-The agent never merges. The autopilot does, and decides from a clone that the agent cannot reach. [docs/harness/threat-model.md](docs/harness/threat-model.md) lists what is enforced and what is not, and [docs/harness/hardening.md](docs/harness/hardening.md) is the plan to close the gaps. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
+The agent never merges. The autopilot does, and decides from a clone that the agent cannot reach. [docs/harness/threat-model.md](docs/harness/threat-model.md) lists what is enforced and what is not, and [docs/harness/hardening.md](docs/harness/hardening.md) is the plan to close the gaps. The plan's "Done when" boxes and the constitution are what every change is judged by, so they carry more weight.
 
 ## Releases
 

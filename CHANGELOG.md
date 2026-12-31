@@ -2,6 +2,16 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.2.0
+
+- **A second session checks every change before the autopilot merges it.** It judges by the milestone, the constitution and the design on `main`, does not see what the author says about the work, and has to write a test. The autopilot runs that test itself: it must pass with the change and, for a milestone, fail without it.
+- **A result counts for exactly one commit, one `main` and one set of criteria.** Without a usable result nothing is merged.
+- **Your own acceptance tests:** `docs/acceptance/m01.sh` and so on. Only you can change them.
+- **A pull request that changes `docs/design.md` waits for you,** because work is judged by it.
+- `acceptance: off` in `harness.yaml` on `main` brings the old way back. `reviewer:` names another reviewer.
+
+**Before you update:** the review needs the container. With `isolation: none`, every green pull request now waits for you, unless you also set `acceptance: off`. It uses extra model usage for each pull request. The project's own gate must have this version before its `harness.yaml` may use the two new lines, because an older one does not know them.
+
 ## 3.1.0
 
 - **No secrets in the autopilot's logs.** Known kinds of secrets, and the values of its own logins, are taken out of its logs, state, output and notifications. A pull request whose description holds one is not opened until the agent has reworded it. `docs/harness/threat-model.md` lists what this cannot find.

@@ -6,7 +6,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 | Priority | Milestone | Status |
 |---|---|---|
 | P0 Isolation and credentials | M02 | DONE |
-| P1 Independent acceptance | M04 | PENDING |
+| P1 Independent acceptance | M04 | IN_PROGRESS |
 | P1 Logging | M03 | DONE |
 | P2 CI evidence | M05 | PENDING |
 | P2 Pagination and recovery | M06 | PENDING |
@@ -67,7 +67,7 @@ One module through which every log line, message and notification goes.
 - [x] What detection cannot find is documented
 
 ### M04 — Independent acceptance
-- **Status:** PENDING
+- **Status:** IN_PROGRESS
 - **Depends on:** M02, M03
 - **PR:** —
 
