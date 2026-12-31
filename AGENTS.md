@@ -24,7 +24,7 @@ If the same problem beats you twice, set the milestone to `BLOCKED` with the rea
 
 ## Never
 - Merge a PR, push to `main`, push a version tag, publish or change a release, or change repository settings.
-- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.codex/`, `.agents/`, `AGENTS.override.md`, `.mcp.json`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
+- Edit the gate (`.harness/`, `.github/`, `.claude/`, `CLAUDE.md`, `.codex/`, `.agents/`, `AGENTS.override.md`, `.mcp.json`, `.gitattributes`, `verify`, `harness.yaml`, this file, the constitution) outside a `harness/*` branch.
 - Create a `harness/*` branch unless the owner asked for that change.
 - Skip, delete, hide or loosen a test to get a pass.
 - Silence a finding for a whole file, module or project. Fix it, or accept one named rule on one line or item and say why.

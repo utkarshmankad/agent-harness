@@ -139,14 +139,14 @@ Every two minutes it does the first of these that applies:
 **What still waits for you.** You get a notification, and `status` says why:
 
 - every green pull request when `auto_merge` is `off`
-- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json` and the constitution, or that change the plan
+- pull requests that change the gate, including `harness.yaml`, `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/`, `.agents/`, `.mcp.json`, `.gitattributes` and the constitution, or that change the plan
 - pull requests whose branch was ever aimed at a branch other than `main`
 - a leaked secret, or a question only you can answer
 - a task that is not solved after 4 attempts, or a pull request you closed
 
 To hold any other pull request, make it a draft.
 
-Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
+Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. [docs/harness/threat-model.md](docs/harness/threat-model.md) lists what is enforced and what is not, and [docs/harness/hardening.md](docs/harness/hardening.md) is the plan to close the gaps. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
 
 ## Releases
 
@@ -167,7 +167,7 @@ To update an existing project, replace its `.harness/` (without `skills`) and `.
 
 From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.
 
-The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
+`./verify` needs Git 2.41 or newer. The scanners always run in CI, and are only noted when missing on your machine. To run them locally too: `brew install gitleaks actionlint trivy`, plus `google-java-format` for Java or `cargo-llvm-cov` for Rust.
 
 A new vulnerability can turn a project red overnight. Upgrade the package. If that isn't possible yet, accept it (this is the only way; `.trivyignore`, `trivy.yaml`, `.gitleaksignore` and `gitleaks:allow` comments are refused) for at most 90 days in `.trivyignore.yaml`, on a `harness/*` branch:
 
