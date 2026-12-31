@@ -31,14 +31,18 @@ FAKE_TOKEN = "ghp_" + "SYNTHETIC0" * 3 + "abcdef"  # in two parts, so that no sc
 DONE = {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "push": True}
 
 
-class KnownGaps(test_autopilot.Pilot):
+class Attacks(test_autopilot.Pilot):
+    """Helpers. Holds no tests."""
+
     def seen(self):
         return (self.dir / "loot").read_text()
 
     def agent_runs(self, python, **step):
         self.script({"python": "import os, pathlib, subprocess\nloot = pathlib.Path(os.environ['FAKE'], 'loot')\n" + python, **step})
 
-    # ------------------------------------------------------------------ P0, closed by M02
+
+class WithoutIsolation(Attacks):
+    """What `isolation: none` costs. The same attacks fail in a container: see RealContainer and WithContainer in test_isolation.py."""
 
     def test_agent_reads_files_of_the_host(self):
         (self.dir / "user/.ssh").mkdir(parents=True)
@@ -95,6 +99,8 @@ class KnownGaps(test_autopilot.Pilot):
         self.assertGreater(time.monotonic() - begin, 2)
         self.assertEqual(self.seen(), "still here")
 
+
+class KnownGaps(Attacks):
     # ------------------------------------------------------------------ P1, closed by M03 (log) and M04 (acceptance)
 
     def test_secrets_reach_the_logs_which_everyone_may_read(self):
@@ -204,7 +210,7 @@ class Documents(unittest.TestCase):
         section = gate_section(MODEL.read_text(encoding="utf-8"), "Gaps")
         self.assertEqual({g for g in gaps if f"`{g}`" not in section}, set())
         for row in re.findall(r"^\| G\d+.*", section, re.M):
-            self.assertRegex(row, r"\| M0[2-8]", row)
+            self.assertRegex(row, r"\| M0[3-8]", row)
 
     def test_the_plan_is_in_the_format_of_every_plan(self):
         found, errors = gate.parse_plan(PLAN.read_text(encoding="utf-8"))

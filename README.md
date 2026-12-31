@@ -114,9 +114,15 @@ The gate does not trust a project's settings to say what was checked.
 Works through the plan without you. macOS only, on a Mac that is switched on and logged in.
 
 ```bash
+brew install colima docker        # once: the agent works in a container
 alias autopilot="$PWD/.harness/skills/autopilot/autopilot.py"
+autopilot login ../my-project     # once: explains and stores the two logins it needs
 autopilot start ../my-project     # also: status, resume, stop, clean
 ```
+
+The first session builds the container, which takes a few minutes and about 5 GB.
+
+**Isolation.** The agent runs in a container, in a virtual machine called `agent-harness` that shares no folder with your Mac. It has the project, the model and the package registries of the project's stacks. It has no files of yours, no logins, no web and no way to push. It hands over its commits, and the autopilot checks them, pushes them and opens the pull request. If the container does not work, the autopilot stops and tells you why. Only the line `isolation: none` in `harness.yaml` on `main` lets the agent work on your Mac itself, with all your rights.
 
 **Auto-merge on or off.** Set it in `harness.yaml`. A change takes effect once it is on `main`:
 
@@ -134,7 +140,7 @@ Every two minutes it does the first of these that applies:
 
 **Usage limits.** It commits unfinished work locally, remembers the session, and resumes that same session when the limit resets. The same happens after a crash or a restart. If you turned on paid usage credits, Claude may use them before it reaches a limit.
 
-**Branches.** After a merge, by it or by you, it deletes the branch on GitHub, in its own clone and in your folder. A branch with commits that were not merged stays, and so does the one you have checked out.
+**Branches.** After a merge, by it or by you, it deletes the branch on GitHub and in your folder. A branch with commits that were not merged stays, and so does the one you have checked out.
 
 **What still waits for you.** You get a notification, and `status` says why:
 
@@ -146,7 +152,7 @@ Every two minutes it does the first of these that applies:
 
 To hold any other pull request, make it a draft.
 
-Claude runs in auto mode in its own clone under `~/.local/state/agent-harness/`, and never has permission to merge. The autopilot script does that, and decides from a second clone. Both run as you on your Mac, so this guards against mistakes and shortcuts, not against a hostile agent. [docs/harness/threat-model.md](docs/harness/threat-model.md) lists what is enforced and what is not, and [docs/harness/hardening.md](docs/harness/hardening.md) is the plan to close the gaps. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
+The agent never merges. The autopilot does, and decides from a clone that the agent cannot reach. [docs/harness/threat-model.md](docs/harness/threat-model.md) lists what is enforced and what is not, and [docs/harness/hardening.md](docs/harness/hardening.md) is the plan to close the gaps. The gate is then the only reviewer, so the plan's "Done when" boxes and the constitution carry more weight.
 
 ## Releases
 

@@ -23,6 +23,7 @@ def tip(b): return subprocess.run(["git", "rev-parse", "-q", "--verify", "refs/h
 def save(): (home / "github.json").write_text(json.dumps(db))
 def opt(name): return a[a.index(name) + 1]
 with open(home / "gh-calls", "a") as fh: fh.write(json.dumps(a) + "\n")
+with open(home / "gh-logins", "a") as fh: fh.write(os.environ.get("GH_TOKEN", "owner") + "\n")
 if os.environ.get("OFFLINE"): sys.exit("network down")
 for p in db["pulls"]:
     if p["state"] == "OPEN" and tip(p["headRefName"]): p["headRefOid"] = tip(p["headRefName"])
@@ -39,7 +40,7 @@ elif a[:2] == ["pr", "merge"]:
     git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", tip("main"), "-m", "squash"))
     p["state"] = "MERGED"; save()
 elif a[:3] == ["api", "-X", "PUT"]:
-    if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)")
+    if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)" if db["conflict"] is True else "gh: " + db["conflict"])
     p = next(p for p in db["pulls"] if "/%d/" % p["number"] in a[3]); b = p["headRefName"]
     git("update-ref", "refs/heads/" + b, git("commit-tree", git("merge-tree", "--write-tree", tip(b), tip("main")), "-p", tip(b), "-p", tip("main"), "-m", "update"))
 elif a[0] == "api" and "runs?head_sha=" in a[1]:
@@ -51,6 +52,18 @@ elif a[0] == "api" and "runs?head_sha=" in a[1]:
     print(json.dumps({"workflow_runs": runs}))
 elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
 elif a[:2] == ["run", "rerun"]: pass
+elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
+elif a[0] == "api" and a[1].startswith("repos/me/demo/pulls?"):
+    q = dict(x.split("=") for x in a[1].split("?")[1].split("&")); assert q["state"] == "all"; owner, b = q["head"].split(":")
+    print(json.dumps([{"number": p["number"], "state": "open" if p["state"] == "OPEN" else "closed", "merged_at": "x" if p["state"] == "MERGED" else None, "user": p["author"], "draft": p["isDraft"], "head": {"ref": p["headRefName"], "repo": {"full_name": "me/demo"}}}
+                      for p in sorted(db["pulls"], key=lambda p: -p["number"]) if owner == "me" and p["headRefName"] == b and not p["isCrossRepository"]][:int(q["per_page"])]))
+elif a[1] == "repos/me/demo/pulls":
+    number = len(db["pulls"]) + 1; field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
+    db["pulls"].append({"number": number, "title": field("title"), "body": pathlib.Path(field("body")[1:]).read_text(), "headRefName": field("head"), "headRefOid": tip(field("head")), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save()
+    print(json.dumps({"number": number}))
+elif a[:3] == ["api", "-X", "PATCH"]:
+    field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
+    next(p for p in db["pulls"] if str(p["number"]) == a[3].split("/")[-1]).update(title=field("title"), body=pathlib.Path(field("body")[1:]).read_text()); save()
 else: sys.exit("unexpected gh call: %s" % a)
 """
 # Plays the next line of script.json: what the agent does and how its run ends.
@@ -87,7 +100,7 @@ if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exi
 say(type="result", is_error=False, result=do.get("says", "ok"))
 """
 MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR:** PR of {0}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
-CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nmodules:\n  .: python\n"
+CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nisolation: none\nmodules:\n  .: python\n"
 
 
 class Pilot(unittest.TestCase):
@@ -112,7 +125,7 @@ class Pilot(unittest.TestCase):
         self.github(pulls=[], runs={}, main="success", gate="success")
         self.script()
         self.home.mkdir(parents=True)
-        (self.home / "state.json").write_text(json.dumps({"repo": "me/demo", "login": "me", "folder": str(self.mine), "blocked": None}))
+        (self.home / "state.json").write_text(json.dumps({"repo": "me/demo", "login": "me", "folder": str(self.mine), "isolation": "none", "blocked": None}))
 
     def git(self, *args, cwd=None, check=True):
         return subprocess.run(["git", *args], cwd=cwd or self.mine, env=self.env, check=check, capture_output=True, text=True).stdout.strip()
