@@ -168,7 +168,7 @@ Mounted: one Docker volume for each task, with its clone and Claude's session, s
 - **A reviewer can be wrong,** and so can the test it writes. It is the same kind of model as the author, so both may misread a criterion in the same way. Only `docs/acceptance/` does not depend on a model.
 - **The change can speak to the reviewer** through its comments and files. The reviewer is told not to obey, which is no protection by itself. What protects is the test, and that it must fail without the change.
 - **Code that sets out to deceive can still win:** it runs in the container of the test, as the same user, so it could end the test with a false result, or notice that it is being tested. It cannot write the verdict, because nothing of it runs beside Claude as the reviewer. A reviewer of your own has to see to that itself.
-- **To save usage,** a smaller model reviews by default, it does not see the result of its test when that is as expected, and changes to nothing but documentation are not reviewed. `reviewer: opus` is the stronger choice.
+- **To save usage,** the smallest model (Haiku) reviews by default, which can miss more than the author's model, it does not see the result of its test when that is as expected, and changes to nothing but documentation are not reviewed. `reviewer: sonnet` or `opus` is the stronger choice.
 - **An author can try again** with small changes, up to 4 times in all, and a later reviewer may miss what an earlier one found, although it is told.
 - **For a change without a milestone** the only statement of purpose is its title, which the author wrote, and its test need not fail without the change.
 

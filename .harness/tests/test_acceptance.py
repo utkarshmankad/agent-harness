@@ -520,7 +520,7 @@ class Rules(unittest.TestCase):
 
     def test_settings(self):
         config = gate.parse_config(self.CONFIG)
-        self.assertEqual((config["acceptance"], config["reviewer"]), ("on", "sonnet"))
+        self.assertEqual((config["acceptance"], config["reviewer"]), ("on", "haiku"))
         for line in ("acceptance: off", "acceptance: tests", "reviewer: opus", "reviewer: .harness/mine.sh"):
             key, value = line.split(": ")
             self.assertEqual(gate.parse_config(self.CONFIG + line + "\n")[key], value)
@@ -536,7 +536,7 @@ class Rules(unittest.TestCase):
         self.assertIn("--restricted --strict-mcp-config --tools Read,Grep,Glob,Write ", acceptance.CLAUDE)
 
     def test_the_model_can_be_chosen(self):
-        self.assertIn(" --model sonnet --effort medium ", acceptance.CLAUDE)
+        self.assertIn(" --model haiku --effort medium ", acceptance.CLAUDE)
         self.assertIn(" --model opus --effort medium ", acceptance.command("opus"))
 
     def test_a_deeply_nested_verdict_is_unclear(self):

@@ -118,7 +118,7 @@ def parse_config(text: str) -> dict:
         raise ConfigError("harness.yaml: 'isolation' must be container or none")
     if cfg.setdefault("acceptance", "on") not in ("on", "tests", "off"):
         raise ConfigError("harness.yaml: 'acceptance' must be on, tests or off")
-    if not re.fullmatch(r"haiku|sonnet|opus|\.harness(/\w[\w.-]*)+", cfg.setdefault("reviewer", "sonnet")):
+    if not re.fullmatch(r"haiku|sonnet|opus|\.harness(/\w[\w.-]*)+", cfg.setdefault("reviewer", "haiku")):
         raise ConfigError("harness.yaml: 'reviewer' must be haiku, sonnet, opus or a script in .harness/")
     if not re.fullmatch(r"\d{1,3}", cfg.get("coverage", "")) or not 50 <= int(cfg["coverage"]) <= 100:
         raise ConfigError("harness.yaml: 'coverage' must be a whole number from 50 to 100")
