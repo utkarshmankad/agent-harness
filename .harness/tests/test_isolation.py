@@ -510,6 +510,7 @@ class Proxy(unittest.TestCase):
                      {"tools": [{"type": "code_execution_20250825", "name": "c"}]}, {"tools": [{"type": "something_new", "name": "c"}]},
                      {"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "file", "file_id": "f"}}]}]}, {"something_new": 1},
                      {"messages": [{"role": "system", "content": [{"type": "tool_addition", "tools": [{"type": "web_fetch_20250910", "name": "f"}]}]}]},
+                     {"messages": [{"role": "system", "content": [{"type": "x", "tools": [{"type": "something_new"}]}]}]},
                      {"messages": [{"role": "system", "content": [{"type": "x", "tool": {"type": "mcp_toolset", "mcp_server_name": "f"}}]}]},
                      {"mcp_servers": [url]}, {"mcp_servers": []}, {"container": "c"}, {"messages": [{"role": "user", "content": [{"type": "image", "source": url}]}]},
                      {"messages": [{"role": "user", "content": [{"type": "tool_result", "content": [{"type": "document", "source": url}]}]}]}):
@@ -521,7 +522,9 @@ class Proxy(unittest.TestCase):
         for body in (b"no json", b"[]", b'{"tools": {}}'):
             self.assertEqual(self.ask("POST", "/v1/messages", body)[0].status, 403, body)
         self.assertEqual(self.seen, [])
-        good = {"tools": [{"name": "Bash", "input_schema": {}}, {"type": "custom", "name": "Read"}], "messages": [{"role": "user", "content": "see https://a.example"}]}
+        good = {"tools": [{"name": "Bash", "input_schema": {}}, {"type": "custom", "name": "Read"}], "messages": [
+            {"role": "user", "content": "see https://a.example"}, {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {"tools": [{"type": "web_fetch_20250910"}]}}]},
+            {"role": "system", "content": [{"type": "x", "tools": [{"name": "A", "input_schema": {"properties": {"tool": {"type": "string"}}}}]}]}]}
         self.assertEqual(self.ask("POST", "/v1/messages", json.dumps(good).encode())[0].status, 200)
         self.assertEqual(json.loads(self.seen[0][2]), good)
 

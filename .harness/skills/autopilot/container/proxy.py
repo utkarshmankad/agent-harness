@@ -33,6 +33,12 @@ FIELDS = {  # what Claude Code sends, or its documentation names. Anthropic may 
 TOOLS = re.compile(r"(custom|bash_\d+|text_editor_\d+|memory_\d+|tool_search_tool_[a-z0-9_]+)\Z")  # these open no address
 
 
+def only_local(tools):
+    for tool in tools:
+        if not isinstance(tool, dict) or not TOOLS.match(str(tool.get("type") or "custom")):
+            raise ValueError("a tool that runs at Anthropic is not allowed here")
+
+
 def checked(body):
     """The request, written again so that only what was read here goes on. ValueError when it could open an address."""
     ask = json.loads(body)
@@ -40,9 +46,7 @@ def checked(body):
         raise ValueError("not a model request")
     if set(ask) - FIELDS:
         raise ValueError(f"{sorted(set(ask) - FIELDS)[:3]} is not on the list of allowed fields")
-    for tool in ask.get("tools", []):
-        if not isinstance(tool, dict) or not TOOLS.match(str(tool.get("type") or "custom")):
-            raise ValueError("a tool that runs at Anthropic is not allowed here")
+    only_local(ask.get("tools", []))
     todo = [ask.get("messages"), ask.get("system")]
     while todo:
         part = todo.pop()
@@ -53,7 +57,11 @@ def checked(body):
             kind = str(part.get("type"))  # tools can also be added in the middle of a conversation
             if kind == "mcp_toolset" or re.search(r"_\d{8}\Z", kind) and not TOOLS.match(kind):
                 raise ValueError("a tool that runs at Anthropic is not allowed here")
-            todo += [value for key, value in part.items() if (kind, key) != ("tool_use", "input")]
+            for key in ("tool", "tools"):
+                only_local(part[key] if isinstance(part.get(key), list) else [part[key]] if key in part else [])
+            # Not looked into: what the model once passed to a tool of this container, and how a tool describes its arguments.
+            # Both are plain data to Anthropic.
+            todo += [value for key, value in part.items() if (kind, key) != ("tool_use", "input") and key != "input_schema"]
         elif isinstance(part, list):
             todo += part
     return json.dumps(ask).encode()
