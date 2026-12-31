@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Works through a project's plan without the owner: runs Claude, merges green pull requests, cleans up, continues.
 
+  autopilot.py login FOLDER    store the two logins it needs; do this first
   autopilot.py start FOLDER    begin, and keep going after restarts and usage limits (macOS launchd)
   autopilot.py status FOLDER   what it is doing, or why it stopped
   autopilot.py resume FOLDER   continue after you fixed what blocked it
@@ -10,14 +11,17 @@
 
 The agent never merges. This script does when harness.yaml on main says `auto_merge: on`, and only
 what `held` and `gate_run` below allow. With `auto_merge: off` it does everything else and the owner merges.
-The agent works in the clone 'repo', so it never touches files you are editing. Every decision about merging is read from
-a second clone, 'control', where the agent does not work. Git and state.json hold everything it needs
-to continue after a crash. Python 3.9+, needs git, gh and claude.
+The agent works in a container (isolation.py) without your files and without any login. It hands over its commits; this
+script checks them, pushes them and opens the pull request. Every decision is read from the clone 'control', which the
+agent cannot reach. Git and state.json hold everything it needs to continue after a crash.
+Only `isolation: none` in harness.yaml on main lets the agent work on this computer, in the clone 'repo', with your rights.
+Python 3.9+, needs git, gh and docker (on macOS also colima).
 """
 from __future__ import annotations
 
 import argparse
 import fcntl
+import getpass
 import json
 import os
 import plistlib
@@ -25,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -32,7 +37,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import agent_plugins  # noqa: E402
+import common  # noqa: E402
 import gate  # noqa: E402
+import isolation  # noqa: E402
 
 HOME = Path(os.environ.get("HARNESS_AUTOPILOT_HOME", "~/.local/state/agent-harness")).expanduser()
 AGENTS = Path("~/Library/LaunchAgents").expanduser()
@@ -42,6 +49,9 @@ MAX_ERRORS = 6              # crashed runs in a row
 LIMIT_RETRY = 15 * 60       # when a usage limit does not say when it ends
 ERROR_RETRY = 10 * 60
 MAX_RUN = 6 * 60 * 60
+MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
+MAX_LINE = 10_000_000
+THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
 
 RULES = """You run unattended: nobody can answer a question. Follow AGENTS.md.
 When a skill wants the user to choose or approve something, the approved plan.md and docs/design.md are the answer.
@@ -54,6 +64,16 @@ A leaked secret always needs the owner. Never weaken a check or a test.
 If you cannot continue without a decision from the owner, end your answer with one line: BLOCKED: <reason>"""
 
 
+BOXED = """You work in a container. You have no GitHub login and no `gh`: do not try to push. Only the package registries of
+this project's stacks can be reached. This replaces the steps of AGENTS.md about pushing and opening the pull request:
+- Commit your finished work on a branch with the right name.
+- Write the pull request to /work/task/pull-request.md: the title on the first line, an empty line, then the description
+  with every section of the template. Write it again whenever title or description must change.
+- For a milestone, set it to DONE and tick its boxes at the same time, and write `PR #THIS` as its pull request.
+The autopilot checks your commits, pushes them, opens the pull request and fills in the number. It refuses a branch if any of
+its commits touches a gate file, also when a later commit takes that back."""
+
+
 class Stop(Exception):
     """A message for the person at the command line."""
 
@@ -62,8 +82,33 @@ class Blocked(Exception):
     """The autopilot must not continue until the owner has looked."""
 
 
-def run(argv: list, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    done = subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+LOGIN: dict = {}  # the variables with which git and gh use the autopilot's own token; empty with isolation: none
+
+
+def stored(name: str, prefix: str, what: str) -> str:
+    """A login from its file. Refused when others may read it, or when it is another kind of login."""
+    path = HOME / name
+    how = "Run: autopilot.py login FOLDER"
+    if not path.is_file():
+        raise Blocked(f"{what} is missing. {how}")
+    if path.stat().st_mode & 0o077:
+        raise Blocked(f"others may read {path}. Run: chmod 600 {path}")
+    text = path.read_text(encoding="utf-8").strip()
+    if not text.startswith(prefix):
+        raise Blocked(f"{path} does not hold {what}. {how}")
+    return text
+
+
+def github_login(key: str) -> dict:
+    """A token for one repository, not the owner's own login, which could change every repository."""
+    token = stored(f"{key}/github-token", "github_pat_", "the fine-grained GitHub token for this repository")
+    return {"GH_TOKEN": token, "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": "credential.https://github.com.helper", "GIT_CONFIG_VALUE_1": "!gh auth git-credential"}
+
+
+def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
+    done = subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+                          env={**os.environ, **LOGIN, **(env or {})})
     if check and done.returncode:
         raise Stop(f"'{' '.join(map(str, argv[:5]))}' failed: {(done.stderr or done.stdout).strip()[-500:]}")
     return done
@@ -102,6 +147,7 @@ class Autopilot:
             raise Stop(f"the autopilot was never started for {key}")
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.repo = self.state["repo"]
+        self.boxed, self.modules = True, {}
 
     # ------------------------------------------------------------------ small helpers
 
@@ -123,10 +169,10 @@ class Autopilot:
             script = "on run a\ndisplay notification (item 1 of a) with title (item 2 of a)\nend run"
             run(["osascript", "-e", script, text[:200], f"Autopilot: {self.repo}"], check=False)
 
-    def git(self, *args, check: bool = True, cwd: Path | None = None) -> str:
+    def git(self, *args, check: bool = True, cwd: Path | None = None, env: dict | None = None) -> str:
         """Runs in the control clone unless told otherwise, and never runs hooks a project or an agent put there."""
         safe = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-        return run(["git", *safe, *args], cwd or self.control, check).stdout.strip()
+        return run(["git", *safe, *args], cwd or self.control, check, env).stdout.strip()
 
     def is_ancestor(self, older: str, newer: str, folder: Path | None = None) -> bool:
         return run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", older, newer], folder or self.control,
@@ -150,15 +196,18 @@ class Autopilot:
             if self.state.get("blocked") or self.state.get("wait_until", 0) > time.time():
                 return
             try:
-                for clone in (self.control, self.repo_dir):
-                    if not (clone / ".git").exists():
-                        run(["gh", "repo", "clone", self.repo, clone])
+                self.choose_login()
+                if not (self.control / ".git").exists():
+                    run(["gh", "repo", "clone", self.repo, self.control])
                 while self.step():
                     pass
                 self.save(network_errors=0)
             except Blocked as exc:
                 self.save(blocked=str(exc))
                 self.tell_owner(f"stopped: {exc}")
+            except isolation.Unavailable as exc:  # nothing ran, and nothing may run on this computer instead
+                self.save(blocked=f"no container for the agent: {exc}")
+                self.tell_owner(f"stopped: {self.state['blocked']}")
             except Stop as exc:  # usually the network; the next round tries again
                 self.save(network_errors=self.state.get("network_errors", 0) + 1)
                 self.log(f"will retry: {exc}")
@@ -173,9 +222,13 @@ class Autopilot:
         """Do the most urgent thing. True means: look again at once."""
         self.git("fetch", "-q", "--prune", "origin")
         try:
-            auto_merge = gate.parse_config(self.show("origin/main", "harness.yaml"))["auto_merge"]
+            config = gate.parse_config(self.show("origin/main", "harness.yaml"))
         except gate.ConfigError as exc:
             raise Blocked(str(exc)) from exc
+        auto_merge, self.modules = config["auto_merge"], config["modules"]
+        if (config["isolation"] == "container") != self.boxed:
+            self.save(isolation=config["isolation"])
+            self.choose_login()
         self.clean()
 
         task = self.state.get("task")
@@ -185,6 +238,8 @@ class Autopilot:
         if task and task["interrupted"]:
             return self.work(task, "You were interrupted, for example by a usage limit. Unfinished changes are still here, "
                                    "perhaps in a commit named 'wip'. Check git status and git log, then finish the task.")
+        if task and task.get("refused"):
+            return self.work(task, f"The autopilot did not publish your work: {task['refused']}")
         busy = self.pull_requests(auto_merge)
         if busy is not None:
             return busy
@@ -195,7 +250,7 @@ class Autopilot:
             return False
         if verdict == "failed":
             return self.work(self.task_for("main is red"), (
-                f"The gate fails on main: run {run_id}, see `gh run view {run_id} --log-failed`. A new vulnerability in a "
+                f"The gate fails on main: run {run_id}, see {self.log_of(run_id)}. A new vulnerability in a "
                 "dependency is the usual cause. Fix it on a fix/ branch from origin/main and open a pull request."))
 
         name, finished = next_milestone(self.show("origin/main", "plan.md"))
@@ -256,7 +311,7 @@ class Autopilot:
                     raise Stop(f"could not update PR #{number}: {done.stderr.strip()}")
                 return self.work(self.task_for(f"PR #{number}", branch), (
                     f"PR #{number} (branch {branch}) conflicts with main. Merge origin/main into it, resolve the conflicts "
-                    "without losing either side, run ./verify and push."))
+                    "without losing either side, run ./verify and commit."))
             verdict, run_id = self.gate_run(sha, branch, number)
             if verdict == "passed" and self.aimed_elsewhere(number, branch):
                 waiting |= self.leave_to_owner(number, branch, sha, "its branch was also aimed at a branch other than main")
@@ -279,8 +334,8 @@ class Autopilot:
                 return True
             if verdict == "failed":
                 return self.work(self.task_for(f"PR #{number}", branch), (
-                    f"The gate failed on your PR #{number} (branch {branch}), run {run_id}. See `gh pr checks {number}` and "
-                    f"`gh run view {run_id} --log-failed`. Fix the cause, run ./verify and push to the same branch."))
+                    f"The gate failed on your PR #{number} (branch {branch}), run {run_id}. See {self.log_of(run_id)}. "
+                    "Fix the cause, run ./verify and commit to the same branch."))
             if verdict == "cancelled":
                 run(["gh", "run", "rerun", run_id, "-R", self.repo])
             waiting = True
@@ -321,18 +376,21 @@ class Autopilot:
         pull = self.newest_pull(task)
         if pull.get("state") == "CLOSED":
             raise Blocked(f"PR #{pull['number']} for {task['name']} was closed without merging")
+        if self.boxed:
+            self.prepare_box(task)
         if task["interrupted"]:
             request += f"\n\nThe task was: {task['request']}" if task.get("request") else ""
         else:
-            self.prepare(task)
+            if not self.boxed:
+                self.prepare(task)
             task["request"] = request
         task["interrupted"] = True  # until the agent ends normally; survives a crash or a power cut
         self.save(task=task)
-        outcome, detail = self.agent(task, f"{request}\n\n{RULES}")
+        outcome, detail = self.agent(task, f"{request}\n\n{RULES}" + (f"\n\n{BOXED}" if self.boxed else ""))
         try:
-            self.keep_work(task)
+            work = self.take_work(task) if self.boxed else self.keep_work(task)
         except Stop as exc:  # never start Claude again and again on top of this
-            raise Blocked(f"could not save the work in {self.repo_dir}: {exc}") from exc
+            raise Blocked(f"could not save the agent's work: {exc}") from exc
         if outcome == "limit":
             until = detail or time.time() + LIMIT_RETRY
             self.save(task=task, wait_until=until)
@@ -345,7 +403,11 @@ class Autopilot:
             if task["errors"] >= MAX_ERRORS:
                 raise Blocked(f"the agent failed {MAX_ERRORS} times in a row: {detail}")
             return False
-        task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1)
+        task.update(interrupted=False, errors=0, attempts=task["attempts"] + 1, refused="")
+        if work and not re.search(r"^\W*BLOCKED:", detail, re.M):
+            task["refused"] = self.publish(task, *work)
+            if task["refused"]:
+                self.log(f"{task['name']}: not published: {task['refused']}")
         self.save(task=task)
         reason = re.search(r"^\W*BLOCKED:\W*(.+)$", detail, re.M)
         if reason:
@@ -361,8 +423,10 @@ class Autopilot:
         return max(pulls, key=lambda p: p["number"], default={})
 
     def prepare(self, task: dict) -> None:
-        """Put the clone on the task's branch, or on the newest main for new work."""
+        """Only with isolation: none. Put the agent's clone on the task's branch, or on the newest main for new work."""
         repo = self.repo_dir
+        if not (repo / ".git").exists():
+            run(["gh", "repo", "clone", self.repo, repo])
         self.git("fetch", "-q", "--prune", "origin", cwd=repo)
         if not task["branch"]:
             self.git("switch", "-q", "--detach", "origin/main", cwd=repo)
@@ -372,7 +436,7 @@ class Autopilot:
             self.git("merge", "-q", "--ff-only", f"origin/{task['branch']}", check=False, cwd=repo)
 
     def keep_work(self, task: dict) -> None:
-        """Commit whatever the agent left behind, locally, so nothing depends on an open window."""
+        """Only with isolation: none. Commit whatever the agent left behind, locally, so nothing depends on an open window."""
         repo = self.repo_dir
         branch = self.git("branch", "--show-current", cwd=repo)
         if self.git("status", "--porcelain", cwd=repo):
@@ -384,13 +448,125 @@ class Autopilot:
         if branch and branch not in ("main", "master"):
             task["branch"] = branch
 
+    # ------------------------------------------------------------------ the agent's container
+
+    def choose_login(self) -> None:
+        """The last known answer, by 'start' or by the last round. The next look at main corrects it, before any work."""
+        self.boxed = self.state.get("isolation", "container") == "container"
+        LOGIN.clear()
+        if self.boxed:
+            LOGIN.update(github_login(self.key))
+
+    def log_of(self, run_id: int) -> str:
+        """Where the agent finds the log of a failed run. In the container it has no login to fetch it with."""
+        if not self.boxed:
+            return f"`gh run view {run_id} --log-failed`"
+        text = run(["gh", "run", "view", run_id, "-R", self.repo, "--log-failed"], check=False).stdout
+        self.files = {"failed.log": common.redact(text[-200_000:]) or "GitHub gave no log for this run.\n"}
+        return "/work/task/failed.log"
+
+    def prepare_box(self, task: dict) -> None:
+        """Hand the branches of GitHub, and work that was kept but never pushed, to the task's container."""
+        self.model_login = stored("claude-token", "sk-ant-oat", "the login for Claude")
+        self.box = isolation.Box(self.key, task["session"] if not task.get("box") else task["box"], isolation.ready())
+        task["box"] = task.get("box") or task["session"]
+        kept = self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/agent").split()
+        for branch in kept:  # shown to the agent as if it were on GitHub, unless GitHub has something else
+            if not self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False):
+                self.git("update-ref", f"refs/remotes/origin/{branch}", f"refs/agent/{branch}")
+        who = [self.git("config", key, check=False) for key in ("user.name", "user.email")]
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder, "github")
+            self.git("bundle", "create", "-q", bundle, "--remotes=origin")
+            self.box.prepare({"branch": task["branch"], "interrupted": task["interrupted"], "files": self.__dict__.pop("files", {}),
+                              "name": who[0] or "agent-harness", "email": who[1] or "agent-harness@localhost"}, bundle.read_bytes())
+        self.git("fetch", "-q", "--prune", "origin")  # takes the kept branches out again
+
+    def take_work(self, task: dict) -> tuple | None:
+        """(branch, commit, text of the pull request) in the control clone. Everything here comes from the agent."""
+        said, bundle = self.box.collect({"task": task["name"], "spare_branch": f"chore/unfinished-{task['box'][:8]}"})
+        branch = said["branch"]
+        if not branch:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,150}", branch) or run(["git", "check-ref-format", "--branch", branch], check=False).returncode:
+            raise Blocked("the agent's branch has a name that is not allowed")
+        if said["new"]:
+            with tempfile.TemporaryDirectory() as folder:
+                file = Path(folder, "work")
+                file.write_bytes(bundle)
+                self.git("-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", file, f"+refs/heads/{branch}:refs/agent/{branch}")
+        task["branch"] = branch
+        sha = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False) or \
+            self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False)
+        return (branch, sha, said["pull"]) if sha else None
+
+    def publish(self, task: dict, branch: str, sha: str, text: str) -> str:
+        """Push the work and open its pull request. Otherwise why not, in words for the agent.
+
+        A workflow runs as soon as its branch is pushed, with rights it chooses itself. So this comes before the push."""
+        match = gate.BRANCH.match(branch)
+        if not match or match.group("kind") == "harness":
+            return f"the branch name '{branch}' is not allowed. Use feat/mNN-slug for a milestone, or fix/slug, docs/slug and so on."
+        # Every commit, and for a merge every file that differs from all its parents. Then the result as a whole.
+        touched = self.git("log", "--format=", "--name-only", "--no-renames", "-z", "--diff-merges=combined", f"origin/main..{sha}")
+        changed = self.git("diff", "--name-only", "--no-renames", "-z", f"origin/main...{sha}")
+        guarded = sorted({p.strip("\n") for p in (touched + "\0" + changed).split("\0") if gate.is_protected(p.strip("\n"))})
+        if guarded:
+            return (f"its commits touch the gate ({', '.join(guarded[:5])}), which only the owner may change. Make a new branch from "
+                    "origin/main with the same work, in which no commit touches these files.")
+        there = self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False)
+        if there and not self.is_ancestor(there, sha):
+            return f"branch {branch} on GitHub has commits that yours does not have. Merge origin/{branch} into it."
+        title, _, body = text.strip().partition("\n")
+        title, body = title.strip().lstrip("# ")[:250], body.strip()[:60_000]
+        pull = self.newest_pull(task)
+        if pull.get("state") != "OPEN" and not (title and body):
+            return "/work/task/pull-request.md is missing. Write the title on the first line, an empty line, then the description."
+        if pull.get("state") != "OPEN" and self.is_ancestor(sha, "origin/main"):
+            return "the branch has no commit of yours."
+        if there != sha:
+            self.git("push", "-q", "origin", f"{sha}:refs/heads/{branch}")
+        with tempfile.TemporaryDirectory() as folder:
+            description = Path(folder, "body.md")
+            description.write_text(body, encoding="utf-8")
+            if pull.get("state") != "OPEN":
+                url = run(["gh", "pr", "create", "-R", self.repo, "--base", "main", "--head", branch, "--title", title,
+                           "--body-file", description]).stdout.strip()
+                pull = {"number": int(url.rsplit("/", 1)[1])}
+                self.log(f"PR #{pull['number']}: opened for {branch}")
+            elif title and body:
+                run(["gh", "pr", "edit", pull["number"], "-R", self.repo, "--title", title, "--body-file", description])
+        self.fill_in_number(branch, sha, pull["number"])
+        self.git("update-ref", "-d", f"refs/agent/{branch}")
+        return ""
+
+    def fill_in_number(self, branch: str, sha: str, number: int) -> None:
+        """Replace 'PR #THIS' in plan.md with one more commit, made without checking anything out."""
+        plan = run(["git", "--no-replace-objects", "cat-file", "blob", f"{sha}:plan.md"], self.control, check=False).stdout
+        if THIS not in plan:
+            return
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "plan.md").write_text(plan.replace(THIS, f"PR #{number}"), encoding="utf-8")
+            index = {"GIT_INDEX_FILE": str(Path(folder, "index"))}
+            blob = self.git("hash-object", "-w", "--no-filters", Path(folder, "plan.md"))
+            self.git("read-tree", sha, env=index)
+            self.git("update-index", "--cacheinfo", f"100644,{blob},plan.md", env=index)
+            tree = self.git("write-tree", env=index)
+        kind = "feat" if branch.startswith("feat/") else branch.split("/")[0]
+        new = self.git("commit-tree", tree, "-p", sha, "-m", f"{kind}: name the pull request in plan.md")
+        self.git("push", "-q", "origin", f"{new}:refs/heads/{branch}")
+
+    # ------------------------------------------------------------------ a run of Claude
+
     def agent(self, task: dict, prompt: str) -> tuple:
         """('done', answer), ('limit', when it ends or None) or ('error', reason)"""
-        plugins, problems = agent_plugins.install(self.repo_dir)
-        if problems:
-            return "error", "plugin not installed: " + "; ".join(problems)
-        if not plugins:
-            self.log(f"{task['name']}: .claude/settings.json does not enable superpowers, so Claude works without it")
+        if not self.boxed:
+            self.log(f"{task['name']}: WITHOUT ISOLATION (harness.yaml says isolation: none): the agent has all your rights")
+            plugins, problems = agent_plugins.install(self.repo_dir)
+            if problems:
+                return "error", "plugin not installed: " + "; ".join(problems)
+            if not plugins:
+                self.log(f"{task['name']}: .claude/settings.json does not enable superpowers, so Claude works without it")
         if task["started"]:
             session = ["--resume", task["session"]]
         else:
@@ -399,18 +575,22 @@ class Autopilot:
             self.save(task=task)
         argv = ["claude", "-p", prompt, *session, "--output-format", "stream-json", "--verbose",
                 "--permission-mode", "auto", "--permission-prompts", "none"]
+        env, folder, end = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}, self.repo_dir, None
+        if self.boxed:
+            names = sorted({n for stack in self.modules.values() for n in isolation.REGISTRIES[stack]})
+            argv, end = self.box.session(argv, self.model_login, names)
+            env, folder = isolation.environment(), self.dir
         if shutil.which("caffeinate"):
             argv = ["caffeinate", "-i", *argv]  # an idle Mac must not fall asleep halfway
         self.log(f"{task['name']}: Claude {'continues' if session[0] == '--resume' else 'starts'}, session {task['session']}")
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
         result, resets, limited, tail = None, None, False, ""
         with (self.dir / "agent.log").open("a", encoding="utf-8") as log:
-            process = subprocess.Popen(argv, cwd=self.repo_dir, env=env, stdin=subprocess.DEVNULL,
+            process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-            timer = threading.Timer(MAX_RUN, process.terminate)
+            timer = threading.Timer(MAX_RUN, end or process.terminate)
             timer.start()
             try:
-                for line in process.stdout:
+                for line in iter(lambda: process.stdout.readline(MAX_LINE), ""):
                     log.write(line)
                     try:
                         event = json.loads(line)
@@ -430,11 +610,13 @@ class Autopilot:
                 process.wait()
             finally:
                 timer.cancel()
+                if end:
+                    end()  # also ends everything the agent started
         answer = str((result or {}).get("result") or "")
         if result and not result.get("is_error"):
             return "done", answer
         if limited or re.search(r"hit your .*limit", answer):
-            return "limit", resets + 60 if resets and resets > time.time() else None
+            return "limit", resets + 60 if isinstance(resets, (int, float)) and 0 < resets - time.time() < MAX_WAIT else None
         reason = answer or tail or f"exit code {process.returncode}"
         if "No conversation found" in reason + tail:  # start again; the branch and its commits are still there
             task.update(session=str(uuid.uuid4()), started=False)
@@ -458,8 +640,11 @@ class Autopilot:
                 # the lease makes GitHub refuse if someone pushed in the meantime
                 self.git("push", "-q", f"--force-with-lease=refs/heads/{branch}:{sha}", "origin", f":refs/heads/{branch}")
                 self.log(f"deleted branch {branch} on GitHub (PR #{pull['number']} is merged)")
-            for folder in (self.repo_dir, Path(self.state["folder"])):
+            for folder in ([] if self.boxed else [self.repo_dir]) + [Path(self.state["folder"])]:
                 self.clean_local(folder, branch, sha)
+            kept = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False)
+            if kept and self.is_ancestor(kept, sha):
+                self.git("update-ref", "-d", f"refs/agent/{branch}")
 
     def clean_local(self, folder: Path, branch: str, sha: str) -> None:
         if not (folder / ".git").exists():
@@ -489,7 +674,7 @@ def plist(key: str) -> Path:
 def start(folder: Path) -> str:
     if sys.platform != "darwin":
         raise Stop("start needs macOS. Elsewhere, let cron run 'autopilot.py tick KEY' every two minutes.")
-    missing = [t for t in ("git", "gh", "claude") if not shutil.which(t)]
+    missing = [t for t in ("git", "gh") if not shutil.which(t)]
     if missing:
         raise Stop(f"not installed: {', '.join(missing)}")
     key = register(folder)
@@ -505,6 +690,26 @@ def start(folder: Path) -> str:
     return f"The autopilot runs for {key.replace('--', '/')}. Log: {HOME / key / 'autopilot.log'}"
 
 
+def login(folder: Path) -> str:
+    """Ask for the two logins and store them so that only the owner can read them. They are never shown."""
+    repo, key = key_of(folder)
+    (HOME / key).mkdir(parents=True, exist_ok=True)
+    print(f"1. GitHub: github.com/settings/personal-access-tokens/new\n   Only the repository {repo}. Permissions: Contents, Pull requests and "
+          "Actions 'Read and write', Issues 'Read'. Nothing else.\n2. Claude: run 'claude setup-token' in another window.\n"
+          "Press Enter to keep what is stored.")
+    for name, prefix, what in ((f"{key}/github-token", "github_pat_", "GitHub token"), ("claude-token", "sk-ant-oat", "Claude token")):
+        text = getpass.getpass(f"{what}: ").strip()
+        if not text:
+            continue
+        if not text.startswith(prefix):
+            raise Stop(f"a {what} for this starts with {prefix}. Nothing was stored for it.")
+        path = HOME / name
+        path.unlink(missing_ok=True)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+            file.write(text + "\n")
+    return f"Stored. Next: autopilot.py start {folder}"
+
+
 def register(folder: Path) -> str:
     """Create or refresh the state, keeping an unfinished task."""
     repo, key = key_of(folder)
@@ -512,7 +717,12 @@ def register(folder: Path) -> str:
     (HOME / key).mkdir(parents=True, exist_ok=True)
     path = HOME / key / "state.json"
     old = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    path.write_text(json.dumps({**old, "repo": repo, "login": login, "folder": str(folder), "blocked": None}, indent=2) + "\n",
+    text = run(["gh", "api", f"repos/{repo}/contents/harness.yaml?ref=main", "-H", "Accept: application/vnd.github.raw+json"], check=False).stdout
+    try:
+        isolated = gate.parse_config(text)["isolation"]
+    except gate.ConfigError:
+        isolated = "container"  # the first round says what is wrong with the file
+    path.write_text(json.dumps({**old, "repo": repo, "login": login, "folder": str(folder), "isolation": isolated, "blocked": None}, indent=2) + "\n",
                     encoding="utf-8")
     return key
 
@@ -529,8 +739,7 @@ def status(pilot: Autopilot) -> str:
         now = "working or watching"
     lines = [f"{pilot.repo}: {now}", f"running: {'yes' if plist(pilot.key).exists() else 'no, use start'}"]
     if task:
-        lines.append(f"task: {task['name']}, branch {task['branch'] or '-'}\n"
-                     f"read its session: cd {pilot.repo_dir} && claude --resume {task['session']}")
+        lines.append(f"task: {task['name']}, branch {task['branch'] or '-'}\nwhat it does: {pilot.dir / 'agent.log'}")
     log = pilot.dir / "autopilot.log"
     return "\n".join(lines + (log.read_text(encoding="utf-8").splitlines()[-8:] if log.exists() else []))
 
@@ -538,7 +747,7 @@ def status(pilot: Autopilot) -> str:
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("start", "status", "resume", "stop", "clean"):
+    for name in ("login", "start", "status", "resume", "stop", "clean"):
         commands.add_parser(name).add_argument("folder", type=Path)
     commands.add_parser("tick").add_argument("key")
     args = parser.parse_args(argv)
@@ -547,13 +756,14 @@ def main(argv: list) -> int:
             Autopilot(args.key).tick()
             return 0
         folder = args.folder.expanduser().resolve()
-        if args.command == "start":
-            print(start(folder))
+        if args.command in ("login", "start"):
+            print(login(folder) if args.command == "login" else start(folder))
             return 0
         pilot = Autopilot(key_of(folder)[1])
         if args.command == "status":
             print(status(pilot))
         elif args.command == "clean":
+            pilot.choose_login()
             pilot.clean()
         elif args.command == "resume":
             task = pilot.state.get("task")
@@ -565,7 +775,7 @@ def main(argv: list) -> int:
             run(["launchctl", "bootout", f"gui/{os.getuid()}/{plist(pilot.key).stem}"], check=False)
             plist(pilot.key).unlink(missing_ok=True)
             print("Stopped. Unfinished work is kept; 'start' continues it.")
-    except Stop as exc:
+    except (Stop, Blocked, isolation.Unavailable) as exc:
         print(exc, file=sys.stderr)
         return 1
     return 0

@@ -87,7 +87,7 @@ if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exi
 say(type="result", is_error=False, result=do.get("says", "ok"))
 """
 MILESTONE = "### {0} — x\n- **Status:** PENDING\n- **Depends on:** {1}\n- **PR:** PR of {0}\n\nText.\n\n**Done when:**\n- [ ] {0} works\n\n"
-CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nmodules:\n  .: python\n"
+CONFIG = "project: demo\ntier: standard\ncoverage: 80\nauto_merge: {}\nisolation: none\nmodules:\n  .: python\n"
 
 
 class Pilot(unittest.TestCase):
@@ -112,7 +112,7 @@ class Pilot(unittest.TestCase):
         self.github(pulls=[], runs={}, main="success", gate="success")
         self.script()
         self.home.mkdir(parents=True)
-        (self.home / "state.json").write_text(json.dumps({"repo": "me/demo", "login": "me", "folder": str(self.mine), "blocked": None}))
+        (self.home / "state.json").write_text(json.dumps({"repo": "me/demo", "login": "me", "folder": str(self.mine), "isolation": "none", "blocked": None}))
 
     def git(self, *args, cwd=None, check=True):
         return subprocess.run(["git", *args], cwd=cwd or self.mine, env=self.env, check=check, capture_output=True, text=True).stdout.strip()

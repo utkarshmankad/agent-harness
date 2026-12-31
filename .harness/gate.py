@@ -103,7 +103,7 @@ def parse_config(text: str) -> dict:
         if in_modules:
             if value:
                 raise ConfigError(f"harness.yaml line {number}: put modules on indented lines below")
-        elif key in ("project", "tier", "coverage", "auto_merge"):
+        elif key in ("project", "tier", "coverage", "auto_merge", "isolation"):
             cfg[key] = value
         else:
             raise ConfigError(f"harness.yaml line {number}: unknown setting {key!r}")
@@ -114,6 +114,8 @@ def parse_config(text: str) -> dict:
     if cfg.setdefault("auto_merge", "off") not in ("on", "off"):
         raise ConfigError("harness.yaml: 'auto_merge' must be on or off")
     cfg["auto_merge"] = cfg["auto_merge"] == "on"
+    if cfg.setdefault("isolation", "container") not in ("container", "none"):
+        raise ConfigError("harness.yaml: 'isolation' must be container or none")
     if not re.fullmatch(r"\d{1,3}", cfg.get("coverage", "")) or not 50 <= int(cfg["coverage"]) <= 100:
         raise ConfigError("harness.yaml: 'coverage' must be a whole number from 50 to 100")
     cfg["coverage"] = int(cfg["coverage"])

@@ -16,6 +16,11 @@ coverage: 80
 # Changes to the gate (this file too) or to the approved plan always wait for you.
 auto_merge: on
 
+# Where does the autopilot's agent work?
+# container = in a container without your files, your logins or the open internet. Also when the line is missing.
+# none      = on your computer, with everything you can do. The autopilot never switches to this by itself.
+isolation: container
+
 # The stack of each code folder. This decides which jobs CI runs.
 # folder: profile      (profiles: python, java, javascript, rust; TypeScript uses javascript)
 # Code in a folder that is not listed here FAILS the gate. It is never skipped.

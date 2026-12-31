@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""The agent's only way out. Runs in a container of its own, next to the agent's.
+
+Port 8080 passes model requests on to Anthropic and adds the login, which the agent never sees.
+Port 3128 opens a connection to the listed names, and to nothing else. It cannot see what is sent there.
+Started with the names as arguments and the login as the first line of stdin. Ends when stdin closes.
+"""
+import http.client
+import http.server
+import ipaddress
+import os
+import re
+import select
+import socket
+import socketserver
+import ssl
+import sys
+import threading
+
+UPSTREAM = "api.anthropic.com"
+PATHS = ("/v1/messages", "/v1/messages/count_tokens")
+MAX_REQUEST = 64 * 1024 * 1024
+HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"}
+
+
+def connect_upstream():
+    return http.client.HTTPSConnection(UPSTREAM, timeout=900, context=ssl.create_default_context())
+
+
+class Model(http.server.BaseHTTPRequestHandler):
+    login = ""
+
+    def log_message(self, *args):
+        pass
+
+    def refuse(self, code, why):
+        self.send_response(code)
+        self.send_header("content-length", str(len(why)))
+        self.end_headers()
+        self.wfile.write(why.encode())
+
+    def do_POST(self):
+        size = self.headers.get("content-length", "")
+        if self.path.split("?")[0] not in PATHS:
+            return self.refuse(403, "the agent-harness proxy passes on model requests only")
+        if not re.fullmatch(r"\d{1,9}", size) or int(size) > MAX_REQUEST:
+            return self.refuse(413, "missing length, or too large")
+        body = self.rfile.read(int(size))
+        drop = HOP | {"host", "content-length", "authorization", "x-api-key", "cookie"} \
+            | {h.strip().lower() for h in self.headers.get("connection", "").split(",")}
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in drop}
+        headers["Authorization"] = f"Bearer {self.login}"
+        upstream = connect_upstream()
+        try:
+            upstream.request("POST", self.path, body, headers)
+            answer = upstream.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            upstream.close()
+            return self.refuse(502, f"cannot reach the model: {type(exc).__name__}")
+        try:
+            self.send_response(answer.status)
+            for key, value in answer.getheaders():
+                if key.lower() not in HOP | {"set-cookie"}:
+                    self.send_header(key, value)
+            self.end_headers()  # HTTP/1.0: the end of the connection is the end of the answer
+            while True:
+                part = answer.read1(65536)
+                if not part:
+                    break
+                self.wfile.write(part)
+                self.wfile.flush()
+        finally:
+            upstream.close()
+
+
+def public_address(name):
+    """An address on the internet. A listed name that points into a private network is refused."""
+    found = [info[4][0] for info in socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)]
+    if not found or any(not ipaddress.ip_address(a).is_global for a in found):
+        raise OSError("not a public address")
+    return found[0]
+
+
+class Tunnel(socketserver.StreamRequestHandler):
+    names = frozenset()
+    timeout = 60
+
+    def handle(self):
+        line = self.rfile.readline(4096).decode("latin-1")
+        while self.rfile.readline(8192) not in (b"\r\n", b"\n", b""):
+            pass
+        match = re.fullmatch(r"CONNECT ([A-Za-z0-9.-]+):(\d+) HTTP/1\.[01]\r?\n", line)
+        if not match or match.group(1).lower() not in self.names or match.group(2) != "443":
+            self.wfile.write(b"HTTP/1.1 403 not on the list of agent-harness\r\n\r\n")
+            return
+        try:
+            other = socket.create_connection((public_address(match.group(1)), 443), timeout=30)
+        except OSError:
+            self.wfile.write(b"HTTP/1.1 502 cannot connect\r\n\r\n")
+            return
+        with other:
+            self.wfile.write(b"HTTP/1.1 200 connected\r\n\r\n")
+            ends = {self.connection: other, other: self.connection}
+            while True:
+                ready, _, _ = select.select(list(ends), [], [], 300)
+                if not ready:
+                    return
+                for end in ready:
+                    data = end.recv(65536)
+                    if not data:
+                        return
+                    ends[end].sendall(data)
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # a closed connection is no news
+
+
+def serve(login, names, model_port=8080, tunnel_port=3128):
+    Model.login, Tunnel.names = login, frozenset(n.lower() for n in names)
+    servers = [Server(("", model_port), Model), Server(("", tunnel_port), Tunnel)]
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return servers
+
+
+if __name__ == "__main__":
+    serve(sys.stdin.readline().strip(), sys.argv[1:])
+    print("ready", flush=True)
+    sys.stdin.read()
+    os._exit(0)

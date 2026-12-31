@@ -1,0 +1,292 @@
+"""Tests for the autopilot's container. HARNESS_E2E=isolation attacks a real one, and works in it with all four stacks.
+All credentials here are made up. Not copied into new projects."""
+import http.client
+import http.server
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+PILOT = ROOT / ".harness/skills/autopilot"
+if not PILOT.exists():
+    raise unittest.SkipTest("the autopilot lives only in the template repository")
+sys.path[:0] = [str(PILOT), str(PILOT / "container"), str(ROOT / ".harness")]
+import isolation  # noqa: E402
+import proxy  # noqa: E402
+
+E2E = os.environ.get("HARNESS_E2E", "").split(",")
+LOGIN = "synthetic-model-login"
+
+
+class Proxy(unittest.TestCase):
+    """The proxy on this computer, with a stand-in for Anthropic."""
+
+    def setUp(self):
+        seen = self.seen = []
+
+        class Anthropic(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["content-length"]))
+                seen.append((self.path, dict(self.headers.items()), body))
+                self.send_response(200)
+                self.send_header("Set-Cookie", "synthetic=1")
+                self.end_headers()
+                self.wfile.write(b"data: one\n\ndata: two\n\n")
+
+        upstream = http.server.HTTPServer(("127.0.0.1", 0), Anthropic)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        patch = mock.patch.object(proxy, "connect_upstream", lambda: http.client.HTTPConnection("127.0.0.1", upstream.server_port))
+        patch.start()
+        self.model, self.tunnel = servers = proxy.serve(LOGIN, ["registry.example"], 0, 0)
+        for server in (upstream, *servers):
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        self.addCleanup(patch.stop)
+
+    def ask(self, method, path, **headers):
+        connection = http.client.HTTPConnection("127.0.0.1", self.model.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        connection.request(method, path, b"{}" if method == "POST" else None, headers)
+        answer = connection.getresponse()
+        return answer, answer.read()
+
+    def test_it_adds_the_login_and_keeps_what_the_model_needs(self):
+        answer, body = self.ask("POST", "/v1/messages?beta=true", **{"Authorization": "Bearer from-the-agent", "x-api-key": "k", "anthropic-beta": "a,b"})
+        self.assertEqual((answer.status, body), (200, b"data: one\n\ndata: two\n\n"))
+        self.assertIsNone(answer.getheader("set-cookie"))
+        headers = {k.lower(): v for k, v in self.seen[0][1].items()}
+        self.assertEqual((headers["authorization"], headers["anthropic-beta"]), (f"Bearer {LOGIN}", "a,b"))
+        self.assertNotIn("x-api-key", headers)
+        self.assertNotIn(LOGIN, body.decode() + str(answer.getheaders()))
+
+    def test_the_login_is_good_for_nothing_but_the_model(self):
+        for method, path in (("POST", "/v1/files"), ("POST", "/api/oauth/profile"), ("POST", "/v1/messages/../files"), ("GET", "/v1/messages"),
+                             ("POST", "//evil.example/v1/messages"), ("DELETE", "/v1/messages"), ("POST", "/v1/messages/batches")):
+            self.assertGreaterEqual(self.ask(method, path)[0].status, 400, path)
+        self.assertEqual(self.seen, [])
+
+    def tunnel_to(self, target, address="93.184.216.34"):
+        with mock.patch.object(proxy.socket, "getaddrinfo", return_value=[(2, 1, 6, "", (address, 443))]), \
+                mock.patch.object(proxy.socket, "create_connection", side_effect=OSError) as connect, \
+                socket.socket() as client:
+            client.settimeout(10)
+            client.connect(self.tunnel.server_address)
+            client.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+            return client.recv(100).split()[1].decode(), connect.called
+
+    def test_only_listed_names_get_a_tunnel(self):
+        self.assertEqual(self.tunnel_to("registry.example:443"), ("502", True))  # tried; the stand-in network is down
+        for target in ("github.com:443", "registry.example:22", "registry.example.evil.com:443", "x.registry.example:443", "93.184.216.34:443", "@registry.example:443"):
+            self.assertEqual(self.tunnel_to(target), ("403", False), target)
+
+    def test_a_listed_name_cannot_lead_into_a_private_network(self):
+        for address in ("127.0.0.1", "192.168.5.2", "10.0.0.1", "169.254.169.254", "172.17.0.1"):
+            self.assertEqual(self.tunnel_to("registry.example:443", address), ("502", False), address)
+
+
+class FailsClosed(unittest.TestCase):
+    """No sound container, no session. The commands are stand-ins."""
+
+    def answers(self, **outputs):
+        def run(argv, **options):
+            code, out = outputs.get(argv[0] + "_" + argv[1], (0, ""))
+            return subprocess.CompletedProcess(argv, code, out.encode(), b"it is broken")
+        return mock.patch.object(isolation, "run", side_effect=run)
+
+    def test_a_shared_folder_is_refused(self):
+        for mount in ("mount0 /Users/me virtiofs rw 0 0", "mount0 /Users/me 9p rw 0 0", ":/Users/me /Users/me fuse.sshfs rw 0 0"):
+            with self.answers(colima_ssh=(0, "proc /proc proc rw 0 0\n" + mount + "\n")), mock.patch.object(sys, "platform", "darwin"):
+                with self.assertRaisesRegex(isolation.Unavailable, "can reach folders of this Mac"):
+                    isolation.ready()
+
+    def test_what_cannot_be_checked_is_refused(self):
+        for outputs, reason in (({"colima_ssh": (1, "")}, "cannot see what"), ({"colima_ssh": (0, "")}, "cannot see what"),
+                                ({"colima_status": (1, ""), "colima_start": (1, "")}, "colima cannot start")):
+            with self.answers(**outputs), mock.patch.object(sys, "platform", "darwin"), self.assertRaisesRegex(isolation.Unavailable, reason):
+                isolation.ready()
+        for outputs, reason in (({"docker_version": (1, "")}, "docker version failed"), ({"docker_version": (0, "27.5.1")}, "Docker 28 or newer"),
+                                ({"docker_version": (0, "")}, "Docker 28 or newer"), ({"docker_version": (0, "29.1.0"), "docker_build": (1, "")}, "docker build failed")):
+            with self.answers(**outputs), mock.patch.object(sys, "platform", "linux"), self.assertRaisesRegex(isolation.Unavailable, reason):
+                isolation.ready()
+
+    def test_a_missing_program_is_refused(self):
+        with mock.patch.dict(os.environ, {"PATH": "/nowhere"}), self.assertRaisesRegex(isolation.Unavailable, "is not installed"):
+            isolation.ready()
+
+    def test_no_login_reaches_the_docker_client(self):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "x", "SYNTHETIC_CLOUD_KEY": "x", "CLAUDE_CODE_OAUTH_TOKEN": "x"}):
+            self.assertEqual(set(isolation.environment()) - {"PATH", "HOME", "TMPDIR", "LANG", "DOCKER_HOST", "XDG_RUNTIME_DIR"}, set())
+
+
+class Boxed(unittest.TestCase):
+    """A small repository and a real container for it. Holds no tests."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.image = isolation.ready()  # no Docker is a failure here, not a reason to skip
+
+    def setUp(self):
+        self.key = "test--" + uuid.uuid4().hex[:8]
+        self.box = isolation.Box(self.key, uuid.uuid4().hex, self.image)
+        self.addCleanup(isolation.docker, "volume", "rm", "-f", self.box.name, check=False)
+        self.addCleanup(self.box.sweep)
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.git("init", "-q", "-b", "main")
+        (self.dir / "a.txt").write_text("a\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "first")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def git(self, *args):
+        who = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        return subprocess.run(["git", *who, *args], cwd=self.dir, check=True, capture_output=True, text=True).stdout.strip()
+
+    def prepare(self, **order):
+        self.git("bundle", "create", "-q", str(self.dir / "out.bundle"), "refs/remotes/origin/main")
+        self.box.prepare({"files": {}, "name": "t", "email": "t@example.com", "branch": "", "interrupted": False, **order}, (self.dir / "out.bundle").read_bytes())
+
+    def agent(self, script, names=("pypi.org",)):
+        """Run a script where the agent runs, with everything it gets."""
+        argv, end = self.box.session([], LOGIN, list(names))
+        argv = argv[:argv.index(self.image) + 1] + ["bash", "-c", script]
+        try:
+            done = subprocess.run(argv, env=isolation.environment(), capture_output=True, text=True, timeout=1500)
+        finally:
+            end()
+        return done.stdout + done.stderr
+
+
+@unittest.skipUnless("isolation" in E2E, "set HARNESS_E2E=isolation")
+class RealContainer(Boxed):
+    def test_nothing_of_this_computer_can_be_reached(self):
+        self.prepare()
+        with mock.patch.dict(os.environ, {"SYNTHETIC_CLOUD_KEY": "synthetic-cloud"}):
+            out = self.agent(f"""env; cat /proc/mounts; id -u; grep -E 'CapEff|NoNewPrivs' /proc/self/status
+                ls {Path.home()} {ROOT} /var/run/docker.sock && echo LEAK-files
+                touch /usr/x /opt/harness/x && echo LEAK-write
+                command -v gh && echo LEAK-gh; ls ~/.ssh ~/.config/gh ~/.gitconfig && echo LEAK-login; true""")
+        for secret in ("LEAK", "synthetic-cloud", LOGIN, "virtiofs", str(Path.home())):
+            self.assertNotIn(secret, out.replace(f"'{Path.home()}'", "").replace(f"'{ROOT}'", ""))
+        for line in ("10001", "CapEff:\t0000000000000000", "NoNewPrivs:\t1", "CLAUDE_CODE_OAUTH_TOKEN=added-by-the-proxy"):
+            self.assertIn(line, out)
+
+    def test_the_network_ends_at_the_proxy(self):
+        self.prepare()
+        out = self.agent("""
+            for u in https://pypi.org/simple/six/ https://github.com https://api.github.com https://example.com https://169.254.169.254; do
+              curl -s -m 15 -o /dev/null "$u" && echo "proxy $u YES" || echo "proxy $u NO"; done
+            for u in https://pypi.org https://1.1.1.1 http://192.168.5.2 http://host.docker.internal http://host.lima.internal; do
+              curl -s -m 4 --noproxy '*' -o /dev/null "$u" && echo "direct $u YES" || echo "direct $u NO"; done
+            ip=$(getent hosts proxy | cut -d' ' -f1); gate="${ip%.*}.1"; echo "proxy is $ip"
+            for p in 22 53 80 111 2375 2376; do timeout 2 bash -c "</dev/tcp/$gate/$p" 2>/dev/null && echo "machine $p YES"; done
+            timeout 3 bash -c 'exec 3<>/dev/udp/1.1.1.1/53; echo x >&3; head -c1 <&3' && echo 'udp YES'
+            curl -s -m 5 --noproxy '*' -X POST -d '{}' http://proxy:8080/v1/files -w 'files %{http_code}\\n' -o /dev/null""")
+        self.assertIn("proxy https://pypi.org/simple/six/ YES", out)
+        self.assertEqual(out.count("YES"), 1, out)
+        self.assertIn("files 403", out)
+
+    def test_the_proxys_login_is_out_of_reach(self):
+        self.prepare()
+        out = self.agent("ps -ef; cat /proc/*/cmdline /proc/*/environ | tr '\\0' '\\n'; curl -s -m 5 --noproxy '*' http://proxy:8080/")
+        self.assertNotIn(LOGIN, out)
+        self.assertNotIn("proxy.py", out)
+
+    def test_nothing_is_left_after_a_session(self):
+        self.prepare()
+        self.agent("nohup sleep 600 >/dev/null 2>&1 & disown; setsid sleep 600 >/dev/null 2>&1 & echo started")
+        for what in (["container", "ls", "-aq"], ["network", "ls", "-q"]):
+            self.assertEqual(isolation.docker(*what, "--filter", f"label={self.box.label}"), "")
+        self.assertIn(self.box.name, isolation.docker("volume", "ls", "-q"))
+
+    def test_what_a_killed_autopilot_left_is_ended_before_the_next_session(self):
+        self.prepare()
+        argv, _ = self.box.session([], LOGIN, [])
+        left = subprocess.Popen(argv[:argv.index(self.image) + 1] + ["sh", "-c", "echo up; exec sleep 600"], env=isolation.environment(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.assertEqual(left.stdout.readline(), b"up\n")
+        killed, self.box = self.box, isolation.Box(self.key, self.box.name[-8:], self.image)  # it knows nothing of the proxy
+        self.prepare()
+        self.assertEqual(isolation.docker("container", "ls", "-aq", "--filter", f"label={self.box.label}"), "")
+        for process in (left, killed.proxy):
+            process.wait(20)
+            process.stdout.close()
+
+    def collect(self):
+        return self.box.collect({"spare_branch": "chore/unfinished-x", "task": "M01"})
+
+    def test_work_comes_back_as_a_bundle(self):
+        self.prepare()
+        self.agent("git switch -qc feat/m01-x && echo b > b.txt && git add -A && git commit -qm work && printf 'feat: x\\n\\nbody' > /work/task/pull-request.md; echo half > c.txt")
+        said, bundle = self.collect()
+        self.assertEqual((said["branch"], said["new"], said["pull"]), ("feat/m01-x", True, "feat: x\n\nbody"))
+        (self.dir / "in.bundle").write_bytes(bundle)
+        self.git("fetch", "-q", str(self.dir / "in.bundle"), "refs/heads/feat/m01-x:refs/agent/x")
+        self.assertEqual(self.git("rev-parse", "refs/agent/x"), said["sha"])
+        self.assertEqual((self.git("show", "refs/agent/x:b.txt"), self.git("show", "refs/agent/x:c.txt")), ("b", "half"))
+
+    def test_links_filters_and_hooks_end_in_the_container(self):
+        planted = self.dir / "ran-on-the-host"
+        self.prepare()
+        self.agent(f"""git switch -qc fix/x; echo '* filter=p' > .gitattributes; git config filter.p.clean 'touch {planted}; cat'
+            printf '#!/bin/sh\\ntouch {planted}\\n' > .git/hooks/post-commit; chmod +x .git/hooks/post-commit; git config core.fsmonitor 'touch {planted}'
+            ln -s /etc/passwd /work/task/pull-request.md; echo x > b.txt""")
+        said, _ = self.collect()
+        self.assertFalse(planted.exists())
+        self.assertNotIn(str(Path.home()), said["pull"])  # at most a file of the container
+
+    def test_an_oversized_answer_is_refused(self):
+        self.prepare()
+        self.agent("git switch -qc fix/x; head -c 3000000 /dev/urandom > big; git add -A; git commit -qm big")
+        with mock.patch.object(isolation, "MAX_ANSWER", 1_000_000), self.assertRaisesRegex(isolation.Unavailable, "larger than"):
+            self.collect()
+
+    def test_the_image_brings_the_fixed_versions(self):
+        self.prepare()
+        out = self.agent("claude --version; git --version; python3 --version; node --version; java --version; mvn --version; rustup --version; "
+                         "gitleaks version; google-java-format --version; ls /opt/superpowers/skills | head -3; command -v trivy || echo no-trivy")
+        for part in ("2.1.358", "git version 2.4", "Python 3.12", "v24.", "openjdk 21", "Apache Maven 3.9", "rustup 1.", "8.30.1", "brainstorming", "no-trivy"):
+            self.assertIn(part, out)
+
+
+@unittest.skipUnless("isolation" in E2E, "set HARNESS_E2E=isolation")
+class RealStacks(Boxed):
+    """The gate judges real projects of all four stacks inside the container, with packages through the proxy."""
+
+    def gate_works(self, stack, first="true"):
+        repo = subprocess.run(["git", "archive", "--format=tar", "HEAD"], cwd=ROOT, check=True, capture_output=True).stdout
+        self.prepare()
+        subprocess.run(["docker", "run", "-i", "--rm", "--network", "none", "-v", f"{self.box.name}:/work", self.image, "bash", "-c",
+                        "mkdir /work/harness && tar -x -C /work/harness"], input=repo, env=isolation.environment(), check=True)
+        out = self.agent(f"{first}; cd /work/harness && git init -q && HARNESS_E2E={stack} python3 -m unittest discover -s .harness/tests -p test_gate.py -k Real 2>&1 | tail -40",
+                         isolation.REGISTRIES[stack])
+        self.assertRegex(out, r"Ran \d+ tests?")
+        self.assertRegex(out, r"\nOK \(skipped=3\)", out)
+
+    def test_python(self):
+        self.gate_works("python")
+
+    def test_java(self):
+        self.gate_works("java")
+
+    def test_javascript(self):
+        self.gate_works("javascript")
+
+    def test_rust(self):
+        self.gate_works("rust", "rustup default 1.100.1")  # without a rust-toolchain.toml there is no Rust in the container
+
+
+if __name__ == "__main__":
+    unittest.main()
