@@ -6,7 +6,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 | Priority | Milestone | Status |
 |---|---|---|
 | P0 Isolation and credentials | M02 | DONE |
-| P1 Independent acceptance | M04 | IN_PROGRESS |
+| P1 Independent acceptance | M04 | DONE |
 | P1 Logging | M03 | DONE |
 | P2 CI evidence | M05 | PENDING |
 | P2 Pagination and recovery | M06 | PENDING |
@@ -67,19 +67,19 @@ One module through which every log line, message and notification goes.
 - [x] What detection cannot find is documented
 
 ### M04 — Independent acceptance
-- **Status:** IN_PROGRESS
+- **Status:** DONE
 - **Depends on:** M02, M03
-- **PR:** —
+- **PR:** PR #19
 
 A separate stage between a green gate and a merge.
 
 **Done when:**
-- [ ] Criteria come from the milestone, constitution and design on the base commit. A pull request that changes any of them waits for the owner (G9)
-- [ ] An acceptance test written without the author rejects a change that passes its own tests but behaves wrongly (G8)
-- [ ] The reviewer is a new session in its own container that sees the change and the evidence, not the author's conclusions
-- [ ] A result counts only for its exact head, base and criteria. A new commit, a new base or an edited criterion makes it stale
-- [ ] Failed, missing, unreadable or late review: no merge
-- [ ] A correct change still merges by itself. The reviewer is one command that can be replaced
+- [x] Criteria come from the milestone, constitution and design on the base commit. A pull request that changes any of them waits for the owner (G9)
+- [x] An acceptance test written without the author rejects a change that passes its own tests but behaves wrongly (G8)
+- [x] The reviewer is a new session in its own container that sees the change and the evidence, not the author's conclusions
+- [x] A result counts only for its exact head, base and criteria. A new commit, a new base or an edited criterion makes it stale
+- [x] Failed, missing, unreadable or late review: no merge
+- [x] A correct change still merges by itself. The reviewer is one command that can be replaced
 
 ### M05 — Trusted CI evidence and provenance
 - **Status:** PENDING
