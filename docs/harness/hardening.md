@@ -11,6 +11,9 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 | P2 CI evidence | M05 | DONE |
 | P2 Pagination and recovery | M06 | PENDING |
 | P2 Metrics | M07 | PENDING |
+| Deployment: check of the Docker image | M09 | DONE |
+| Deployment: signed release image | M10 | PENDING |
+| Deployment: Kubernetes | M11 | PENDING |
 
 ## For every milestone
 - The gap's test is turned around first and seen failing, then the fix. No other assertion gets weaker.
@@ -127,6 +130,40 @@ A separate stage between a green gate and a merge.
 - [ ] A project from before this work is updated by following the migration guide, and works
 - [ ] A last independent review leaves nothing critical or high open
 - [ ] `KnownGaps` is empty, or each gap that is left is accepted by the owner in the threat model
+
+### M09 — Docker image check
+- **Status:** DONE
+- **Depends on:** M05
+- **PR:** PR #21
+
+Asked for by the owner on 2027-01-02, to come before M06.
+
+**Done when:**
+- [x] Each listed image that has a Dockerfile is built, scanned, started and tested on a machine of its own, and the gate needs its success
+- [x] An image that runs as administrator, holds a secret or has a known vulnerability with a fix is refused, and so is a test that an empty image passes
+- [x] The image's test cannot change the result of any other check
+- [x] Base images are fixed by a digest and renewed by Dependabot. A Dockerfile that is not listed fails
+- [x] Tests that need Docker, such as with a database, have a place
+
+### M10 — Signed release image
+- **Status:** PENDING
+- **Depends on:** M09
+- **PR:** —
+
+**Done when:**
+- [ ] A release builds each image once from the tagged commit, tests exactly that one, and stores it under its digest
+- [ ] It is signed, in private repositories too, and an exchanged image is detected
+- [ ] The job that may publish runs no code of the project
+
+### M11 — Kubernetes template
+- **Status:** PENDING
+- **Depends on:** M10
+- **PR:** —
+
+**Done when:**
+- [ ] A throwaway cluster in CI deploys the image by its digest, and an unsigned one is refused
+- [ ] A broken version is stopped before it replaces the running one, and going back is shown to work
+- [ ] The product has its own namespace, rights, limits and network rules, and a test shows that it cannot reach a neighbour
 
 ## Needed from the owner
 1. **Before the first pull request can merge:** GitHub Actions has given this account no machine since 2026-12-30 17:49 UTC. Without it no check can run.

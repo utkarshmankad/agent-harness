@@ -26,6 +26,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import images  # noqa: E402
 from common import HARNESS, NOT_PRODUCT, Run, git, owner_of, repo_files, scanner  # noqa: E402
 
 TIERS = ("light", "standard")
@@ -73,9 +74,9 @@ def is_protected(path: str) -> bool:
 
 def parse_config(text: str) -> dict:
     """Parse the small YAML subset used by harness.yaml; reject everything else."""
-    cfg: dict = {"modules": {}}
+    cfg: dict = {"modules": {}, "images": {}}
     seen: set = set()
-    in_modules = False
+    section = ""
     for number, raw in enumerate(text.splitlines(), 1):
         line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
         if not line:
@@ -85,13 +86,18 @@ def parse_config(text: str) -> dict:
             raise ConfigError(f"harness.yaml line {number}: cannot read {raw!r}")
         indent, key, value = match.group(1), match.group(2), (match.group(3) or "").strip("\"'")
         if indent:
-            if not in_modules or not value:
-                raise ConfigError(f"harness.yaml line {number}: only 'folder: profile' lines may be indented")
-            folder = os.path.normpath(key)
+            if not section or not value:
+                raise ConfigError(f"harness.yaml line {number}: only 'folder: profile' and 'image: folder' lines may be indented")
+            folder = os.path.normpath(key if section == "modules" else value)
             if folder.startswith("..") or os.path.isabs(folder):
                 raise ConfigError(f"harness.yaml line {number}: folder must be inside the repository")
-            if folder in cfg["modules"]:
-                raise ConfigError(f"harness.yaml line {number}: folder {folder!r} is listed twice")
+            if folder in cfg["modules"] if section == "modules" else folder in cfg["images"].values() or key in cfg["images"]:
+                raise ConfigError(f"harness.yaml line {number}: {folder if section == 'modules' else key!r} is listed twice")
+            if section == "images":
+                if not re.fullmatch(images.NAME, key):
+                    raise ConfigError(f"harness.yaml line {number}: an image name has only small letters, digits and single . _ - between them")
+                cfg["images"][key] = folder
+                continue
             if value not in PROFILES:
                 raise ConfigError(f"harness.yaml line {number}: no profile {value!r} (have: {', '.join(PROFILES)})")
             cfg["modules"][folder] = value
@@ -99,10 +105,10 @@ def parse_config(text: str) -> dict:
         if key in seen:
             raise ConfigError(f"harness.yaml line {number}: {key!r} is set twice")
         seen.add(key)
-        in_modules = key == "modules"
-        if in_modules:
+        section = key if key in ("modules", "images") else ""
+        if section:
             if value:
-                raise ConfigError(f"harness.yaml line {number}: put modules on indented lines below")
+                raise ConfigError(f"harness.yaml line {number}: put {key} on indented lines below")
         elif key in ("project", "tier", "coverage", "auto_merge", "isolation", "acceptance", "reviewer"):
             cfg[key] = value
         else:
@@ -403,7 +409,7 @@ def may_update(path: str) -> bool:
     """What Dependabot changes: dependency files, lock files and workflows."""
     if is_protected(path):
         return bool(re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path))
-    return any(re.fullmatch(p.MANIFESTS, path.rsplit("/", 1)[-1]) for p in PROFILES.values())
+    return any(re.fullmatch(p.MANIFESTS, path.rsplit("/", 1)[-1]) for p in (*PROFILES.values(), images))
 
 
 def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
@@ -488,23 +494,24 @@ def judge_pr(title: str, body: str, ref: str, number: str, changed: list,
 
 # --------------------------------------------------------------------------- commands
 
-def dependabot_needs(modules: dict) -> list:
-    return [("github-actions", "/"), *((PROFILES[profile].ECOSYSTEM, "/" if folder == "." else "/" + folder) for folder, profile in modules.items())]
+def dependabot_needs(modules: dict, built: dict) -> list:
+    wanted = [(PROFILES[profile].ECOSYSTEM, folder) for folder, profile in modules.items()] + [(images.ECOSYSTEM, folder) for folder in built.values()]
+    return [("github-actions", "/"), *((ecosystem, "/" if folder == "." else "/" + folder) for ecosystem, folder in wanted)]
 
 
-def dependabot_text(modules: dict) -> str:
-    """The .github/dependabot.yml that covers these modules."""
+def dependabot_text(modules: dict, built: dict) -> str:
+    """The .github/dependabot.yml that covers these modules and images."""
     return "version: 2\nupdates:\n" + "".join(
         f"  - package-ecosystem: {ecosystem}\n    directory: {folder}\n    schedule:\n      interval: weekly\n"
-        f"    commit-message:\n      prefix: {'ci' if ecosystem == 'github-actions' else 'chore'}\n" for ecosystem, folder in dependabot_needs(modules))
+        f"    commit-message:\n      prefix: {'ci' if ecosystem == 'github-actions' else 'chore'}\n" for ecosystem, folder in dependabot_needs(modules, built))
 
 
 DEPENDABOT_KEYS = re.compile(r"(package-ecosystem|directory|schedule|commit-message|groups|labels|assignees|reviewers|milestone|ignore|cooldown|"
                              r"versioning-strategy|open-pull-requests-limit):(?: +[\"']?([^\s\"']+)[\"']?)?")
 
 
-def check_dependabot(root: Path, modules: dict) -> list:
-    """Every module gets its updates. Only this simple layout is read; an entry written in another way does not count."""
+def check_dependabot(root: Path, modules: dict, built: dict) -> list:
+    """Every module and image gets its updates. Only this simple layout is read; an entry written in another way does not count."""
     path = root / ".github" / "dependabot.yml"
     rows = [r for r in (re.sub(r"(^|\s)#.*", "", r).rstrip() for r in (path.read_text(encoding="utf-8") if path.is_file() else "").splitlines()) if r]
     found, top = set(), [r for r in rows if not r.startswith(" ")]
@@ -515,7 +522,7 @@ def check_dependabot(root: Path, modules: dict) -> list:
         everything = re.search(r"dependency-name:\s*[\"']?\*[\"']?\s*$", entry, re.M)
         if {"directory", "schedule"} <= set(values) and re.fullmatch(r"[1-9]\d*", values.get("open-pull-requests-limit", "1") or "") and not everything:
             found.add((values["package-ecosystem"], "/" + (values["directory"] or "").strip("/")))
-    missing = [f"no update of {ecosystem} in {folder}" for ecosystem, folder in dependabot_needs(modules) if (ecosystem, folder) not in found]
+    missing = [f"no update of {ecosystem} in {folder}" for ecosystem, folder in dependabot_needs(modules, built) if (ecosystem, folder) not in found]
     return missing and [*missing, "write .github/dependabot.yml with: python3 .harness/gate.py dependabot > .github/dependabot.yml"]
 
 
@@ -533,7 +540,8 @@ def guards(run: Run, cfg: dict, files: list) -> None:
     run.record("secrets", *check_secrets(run))
     errors, note = check_actionlint(run)
     run.record("workflows", check_workflows(root) + errors, note)
-    run.record("dependency updates", check_dependabot(root, cfg["modules"]), "Dependabot")
+    run.record("dependency updates", check_dependabot(root, cfg["modules"], cfg["images"]), "Dependabot")
+    run.record("Docker images", images.listed(root, cfg["images"], files, tuple(SOURCE_EXT)), f"{len(cfg['images']) or 'none'} listed")
     run.record("accepted vulnerabilities", check_exceptions(root, date.today()))
     run.record("plan.md", *check_plan(root))
     run.record("constitution and design", check_constitution(root, any(is_source(p) for p in files)))
@@ -544,7 +552,10 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
     scope = "guards only" if only_guards else f"only {only}" if only else ""
     try:
         cfg = load_config(root)
-        if only and only not in cfg["modules"]:
+        image = only[len("image:"):] if only and only.startswith("image:") else None
+        if image is not None and image not in cfg["images"]:
+            raise ConfigError(f"harness.yaml has no image {image!r}")
+        if only and image is None and only not in cfg["modules"]:
             raise ConfigError(f"harness.yaml has no module {only!r}")
     except ConfigError as exc:
         run.record("harness.yaml", [str(exc)])
@@ -558,7 +569,7 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
     if not only:
         guards(run, cfg, files)
     ready = modules_with_code(cfg, files)
-    if not only_guards:
+    if not only_guards and image is None:
         run.begin()
         for name in [only] if only else cfg["modules"]:
             if name in ready:
@@ -569,13 +580,21 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
                 print(f"NOTE  module '{name}' has no code yet, so there is nothing to test")
         if not ready:
             print("NOTE  no code yet: only the guards ran")
+    if not only_guards:
+        for name in [image] if image else [] if only else cfg["images"]:
+            if images.begun(cfg["images"][name], files):
+                images.check(run, name, root / cfg["images"][name])
+            elif image:
+                run.record(only, ["this image has no Dockerfile, so nothing was checked"])
+            else:
+                print(f"NOTE  image '{name}' has no Dockerfile yet, so there is nothing to check")
     return finish(run, cfg, scope)
 
 
 def ci_jobs(cfg: dict, files: list) -> list:
-    """One CI job for each module with code. Without code, one job that says so: a skipped job proves nothing."""
+    """One CI job for each module with code and each image. Without any, one job that says so: a skipped job proves nothing."""
     return [{"name": f"{cfg['modules'][m]} ({m})", "folder": m, "profile": cfg["modules"][m]}
-            for m in modules_with_code(cfg, files)] or [{"name": "No code yet", "folder": "", "profile": "none"}]
+            for m in modules_with_code(cfg, files)] + [{"name": f"image ({i})", "folder": f"image:{i}", "profile": "image"} for i, folder in cfg["images"].items() if images.begun(folder, files)] or [{"name": "No code yet", "folder": "", "profile": "none"}]
 
 
 def cmd_modules(root: Path) -> int:
@@ -640,6 +659,18 @@ def other_workflow_edits(root: Path, base: str, head: str, changed: list) -> lis
             and (without_versions(base, path) is None or without_versions(base, path) != without_versions(head, path))]
 
 
+def images_dropped(root: Path, base: str, head: str) -> list:
+    """Without its files an image counts as planned. Only the owner may bring one back to that, by changing harness.yaml."""
+    try:
+        wanted = parse_config(show(root, head, "harness.yaml"))["images"]
+    except ConfigError:
+        return []  # the other checks say so
+    # Only plain files count: a link that leads nowhere would be there for Git, and missing for the check.
+    had, has = ([row.split("\t", 1)[1] for row in git(root, "ls-tree", "-r", "-z", commit).split("\0") if row.startswith("100")] for commit in (base, head))
+    return [f"the image '{name}' would no longer be checked; remove its line from harness.yaml on a harness/* branch"
+            for name, folder in wanted.items() if images.begun(folder, had) and not images.begun(folder, has)]
+
+
 def cmd_pr(root: Path) -> int:
     env = os.environ
     base = git(root, "merge-base", env["BASE_SHA"], env["HEAD_SHA"]).strip()
@@ -652,6 +683,7 @@ def cmd_pr(root: Path) -> int:
                       git(root, *names, "--diff-filter=D", base, env["HEAD_SHA"]).split("\0"))
     if bot:
         errors += other_workflow_edits(root, base, env["HEAD_SHA"], changed)
+    errors += images_dropped(root, base, env["HEAD_SHA"])
     print("PASS  pull request rules" if not errors else "FAIL  pull request rules")
     for error in errors:
         print(f"      - {error}")
@@ -675,7 +707,8 @@ def main(argv: list) -> int:
     if args.command == "modules":
         return cmd_modules(root)
     if args.command == "dependabot":
-        print(dependabot_text(load_config(root)["modules"]), end="")
+        cfg = load_config(root)
+        print(dependabot_text(cfg["modules"], cfg["images"]), end="")
         return 0
     if args.command == "pr":
         return cmd_pr(root)

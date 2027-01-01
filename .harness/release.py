@@ -21,7 +21,6 @@ import os
 import platform
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tarfile
@@ -31,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate  # noqa: E402
-from common import HARNESS, Run, git, repo_files  # noqa: E402
+from common import HARNESS, Run, git, repo_files, run_script  # noqa: E402
 
 TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))", re.ASCII)
 SMOKE = "smoke-test.sh"
@@ -378,20 +377,7 @@ INSTALL = {"python": install_python, "javascript": install_javascript}
 def run_smoke(script: Path, root: Path, app: Path, venv: Path) -> tuple:
     path = os.pathsep.join([str(app), str(app / "node_modules/.bin"), str(venv / "bin"), os.environ["PATH"]])
     env = {k: v for k, v in os.environ.items() if not re.match(r"(GITHUB|GH|ACTIONS|RUNNER)_|(PYTHONPATH|NODE_PATH|CLASSPATH)$", k)}
-    with tempfile.TemporaryFile() as log:  # not a pipe: a server left running would keep it open
-        started = subprocess.Popen(["bash", "-eu", "-o", "pipefail", str(script), str(root)], cwd=app, env={**env, "PATH": path},
-                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            ok, late = started.wait(timeout=600) == 0, ""
-        except subprocess.TimeoutExpired:
-            ok, late = False, "\nit did not end within 10 minutes"
-        try:
-            os.killpg(started.pid, signal.SIGKILL)  # whatever the script left running
-        except (ProcessLookupError, PermissionError):  # nothing is left; macOS says it the second way
-            pass
-        started.wait()
-        log.seek(0)
-        return ok, log.read().decode(errors="replace") + late
+    return run_script(script, [root], app, {**env, "PATH": path}, 600)
 
 
 def cmd_smoke(root: Path, tag: str, folder: str, built: Path, tested: Path) -> None:

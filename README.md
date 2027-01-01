@@ -49,6 +49,15 @@ CI then runs **Plan**, **Guards**, one job for each module with that stack's own
 | Coverage | lines, branches | lines, branches | lines, branches | lines |
 | Vulnerable dependencies | yes | yes | yes | yes |
 
+**Docker images** that you deploy are listed there too, and get a job each:
+
+```yaml
+images:
+  api: services/api
+```
+
+That job builds the image, scans it for known vulnerabilities and secrets, refuses one that runs as administrator, and then starts it with your `image-test.sh`. [docs/images.md](docs/images.md) explains it. Images are checked, but not published yet.
+
 **Adding a stack:** write `.harness/profiles/<name>.py` on a `harness/*` branch, add its tools to `install-tools.sh` and its setup step to `gate.yml`, and add a `Real...` test with planted failures. Code in a language without a profile always fails.
 
 ## What `./verify` checks
@@ -191,12 +200,13 @@ GitHub's free plan allows this only on public repositories. Without it, the rule
 
 `python3 .harness/protection.py OWNER/REPO` tells you what is really active. The autopilot reads the same before every merge.
 
-**In CI, code of the project is shut off from the gate:** it cannot become administrator, use Docker, or write outside its own module. A test that needs one of these fails in CI. It can still lie about its own result; the [threat model](docs/harness/threat-model.md) says what helps.
+**In CI, code of the project is shut off from the gate:** it cannot become administrator, use Docker, or write outside its own module. A test that needs one of these fails in CI. Only the `image-test.sh` of a Docker image may use Docker, on a machine of its own. Code can still lie about its own result; the [threat model](docs/harness/threat-model.md) says what helps.
 
 ## Changing or updating the gate
 
 Use a `harness/*` branch. Those PRs run their own copy of the gate, so read them line by line.
 Treat **any** other PR that touches `.harness/` or `.github/` as suspect, even if it is green: GitHub runs the PR's own `gate.yml`, so nothing in this repository can fully police a change to that file.
+From before 3.4.0, a `Dockerfile` has to be listed under `images` in `harness.yaml`, or the gate fails. [docs/images.md](docs/images.md) says what it needs; copy that file as well.
 To update an existing project, replace its `.harness/` (without `skills`) and `.github/workflows/gate.yml` with the newer ones, and add `.github/workflows/release.yml` and `docs/releasing.md`. Nothing in them is project-specific. Copy `AGENTS.md`, `.claude/settings.json` and `.github/pull_request_template.md` too, and write `.github/dependabot.yml` with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
 
 From before 2.5.0, a Python module also needs `requirements-dev.txt`, and a Rust module `overflow-checks = true` under `[profile.release]`. Add these in a normal `chore/` pull request before the gate update. To let the autopilot merge, also add `auto_merge: on` to its `harness.yaml`.

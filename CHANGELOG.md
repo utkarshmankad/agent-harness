@@ -2,6 +2,15 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.4.0
+
+- **Docker images are part of the gate.** List them under `images` in `harness.yaml`. Each one is built on a CI machine of its own, scanned for known vulnerabilities and secrets, and refused when it runs as administrator. Then your `image-test.sh` starts it and checks a real answer.
+- **That test may use Docker,** for example to start a database beside the image. All other tests still cannot. It runs last, so it cannot hide what the other checks found.
+- **Base images need a digest,** and Dependabot renews them.
+- Images are checked, but not published yet.
+
+**Before you update:** a `Dockerfile` that is not listed fails the gate. `docs/images.md` says what a listed one needs. Write `.github/dependabot.yml` again with `python3 .harness/gate.py dependabot > .github/dependabot.yml`.
+
 ## 3.3.0
 
 - **The autopilot merges only when `main` is really protected.** It reads the active rules before every merge. Missing, weaker or unreadable rules, or a login that may bypass them: the pull request waits for you. `python3 .harness/protection.py OWNER/REPO` shows you the same.

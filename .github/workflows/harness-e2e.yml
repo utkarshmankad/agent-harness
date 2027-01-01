@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [python, java, javascript, rust, isolation, sandbox]
+        profile: [python, java, javascript, rust, isolation, sandbox, image]
     env:
       HARNESS_E2E: ${{ matrix.profile }}
       HARNESS_SANDBOX: ${{ matrix.profile != 'isolation' && 'on' || '' }} # as in gate.yml

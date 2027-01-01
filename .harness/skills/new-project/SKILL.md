@@ -33,7 +33,7 @@ Run `TOOL scaffold <name>`. It prints the new folder, already on the branch `har
   - "Parts" names real folders or files and gives each a boundary. "Data" has exact field names and types.
   - "Decisions" are the 3 to 7 choices that would be expensive to change later, each with a real alternative you rejected and why.
   - "Risks" name the milestone or rule that catches each one. If nothing catches it, fix the plan.
-- **`harness.yaml`**: list every code folder the plan will use under `modules`, each with its stack. This decides which jobs CI runs. Agents cannot change this file during a milestone. Leave `tier`, `coverage` and `merge` alone unless the owner chose otherwise.
+- **`harness.yaml`**: list every code folder the plan will use under `modules`, each with its stack. This decides which jobs CI runs. If the product will be deployed as a Docker image, list it under `images` too; `docs/images.md` says what its folder needs, and the plan needs a milestone that adds it. Agents cannot change this file during a milestone. Leave `tier`, `coverage` and `merge` alone unless the owner chose otherwise.
 - **`plan.md`**: add the milestones under `## Milestones`, in the format shown in that file.
   - Usually 4 to 10. Each fits one session and ends in something that runs.
   - M01 is the thinnest working slice: build files, one real behaviour, one real test. Never "set up the project" alone.

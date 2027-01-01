@@ -97,7 +97,7 @@ class Project(unittest.TestCase):
 
     def configure(self, modules, tier="standard"):
         self.write("harness.yaml", CONFIG.format(tier=tier, modules=modules))
-        self.write(".github/dependabot.yml", gate.dependabot_text(gate.load_config(self.dir)["modules"]))
+        self.write(".github/dependabot.yml", gate.dependabot_text(gate.load_config(self.dir)["modules"], {}))
 
     def verify(self, *args):
         done = self.sh("./verify", *args)
@@ -322,7 +322,7 @@ class FinalVerdict(unittest.TestCase):
                 self.assertEqual(judge(**{job: result}), [f"{job}: {result or 'missing'}"])
 
     def test_a_project_without_code_gets_a_named_job(self):
-        self.assertEqual(gate.ci_jobs({"modules": {"later": "rust"}}, ["README.md"]),
+        self.assertEqual(gate.ci_jobs({"modules": {"later": "rust"}, "images": {}}, ["README.md"]),
                          [{"name": "No code yet", "folder": "", "profile": "none"}])
 
 
