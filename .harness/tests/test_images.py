@@ -147,6 +147,12 @@ class Guard(Project):
         shutil.rmtree(self.dir / "services")
         self.env["HEAD_SHA"] = commit()
         self.assertIn("the image 'api' would no longer be checked", self.sh(sys.executable, ".harness/gate.py", "pr").stdout)
+        (self.dir / "services/api").mkdir(parents=True)
+        for name in ("Dockerfile", "image-test.sh"):  # Git has them, but there is nothing to read
+            (self.dir / "services/api" / name).symlink_to("nowhere")
+        self.env["HEAD_SHA"] = commit()
+        self.assertIn("the image 'api' would no longer be checked", self.sh(sys.executable, ".harness/gate.py", "pr").stdout)
+        shutil.rmtree(self.dir / "services")
         self.write("harness.yaml", (self.dir / "harness.yaml").read_text().replace("  api: services/api\n", ""))
         self.env.update({"HEAD_SHA": commit(), "HEAD_REF": "harness/x", "PR_TITLE": "harness: x"})
         self.assertIn("PASS", self.sh(sys.executable, ".harness/gate.py", "pr").stdout)  # the owner's way

@@ -665,7 +665,8 @@ def images_dropped(root: Path, base: str, head: str) -> list:
         wanted = parse_config(show(root, head, "harness.yaml"))["images"]
     except ConfigError:
         return []  # the other checks say so
-    had, has = (git(root, "ls-tree", "-r", "-z", "--name-only", commit).split("\0") for commit in (base, head))
+    # Only plain files count: a link that leads nowhere would be there for Git, and missing for the check.
+    had, has = ([row.split("\t", 1)[1] for row in git(root, "ls-tree", "-r", "-z", commit).split("\0") if row.startswith("100")] for commit in (base, head))
     return [f"the image '{name}' would no longer be checked; remove its line from harness.yaml on a harness/* branch"
             for name, folder in wanted.items() if images.begun(folder, had) and not images.begun(folder, has)]
 
