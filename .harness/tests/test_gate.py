@@ -462,6 +462,8 @@ class Dependabot(Project):
         """In this command for everybody, because after a squash they are the message on main."""
         who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
         self.env.update(who, PR_AUTHOR="dependabot[bot]", HEAD_REF="dependabot/x", BASE_SHA="main", HEAD_SHA="HEAD")
+        self.sh("git", "add", "-A")
+        self.sh("git", "commit", "-qm", "x")
         self.sh("git", "switch", "-qc", "bump")
         for title, message, fine in (("x", "y", True), ("x [skip ci]", "y", False), ("x", "y\n\n[no ci]", False)):
             self.sh("git", "commit", "-q", "--allow-empty", "-m", message)

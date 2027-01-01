@@ -25,7 +25,6 @@ import argparse
 import contextlib
 import fcntl
 import getpass
-import io
 import itertools
 import json
 import os
@@ -180,7 +179,7 @@ def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | Non
         said = []
         for file in (out, err):
             file.seek(0)
-            said.append(io.TextIOWrapper(file, encoding="utf-8", errors="replace").read())
+            said.append(file.read().decode("utf-8", "replace").replace("\r\n", "\n"))
     done = subprocess.CompletedProcess(argv, process.returncode, *said)
     if check and done.returncode:
         raise Stop(f"'{journal.clean(' '.join(map(str, argv[:5])))}' failed: {journal.ending(done.stderr or done.stdout).strip()[-500:]}")

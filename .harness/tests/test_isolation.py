@@ -454,9 +454,9 @@ class WithContainer(Flow):
         with mock.patch.object(autopilot.Autopilot, "git", flaky):
             for _ in range(2):
                 for _ in range(3):
-                    self.assertIn("will retry: network down", self.tick())
+                    self.assertIn("will retry: network down", self.tick(again=True))
                 fail.pop(0)
-            self.tick()
+            self.tick(again=True)
         self.assertEqual((self.merged(), [c[0] for c in self.calls()].count(0), len(self.pulls())), ([1], 1, 1))
 
     def test_work_without_a_common_past_is_refused(self):

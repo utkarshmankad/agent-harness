@@ -69,7 +69,7 @@ elif path == "pulls" and method == "GET":
     answer([r for r in map(rest, found) if r["base"]["ref"] == query.get("base", r["base"]["ref"]) and not (db.get("hidden") and query["state"] == "open")])
 elif path == "pulls":
     b = field("head")
-    if any(p["headRefName"] == b and p["state"] == "OPEN" for p in db["pulls"]): refuse(422, "A pull request already exists for me:%s." % b)
+    if any(p["headRefName"] == b and p["state"] == "OPEN" and not p["isCrossRepository"] for p in db["pulls"]): refuse(422, "A pull request already exists for me:%s." % b)
     number = len(db["pulls"]) + 1
     db["pulls"].append({"number": number, "title": field("title"), "body": pathlib.Path(field("body")[1:]).read_text(), "headRefName": b, "headRefOid": tip(b), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save(); done()
     answer({"number": number})
