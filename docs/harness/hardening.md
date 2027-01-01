@@ -113,7 +113,7 @@ A separate stage between a green gate and a merge.
 ### M07 — Metrics
 - **Status:** DONE
 - **Depends on:** M06
-- **PR:** PR #THIS
+- **PR:** PR #23
 
 **Done when:**
 - [x] `autopilot.py metrics FOLDER` and `--json` report the values asked for, each marked measured, estimated or unavailable (G19)

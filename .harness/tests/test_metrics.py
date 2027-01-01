@@ -204,6 +204,7 @@ class Report(Folder):
                "Stack\tx\tT       - FAIL  tests/a.test.ts > adds\nStack\tx\tT FAIL  Docker images  (none listed)\n")
         self.assertEqual(metrics.failed_checks(log), ["Docker images", "other", "pull request rules", "tests", "vulnerable dependencies"])
         self.assertEqual(metrics.failed_checks("GitHub gave no log"), [])
+        self.assertEqual(metrics.failed_checks("Stack\tx\tT       - FAIL  tests/a.test.ts > adds\n"), [])  # a tool said this, not the gate
 
     def test_every_rule_has_a_word(self):
         for text, want in (("its commits touch the gate (x), which", "gate files"), ("/work/task/pull-request.md, line 3, holds what looks like a secret.", "secret"),
