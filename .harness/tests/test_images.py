@@ -83,7 +83,7 @@ class Dockerfiles(unittest.TestCase):
                      *(f"FROM {PIN}\nRUN echo \\\n{odd}\nFROM {PIN}\n" for odd in "\x1c\x1f\x0b\x0c\x85\xa0\u2028\u200b\x00"), f"FROM {PIN}\nCOPY\r--from=alpine /a /b",
                      f"FROM {PIN}\nCOPY --exclude=a\x1cb --from=alpine /a /b", "\ufeff" + GOOD,
                      f"FROM {PIN} AS a\nONBUILD COPY --from=alpine /a /b\nFROM a", f"FROM {PIN}\nNEWWORD --from=alpine",
-                     f"FROM {PIN}\nRUN <<E\nFROM scratch AS alpine\nE\nFROM alpine", f"FROM {PIN}\nRUN echo \\\\\nFROM {PIN}"):
+                     f"FROM {PIN}\nRUN <<E\nFROM scratch AS alpine\nE\nFROM alpine", f"FROM {PIN}\nRUN <<ENV\nFROM scratch AS alpine\nENV\nFROM alpine", f"FROM {PIN}\nRUN echo \\\\\nFROM {PIN}"):
             with self.subTest(text):
                 self.assertTrue(images.unpinned(text.encode()))
         self.assertTrue(images.unpinned(GOOD.encode() + b"# \xff\n"))
