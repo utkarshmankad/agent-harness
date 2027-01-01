@@ -81,7 +81,7 @@ elif one and one[2] == "merge":
     new = git("commit-tree", pull["headRefOid"] + "^{tree}", "-p", tip("main"), "-m", "squash")
     if db.get("slow"): git("update-ref", "refs/later", new)
     else: git("update-ref", "refs/heads/main", new)
-    pull.update(state="MERGED", merge=new, message=field("commit_title") + "\n" + field("commit_message"), merged_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())); save(); done(); answer({"merged": True, "sha": new})
+    pull.update(state="MERGED", merge=new, message="\n".join(x.split("=", 1)[1] for x in a if x.startswith(("commit_title=", "commit_message="))), merged_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())); save(); done(); answer({"merged": True, "sha": new})
 elif one and one[2] == "update-branch":
     if db.get("conflict"): refuse(422, "merge conflict between base and head" if db["conflict"] is True else db["conflict"])
     b = pull["headRefName"]

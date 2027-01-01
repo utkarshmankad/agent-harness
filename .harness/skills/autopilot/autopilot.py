@@ -25,6 +25,7 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import itertools
 import json
 import os
@@ -287,6 +288,11 @@ def lines(process: subprocess.Popen):
             rest = rest[size:]
     if rest:
         yield rest.decode("utf-8", "replace")
+
+
+def hashes(names: set) -> set:
+    """To know names again without storing them: the agent chooses some, and they could hold a secret."""
+    return {hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:16] for name in names}
 
 
 class Autopilot:
@@ -1341,7 +1347,7 @@ class Autopilot:
             left = {*remote, *self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/agent").split()}
             for folder in folders:
                 left |= set(self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads", cwd=folder).split())
-            if not left - {"main", "master"} or page > 1 and left <= set(known):
+            if not left - {"main", "master"} or page > 1 and hashes(left) <= set(known):
                 return  # all pages were read for these before, and a new merge is on the first one
             headers, pulls = self.api(f"pulls?state=closed&base=main&sort=updated&direction=desc&per_page={github.PAGE}&page={page}")
             for pull in pulls:
@@ -1360,8 +1366,8 @@ class Autopilot:
                     self.git("update-ref", "-d", f"refs/agent/{branch}")
             if 'rel="next"' not in headers.get("link", ""):
                 break
-        if sorted(left) != known:
-            self.save(cleaned=sorted(left))
+        if sorted(hashes(left)) != known:
+            self.save(cleaned=sorted(hashes(left)))
 
     def clean_local(self, folder: Path, branch: str, sha: str) -> None:
         if not (folder / ".git").exists():
