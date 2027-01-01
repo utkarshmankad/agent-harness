@@ -30,15 +30,15 @@ acceptance: on
 # Which model reviews: haiku, sonnet or opus. The larger, the more usage. sonnet is also the meaning when the line is missing.
 reviewer: sonnet
 
+# Docker images that you deploy. Each one is built, scanned and started on a CI machine of its own.
+# name: folder         (the folder has a Dockerfile and an image-test.sh, and is all that the build sees)
+# A Dockerfile that is not listed here FAILS the gate.
+images:
+  # api: services/api
+
 # The stack of each code folder. This decides which jobs CI runs.
 # folder: profile      (profiles: python, java, javascript, rust; TypeScript uses javascript)
 # Code in a folder that is not listed here FAILS the gate. It is never skipped.
 modules:
   # .: python
   # services/api: java
-
-# Docker images that you deploy. Each one is built, scanned and started on a CI machine of its own.
-# name: folder         (the folder has a Dockerfile and an image-test.sh, and is all that the build sees)
-# A Dockerfile that is not listed here FAILS the gate.
-images:
-  # api: services/api

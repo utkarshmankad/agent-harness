@@ -176,7 +176,7 @@ class Documents(unittest.TestCase):
     def test_the_plan_is_in_the_format_of_every_plan(self):
         found, errors = gate.parse_plan(PLAN.read_text(encoding="utf-8"))
         self.assertEqual(errors, [])
-        self.assertEqual(sorted(found), [f"M0{n}" for n in range(1, 9)])
+        self.assertEqual(sorted(found), [f"M{n:02}" for n in range(1, 12)])
 
 
 def gate_section(text, title):

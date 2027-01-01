@@ -582,14 +582,19 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
             print("NOTE  no code yet: only the guards ran")
     if not only_guards:
         for name in [image] if image else [] if only else cfg["images"]:
-            images.check(run, name, root / cfg["images"][name])
+            if images.begun(cfg["images"][name], files):
+                images.check(run, name, root / cfg["images"][name])
+            elif image:
+                run.record(only, ["this image has no Dockerfile, so nothing was checked"])
+            else:
+                print(f"NOTE  image '{name}' has no Dockerfile yet, so there is nothing to check")
     return finish(run, cfg, scope)
 
 
 def ci_jobs(cfg: dict, files: list) -> list:
     """One CI job for each module with code and each image. Without any, one job that says so: a skipped job proves nothing."""
     return [{"name": f"{cfg['modules'][m]} ({m})", "folder": m, "profile": cfg["modules"][m]}
-            for m in modules_with_code(cfg, files)] + [{"name": f"image ({i})", "folder": f"image:{i}", "profile": "image"} for i in cfg["images"]] or [{"name": "No code yet", "folder": "", "profile": "none"}]
+            for m in modules_with_code(cfg, files)] + [{"name": f"image ({i})", "folder": f"image:{i}", "profile": "image"} for i, folder in cfg["images"].items() if images.begun(folder, files)] or [{"name": "No code yet", "folder": "", "profile": "none"}]
 
 
 def cmd_modules(root: Path) -> int:

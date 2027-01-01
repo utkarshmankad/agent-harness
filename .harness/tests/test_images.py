@@ -44,7 +44,9 @@ class Settings(unittest.TestCase):
         cfg = self.read(LISTED)
         jobs = gate.ci_jobs(cfg, ["a.py", "services/api/Dockerfile"])
         self.assertEqual([(j["name"], j["folder"], j["profile"]) for j in jobs], [("python (.)", ".", "python"), ("image (api)", "image:api", "image")])
-        self.assertEqual([j["name"] for j in gate.ci_jobs(cfg, [])], ["image (api)"])  # without code, and never "No code yet"
+        for file in ("Dockerfile", "image-test.sh"):  # without code
+            self.assertEqual([j["name"] for j in gate.ci_jobs(cfg, ["services/api/" + file])], ["image (api)"])
+        self.assertEqual([j["name"] for j in gate.ci_jobs(cfg, ["api/Dockerfile"])], ["No code yet"])
 
     def test_dependabot_renews_the_base_image(self):
         self.assertIn(("docker", "/services/api"), gate.dependabot_needs({".": "python"}, {"api": "services/api"}))
@@ -110,6 +112,11 @@ class Guard(Project):
             (self.dir / "services/api" / name).unlink()
             self.assertIn(f"services/api/{name}", self.says())
             self.write(f"services/api/{name}", text)
+
+    def test_an_image_that_is_only_planned(self):
+        shutil.rmtree(self.dir / "services")
+        self.assertIn("image 'api' has no Dockerfile yet", self.passes())
+        self.assertIn("nothing was checked", self.sh("./verify", "--only", "image:api").stdout)
 
     def test_a_base_image_without_a_digest(self):
         self.write("services/api/Dockerfile", "FROM python:3.14-alpine\n")

@@ -139,7 +139,7 @@ A separate stage between a green gate and a merge.
 Asked for by the owner on 2027-01-02, to come before M06.
 
 **Done when:**
-- [x] Each listed image is built, scanned, started and tested on a machine of its own, and the gate needs its success
+- [x] Each listed image that has a Dockerfile is built, scanned, started and tested on a machine of its own, and the gate needs its success
 - [x] An image that runs as administrator, holds a secret or has a known vulnerability with a fix is refused, and so is a test that an empty image passes
 - [x] The image's test cannot change the result of any other check
 - [x] Base images are fixed by a digest and renewed by Dependabot. A Dockerfile that is not listed fails

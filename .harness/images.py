@@ -73,11 +73,18 @@ def unpinned(text: str) -> list:
     return errors if count else ["it has no FROM"]
 
 
+def begun(folder: str, files: list) -> list:
+    """Which of its two files an image has. None: it is planned, like a module without code."""
+    return [need for need in ("Dockerfile", TEST) if os.path.normpath(f"{folder}/{need}") in files]
+
+
 def listed(root: Path, images: dict, files: list) -> list:
     """What can be seen without Docker."""
     errors = []
     for name, folder in images.items():
         place = "" if folder == "." else folder + "/"
+        if not begun(folder, files):
+            continue
         errors += [f"{place}{need}: missing, but harness.yaml lists the image '{name}'" for need in ("Dockerfile", TEST) if place + need not in files]
         if place + "Dockerfile" in files:
             errors += [f"{place}Dockerfile: {e}" for e in unpinned((root / place / "Dockerfile").read_text(encoding="utf-8", errors="replace"))]

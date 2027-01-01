@@ -7,7 +7,7 @@ images:
   api: services/api      # name: folder
 ```
 
-That folder needs two files. It is also all that the build can see, so for an image that needs the whole repository, use `.` and put both files at the top.
+That folder needs two files. Until the first of them exists, the image counts as planned and nothing is checked. The folder is also all that the build can see, so for an image that needs the whole repository, use `.` and put both files at the top.
 
 ## `Dockerfile`
 
