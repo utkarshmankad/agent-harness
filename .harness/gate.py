@@ -91,7 +91,7 @@ def parse_config(text: str) -> dict:
             folder = os.path.normpath(key if section == "modules" else value)
             if folder.startswith("..") or os.path.isabs(folder):
                 raise ConfigError(f"harness.yaml line {number}: folder must be inside the repository")
-            if folder in (cfg["modules"] if section == "modules" else cfg["images"].values()) or key in cfg["images"]:
+            if folder in cfg["modules"] if section == "modules" else folder in cfg["images"].values() or key in cfg["images"]:
                 raise ConfigError(f"harness.yaml line {number}: {folder if section == 'modules' else key!r} is listed twice")
             if section == "images":
                 if not re.fullmatch(images.NAME, key):
@@ -541,7 +541,7 @@ def guards(run: Run, cfg: dict, files: list) -> None:
     errors, note = check_actionlint(run)
     run.record("workflows", check_workflows(root) + errors, note)
     run.record("dependency updates", check_dependabot(root, cfg["modules"], cfg["images"]), "Dependabot")
-    run.record("Docker images", images.listed(root, cfg["images"], files), f"{len(cfg['images']) or 'none'} listed")
+    run.record("Docker images", images.listed(root, cfg["images"], files, tuple(SOURCE_EXT)), f"{len(cfg['images']) or 'none'} listed")
     run.record("accepted vulnerabilities", check_exceptions(root, date.today()))
     run.record("plan.md", *check_plan(root))
     run.record("constitution and design", check_constitution(root, any(is_source(p) for p in files)))
@@ -659,6 +659,17 @@ def other_workflow_edits(root: Path, base: str, head: str, changed: list) -> lis
             and (without_versions(base, path) is None or without_versions(base, path) != without_versions(head, path))]
 
 
+def images_dropped(root: Path, base: str, head: str) -> list:
+    """Without its files an image counts as planned. Only the owner may bring one back to that, by changing harness.yaml."""
+    try:
+        wanted = parse_config(show(root, head, "harness.yaml"))["images"]
+    except ConfigError:
+        return []  # the other checks say so
+    had, has = (git(root, "ls-tree", "-r", "-z", "--name-only", commit).split("\0") for commit in (base, head))
+    return [f"the image '{name}' would no longer be checked; remove its line from harness.yaml on a harness/* branch"
+            for name, folder in wanted.items() if images.begun(folder, had) and not images.begun(folder, has)]
+
+
 def cmd_pr(root: Path) -> int:
     env = os.environ
     base = git(root, "merge-base", env["BASE_SHA"], env["HEAD_SHA"]).strip()
@@ -671,6 +682,7 @@ def cmd_pr(root: Path) -> int:
                       git(root, *names, "--diff-filter=D", base, env["HEAD_SHA"]).split("\0"))
     if bot:
         errors += other_workflow_edits(root, base, env["HEAD_SHA"], changed)
+    errors += images_dropped(root, base, env["HEAD_SHA"])
     print("PASS  pull request rules" if not errors else "FAIL  pull request rules")
     for error in errors:
         print(f"      - {error}")

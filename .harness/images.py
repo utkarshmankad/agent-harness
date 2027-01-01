@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from common import HARNESS, NOT_PRODUCT, Run, judge_vulnerabilities, redact, run_script, scanner
@@ -19,14 +20,15 @@ MANIFESTS = r"Dockerfile"  # what Dependabot may change
 TEST = "image-test.sh"
 NAME = r"[a-z0-9]+(?:[._-][a-z0-9]+)*"
 LIMIT = 600  # seconds for one run of the test
-DOCKERFILE = re.compile(r"(^|/)(docker|container)file(\.(?!dockerignore$)[^/]+)?$|\.(docker|container)file$", re.I)
+DOCKERFILE = re.compile(r"(^|[/._-])(docker|container)file([._-][^/]*)?$", re.I)
+WORDS = "ARG CMD COPY ADD ENTRYPOINT ENV EXPOSE FROM HEALTHCHECK LABEL MAINTAINER RUN SHELL STOPSIGNAL USER VOLUME WORKDIR".split()
 PINNED = re.compile(r"[\w./:-]+:[\w.-]+@sha256:[0-9a-f]{64}")
 
 
 def instructions(text: str) -> list:
     """The lines of a Dockerfile as Docker reads them: without comments, and with continued lines put together."""
     found, current = [], ""
-    for line in text.lstrip("\ufeff").replace("\r\n", "\n").split("\n"):
+    for line in text.split("\n"):
         if re.match(r"\s*#", line) or current and not line.strip():
             continue
         more = re.search(r"(?:^|(?<=[^\\]))\\[ \t]*$", line)
@@ -37,11 +39,18 @@ def instructions(text: str) -> list:
     return [line for line in [*found, current.strip()] if line]
 
 
-def unpinned(text: str) -> list:
+def unpinned(raw: bytes) -> list:
     """Every image that is taken from elsewhere needs a digest. What could make Docker read the file differently is refused."""
-    if re.search(r"^\W*(syntax|escape)\W*[=:]", text, re.I | re.M) or text.lstrip("\ufeff \t\r\n").startswith("{"):
+    try:
+        text = raw.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return ["it is not UTF-8"]
+    odd = sorted({f"U+{ord(c):04X}" for c in text if c not in " \t\n" and (c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Zs", "Zl", "Zp"))})
+    if odd:
+        return [f"remove the invisible characters {', '.join(odd)}; Docker may read them in another way than the gate"]
+    if re.search(r"^\W*(syntax|escape)\W*[=:]", text, re.I | re.M) or text.lstrip().startswith("{"):
         return ["remove the 'syntax' or 'escape' line; the gate reads only Docker's normal form"]
-    if re.search(r"\\\\[ \t\r]*$", text, re.M):
+    if re.search(r"\\\\[ \t]*$", text, re.M):
         return ["a line may not end with two backslashes"]
     errors, stages, count = [], set(), 0
     for line in instructions(text):
@@ -62,7 +71,10 @@ def unpinned(text: str) -> list:
             taken = [t for flag in flags for t in re.findall(r"from=([^,]*)", flag, re.I)]
             if any(re.search(r"[\"'\\$]", flag) for flag in flags):
                 errors.append(f"'{line[:60]}': write its options without quotes, backslashes and variables")
+        elif word in WORDS:
+            continue
         else:
+            errors.append(f"'{word[:30]}': the gate does not know this instruction, or does not allow it")
             continue
         for image in taken:
             known = image.lower() in stages or (image == "scratch" if word == "FROM" else image.isdigit())
@@ -78,19 +90,20 @@ def begun(folder: str, files: list) -> list:
     return [need for need in ("Dockerfile", TEST) if os.path.normpath(f"{folder}/{need}") in files]
 
 
-def listed(root: Path, images: dict, files: list) -> list:
-    """What can be seen without Docker."""
+def listed(root: Path, images: dict, files: list, code: tuple) -> list:
+    """What can be seen without Docker. 'code' are the endings of source files: dockerfile.py is a program."""
     errors = []
     for name, folder in images.items():
         place = "" if folder == "." else folder + "/"
         if not begun(folder, files):
             continue
         errors += [f"{place}{need}: missing, but harness.yaml lists the image '{name}'" for need in ("Dockerfile", TEST) if place + need not in files]
+        errors += [f"{place}{name}: may not be a link" for name in begun(folder, files) if (root / place / name).is_symlink()]
         if place + "Dockerfile" in files:
-            errors += [f"{place}Dockerfile: {e}" for e in unpinned((root / place / "Dockerfile").read_text(encoding="utf-8", errors="replace"))]
+            errors += [f"{place}Dockerfile: {e}" for e in unpinned((root / place / "Dockerfile").read_bytes())]
     known = {os.path.normpath(f"{folder}/Dockerfile") for folder in images.values()}
     return errors + [f"{p}: not listed under 'images' in harness.yaml, so nothing would check it" for p in files
-                     if DOCKERFILE.search(p) and p not in known and not p.startswith(NOT_PRODUCT)]
+                     if DOCKERFILE.search(p) and not p.lower().endswith((".md", ".dockerignore", *code)) and p not in known and not p.startswith(NOT_PRODUCT)]
 
 
 def build(run: Run, label: str, folder: Path, place: Path) -> tuple:
@@ -108,7 +121,8 @@ def settings(run: Run, label: str, image: str) -> tuple:
         return errors, ""
     facts = json.loads(run.output)[0]
     user = (facts.get("Config") or {}).get("User") or ""
-    if not re.fullmatch(r"[1-9]\d*(:\d+)?", user):
+    # Kubernetes and older versions of containerd take a number that is too large for another one, such as 0.
+    if not re.fullmatch(r"[1-9][0-9]*(:[0-9]+)?", user) or any(int(n) > 2**31 - 1 for n in user.split(":")):
         errors = [f"it runs as {user or 'root'!r}; end the Dockerfile with a number, such as USER 10001. Without one Kubernetes cannot tell that it is no administrator"]
     return errors, f"{facts.get('Os')}/{facts.get('Architecture')}, {facts.get('Size', 0) // 1_000_000} MB, user {user or 'root'}"
 
@@ -177,7 +191,10 @@ def check(run: Run, name: str, folder: Path) -> None:
             return
         run.record(f"{label}: settings", *settings(run, label, image))
         scan(run, label, image, place)
-        if all(c["ok"] for c in run.checks[first:]):
+        if "/.github/workflows/release.yml@" in os.environ.get("GITHUB_WORKFLOW_REF", ""):
+            # With Docker it could reach what the other jobs of this run hand over. release.py asks for a green gate of main.
+            run.record(f"{label}: starts and answers", [], f"not again in a release; the gate of main ran {TEST} for this commit")
+        elif all(c["ok"] for c in run.checks[first:]):
             run.record(f"{label}: starts and answers", test(run, label, image, folder, place), TEST)
         else:
             print(f"NOTE  {TEST} did not run, because something before it failed")

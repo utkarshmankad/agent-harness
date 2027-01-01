@@ -34,6 +34,11 @@ class Settings(unittest.TestCase):
         self.assertEqual(self.read(LISTED + "  web: .\n")["images"], {"api": "services/api", "web": "."})
         self.assertEqual(self.read("")["images"], {})
 
+    def test_an_image_may_be_named_like_a_folder(self):
+        for order in (("images:\n  api: api\n", "modules:\n  api: python\n"), ("modules:\n  api: python\n", "images:\n  api: api\n")):
+            cfg = gate.parse_config("project: x\ntier: standard\ncoverage: 80\n" + "".join(order))
+            self.assertEqual((cfg["images"], cfg["modules"]), ({"api": "api"}, {"api": "python"}))
+
     def test_what_cannot_be_read_is_refused(self):
         for text in ("images: api\n", "images:\n  API: x\n", "images:\n  a/b: x\n", "images:\n  api: ../x\n", "images:\n  api: /x\n",
                      "images:\n  api: x\n  api: y\n", "images:\n  api: x\n  web: x/\n", "images:\n  api:\n", "images:\n  api: x\nimages:\n  b: y\n"):
@@ -58,9 +63,9 @@ class Dockerfiles(unittest.TestCase):
     def test_accepted(self):
         for text in (GOOD, f"# a comment with FROM evil\nARG V=1\nFROM --platform=linux/amd64 {PIN} AS build\nRUN a && \\\n  # note\n\n  b\nFROM build as last\n"
                      f"COPY --from=build --chown=1:1 /a /b\nCOPY --from=0 /a /b\nRUN --mount=type=cache,target=/x make\nFROM scratch\nCOPY --from={PIN} /x /x\n",
-                     f"\ufeffFROM {PIN}\r\nUSER 1\r\n"):
+                     f"FROM {PIN}\r\nUSER 1\r\n", f"FROM {PIN}\nLABEL by=Zoë\n"):
             with self.subTest(text):
-                self.assertEqual(images.unpinned(text), [])
+                self.assertEqual(images.unpinned(text.encode()), [])
 
     def test_everything_taken_from_elsewhere_has_a_digest(self):
         for text in ("FROM alpine", "from alpine:3.22", "FROM alpine@sha256:" + "a" * 64, f"FROM {PIN}0", "ARG B=x\nFROM $B", "FROM --platform=linux/amd64 alpine AS a",
@@ -70,13 +75,18 @@ class Dockerfiles(unittest.TestCase):
                      f"FROM {PIN}\nRUN --mount=type=bind,from=alpine,target=/x true", f"FROM {PIN}\nRUN --mount=type=bind,\"from=alpine\" true",
                      f"FROM {PIN}\nCOPY --from=$X /a /b", ""):
             with self.subTest(text):
-                self.assertTrue(images.unpinned(text))
+                self.assertTrue(images.unpinned(text.encode()))
 
     def test_what_changes_how_the_file_is_read_is_refused(self):
         for text in ("# syntax=evil/frontend\n" + GOOD, "#Syntax = evil\n" + GOOD, "// syntax=evil\n" + GOOD, '{"a": 1, "syntax": "evil"}', "# escape=`\n" + GOOD,
+                     # Python and Docker do not agree on what is a space or the end of a line.
+                     *(f"FROM {PIN}\nRUN echo \\\n{odd}\nFROM {PIN}\n" for odd in "\x1c\x1f\x0b\x0c\x85\xa0\u2028\u200b\x00"), f"FROM {PIN}\nCOPY\r--from=alpine /a /b",
+                     f"FROM {PIN}\nCOPY --exclude=a\x1cb --from=alpine /a /b", "\ufeff" + GOOD,
+                     f"FROM {PIN} AS a\nONBUILD COPY --from=alpine /a /b\nFROM a", f"FROM {PIN}\nNEWWORD --from=alpine",
                      f"FROM {PIN}\nRUN <<E\nFROM scratch AS alpine\nE\nFROM alpine", f"FROM {PIN}\nRUN echo \\\\\nFROM {PIN}"):
             with self.subTest(text):
-                self.assertTrue(images.unpinned(text))
+                self.assertTrue(images.unpinned(text.encode()))
+        self.assertTrue(images.unpinned(GOOD.encode() + b"# \xff\n"))
 
 
 class Guard(Project):
@@ -90,19 +100,20 @@ class Guard(Project):
         self.write("services/api/image-test.sh", "true\n")
 
     def says(self):
-        return "\n".join(images.listed(self.dir, gate.load_config(self.dir)["images"], common.repo_files(self.dir)))
+        return "\n".join(images.listed(self.dir, gate.load_config(self.dir)["images"], common.repo_files(self.dir), tuple(gate.SOURCE_EXT)))
 
     def test_a_good_one(self):
         self.assertEqual(self.says(), "")
         self.assertIn("PASS  Docker images  (1 listed)", self.sh("./verify", "--guards").stdout)
 
     def test_a_dockerfile_that_is_not_listed(self):
-        for path in ("Dockerfile", "web/dockerfile", "web/Dockerfile.prod", "web/prod.Dockerfile", "web/Containerfile"):
+        for path in ("Dockerfile", "web/dockerfile", "web/Dockerfile.prod", "web/prod.Dockerfile", "web/Containerfile", "Dockerfile-dev", "Dockerfile_prod", "web/prod-dockerfile"):
             with self.subTest(path):
                 self.write(path, GOOD)
                 self.assertIn(f"{path}: ", self.says())
                 (self.dir / path).unlink()
-        self.write("services/api/Dockerfile.dockerignore", "x\n")
+        for path in ("services/api/Dockerfile.dockerignore", "src/dockerfile.py", "src/Dockerfile.ts", "docs/dockerfile.md"):
+            self.write(path, "x\n")
         self.write(".harness/x/Dockerfile", "FROM x\n")
         self.assertEqual(self.says(), "")
 
@@ -112,6 +123,33 @@ class Guard(Project):
             (self.dir / "services/api" / name).unlink()
             self.assertIn(f"services/api/{name}", self.says())
             self.write(f"services/api/{name}", text)
+
+    def test_links_are_not_followed(self):
+        """Docker looks for the target inside the folder, and the gate would read another file."""
+        for name in ("Dockerfile", "image-test.sh"):
+            path = self.dir / "services/api" / name
+            path.rename(self.dir / "real")
+            path.symlink_to(self.dir / "real")
+            self.assertIn(f"services/api/{name}: may not be a link", self.says())
+            path.unlink()
+            (self.dir / "real").rename(path)
+
+    def test_a_pull_request_cannot_switch_the_check_off(self):
+        def commit():
+            self.sh("git", "add", "-A")
+            self.sh("git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "-q", "--allow-empty", "-m", "x")
+            return self.sh("git", "rev-parse", "HEAD").stdout.strip()
+        base = commit()
+        self.env.update({"BASE_SHA": base, "HEAD_REF": "chore/x", "PR_NUMBER": "1", "PR_TITLE": "chore: x", "PR_BODY": "## Verification\nVERIFIED: 9/9 checks passed at 1234567"})
+        self.write("notes.md", "x\n")
+        self.env["HEAD_SHA"] = commit()
+        self.assertIn("PASS", self.sh(sys.executable, ".harness/gate.py", "pr").stdout)
+        shutil.rmtree(self.dir / "services")
+        self.env["HEAD_SHA"] = commit()
+        self.assertIn("the image 'api' would no longer be checked", self.sh(sys.executable, ".harness/gate.py", "pr").stdout)
+        self.write("harness.yaml", (self.dir / "harness.yaml").read_text().replace("  api: services/api\n", ""))
+        self.env.update({"HEAD_SHA": commit(), "HEAD_REF": "harness/x", "PR_TITLE": "harness: x"})
+        self.assertIn("PASS", self.sh(sys.executable, ".harness/gate.py", "pr").stdout)  # the owner's way
 
     def test_an_image_that_is_only_planned(self):
         shutil.rmtree(self.dir / "services")
@@ -144,7 +182,7 @@ if argv[0] == "ps" and (here / "tested").exists(): print(fake.get("left", ""))
 TRIVY = """#!/usr/bin/env python3
 import pathlib, sys
 here = pathlib.Path(__file__).parent
-with open(here / "calls", "a") as log: log.write("trivy\\n")
+with open(here / "calls", "a") as log: log.write("trivy " + "|".join(sys.argv[1:]) + "\\n")
 pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text((here / "report.json").read_text())
 """
 REPORT = {"Metadata": {"OS": {"Family": "alpine", "Name": "3.22"}}, "Results": [{"Packages": [{"Name": "musl"}]}]}
@@ -203,11 +241,33 @@ class Image(unittest.TestCase):
         self.assertEqual([c.split()[0] for c in (self.tools / "calls").read_text().splitlines()][:6], ["version", "build", "image", "save", "trivy", "build"])
 
     def test_users_that_kubernetes_takes_for_an_administrator_or_cannot_judge(self):
-        for user in ("", "0", "root", "0:1000", "app", "00", "+0", "1000:staff"):
+        for user in ("", "0", "root", "0:1000", "app", "00", "+0", "1000:staff", "4294967296", "2147483648", "1000:4294967296", "\u0661"):
             with self.subTest(user):
                 self.refuses("administrator", user=user)
         for user in ("1", "10001:10001", "10001:0"):
             self.assertTrue(self.check(user=user)[0], user)
+
+    def test_the_scanner_takes_no_settings_from_the_project(self):
+        for name in ("trivy.yaml", "trivy-secret.yaml", ".trivyignore"):
+            (self.dir / name).write_text("x")
+        self.check()
+        call = next(c for c in (self.tools / "calls").read_text().splitlines() if c.startswith("trivy "))
+        for part in (f"|--config|{common.HARNESS / 'trivy.yaml'}|", "|--ignorefile||", "|--secret-config||", "|--scanners|vuln,secret|", "|--image-config-scanners|secret|"):
+            self.assertIn(part, call)
+        (self.dir / ".trivyignore.yaml").write_text("x")
+        self.check()
+        self.assertIn(f"|--ignorefile|{self.dir / '.trivyignore.yaml'}|", (self.tools / "calls").read_text())
+
+    def test_a_release_does_not_start_it_again(self):
+        """It may use Docker, so it could reach what the other jobs of that run hand over. It ran for this commit on main."""
+        self.script("touch ran\nfalse\n")
+        with mock.patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": "o/r/.github/workflows/release.yml@refs/tags/v1.2.3"}):
+            ok, said = self.check()
+        self.assertTrue(ok, said)
+        self.assertFalse((self.app / "ran").exists())
+        self.assertIn("gate of main", said)
+        with mock.patch.dict(os.environ, {"GITHUB_WORKFLOW_REF": "o/r/.github/workflows/gate.yml@refs/heads/release.yml"}):
+            self.refuses("image-test.sh failed")
 
     def test_a_test_that_proves_nothing(self):
         self.script("true\n")
