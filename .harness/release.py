@@ -104,7 +104,7 @@ def plan(root: Path) -> list:
 
 def judge_runs(runs: list, commit: str) -> list:
     """The newest gate run on main for this commit must have passed."""
-    mine = [r for r in runs if r["head_sha"] == commit and r["head_branch"] == "main" and r["event"] in ("push", "schedule")]
+    mine = [r for r in runs if r["head_sha"] == commit and r["head_branch"] == "main" and r["event"] in ("push", "schedule", "workflow_dispatch")]
     if not mine:
         return ["the gate never ran on main for this commit"]
     newest = max(mine, key=lambda r: r["run_number"])

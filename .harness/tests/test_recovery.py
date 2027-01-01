@@ -3,8 +3,10 @@ import ast
 import json
 import os
 import signal
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -475,6 +477,39 @@ class Stuck(Recovery):
         self.assertNotIn("will retry", self.tick(again=True))
         self.assertTrue((self.home / "control/.git/index.lock").exists())  # a git that is still at work may hold it
 
+    def test_git_may_tidy_up_while_it_looks_for_locks(self):
+        self.finished(isDraft=True)
+        self.tick()
+        folder, stop = self.home / "control/.git/refs/churn", threading.Event()
+        folder.mkdir()
+
+        def churn():
+            while not stop.is_set():
+                for n in range(30):
+                    (folder / str(n) / "x").mkdir(parents=True, exist_ok=True)
+                for n in range(30):
+                    shutil.rmtree(folder / str(n))
+        busy = threading.Thread(target=churn)
+        busy.start()
+        try:
+            for _ in range(150):
+                autopilot.Autopilot(self.home.name).unlock()
+        finally:
+            stop.set()
+            busy.join()
+
+    def test_a_draft_that_repairs_main_waits_for_the_owner_too(self):
+        self.pull("fix/deps", {"c.txt": "1"}, isDraft=True)
+        self.task(name="main is red", branch="fix/deps")
+        self.github(main="failure")
+        self.assertEqual(self.again_and_again().count("PR #1 waits for you: it is a draft"), 1)
+        self.assertEqual((self.calls(), self.state["blocked"]), ([], None))
+
+    def test_a_run_started_by_hand_that_never_ends_is_told_too(self):
+        self.github(main="pending", run_started="2020-01-01T00:00:00Z")
+        self.set_state(unjudged={self.main(): 0})  # the owner was told that there is none, and started one
+        self.assertEqual(self.again_and_again().count("has not finished for 6 hours"), 1)
+
     def test_a_draft_waits_for_the_owner_without_a_session(self):
         self.finished(isDraft=True)
         self.assertEqual(self.again_and_again().count("PR #1 waits for you: it is a draft"), 1)
@@ -500,8 +535,10 @@ class Stuck(Recovery):
         self.tick()
         self.assertGreater(self.state["wait_until"] - time.time(), 40 * 60)
 
-    def test_a_missing_gate_is_told_at_once(self):
+    def test_a_missing_gate_is_told_in_the_second_round(self):
         self.github(trouble=[{"on": "gate.yml/runs", "times": 1000, "status": 404, "says": "Not Found"}])
+        self.tick()
+        self.assertIsNone(self.state["blocked"])  # right after the first push GitHub may not know it yet
         self.tick()
         self.assertIn("GitHub does not know .github/workflows/gate.yml", self.state["blocked"])
 

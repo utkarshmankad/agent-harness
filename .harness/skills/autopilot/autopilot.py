@@ -354,10 +354,13 @@ class Autopilot:
     def unlock(self) -> None:
         """A git that was killed leaves lock files, and every later one refuses to work. None of ours runs as long as this."""
         for folder in (self.control, self.repo_dir):
-            for lock in (folder / ".git").rglob("*.lock"):
-                with contextlib.suppress(FileNotFoundError):
-                    if time.time() - lock.lstat().st_mtime > MAX_CALL:
-                        lock.unlink()
+            for place, inner, files in os.walk(folder / ".git"):  # it takes no notice when a folder disappears meanwhile
+                if "objects" in inner:
+                    inner.remove("objects")  # only Git's own housekeeping locks something there, and it may take longer
+                for lock in (Path(place, name) for name in files if name.endswith(".lock")):
+                    with contextlib.suppress(FileNotFoundError):
+                        if time.time() - lock.lstat().st_mtime > MAX_CALL:
+                            lock.unlink()
 
     def git(self, *args, check: bool = True, cwd: Path | None = None, env: dict | None = None) -> str:
         """Runs in the control clone unless told otherwise, and never runs hooks a project or an agent put there."""
@@ -502,6 +505,8 @@ class Autopilot:
             self.api(f"actions/runs/{run_id}/rerun", "POST")
             return False
         if verdict == "failed":
+            if task and self.wait_for_drafts(task["branch"] or " "):
+                return False
             return self.work(self.task_for("main is red"), (
                 f"The gate fails on main: run {run_id}, see {self.log_of(run_id)}. A new vulnerability in a "
                 "dependency is the usual cause. Fix it on a fix/ branch from origin/main and open a pull request."))
@@ -511,10 +516,7 @@ class Autopilot:
             mine = self.newest_pull(task) if task else {}
             if mine.get("state") == "OPEN" and mine["base"] != "main":
                 self.leave_to_owner(mine["number"], task["branch"], "aimed elsewhere", f"it is aimed at {mine['base']}, not at main")
-            drafts = {n: b for n, b in self.drafts.items() if b.startswith(f"feat/{name.lower()}-") or task and b == task.get("branch")}
-            for number, branch in drafts.items():
-                self.leave_to_owner(number, branch, "draft", "it is a draft, so its milestone is not started again")
-            if drafts or mine.get("state") == "OPEN" or any(b.startswith(f"feat/{name.lower()}-") for b in self.open) or self.merge_on_its_way():
+            if self.wait_for_drafts(f"feat/{name.lower()}-") or mine.get("state") == "OPEN" or any(b.startswith(f"feat/{name.lower()}-") for b in self.open) or self.merge_on_its_way():
                 return False  # done already, and GitHub does not show it everywhere yet, or it waits for the owner
             self.save(finished=False)
             return self.work(self.task_for(name), (
@@ -540,7 +542,7 @@ class Autopilot:
         try:
             found = self.every(f"actions/workflows/gate.yml/runs?head_sha={sha}", "workflow_runs")
         except GitHubSays as exc:
-            if "HTTP 404" in exc.said:
+            if "HTTP 404" in exc.said and self.state.get("network_errors"):  # not in the first round: a new project's can take a moment
                 raise Blocked(f"GitHub does not know {protection.GATE} in this repository, or the autopilot's login may not read its runs") from exc
             raise
         runs = [r for r in found
@@ -558,15 +560,22 @@ class Autopilot:
         """Say it once when GitHub does not start a run or never ends it, for example because the account has no machines."""
         seen = self.state.get("unjudged", {})
         if run_id:
-            if github.age(self.newest_run.get("run_started_at")) > LONG_RUN and seen.get(sha) != 0:
+            if github.age(self.newest_run.get("run_started_at")) > LONG_RUN and f"{sha} long" not in seen:
                 self.tell_owner(f"the gate run {run_id} for {what}, commit {sha[:12]}, has not finished for 6 hours, so nothing goes on there. Look at the Actions page")
-                self.save(unjudged={**dict(list(seen.items())[-20:]), sha: 0})
+                self.save(unjudged={**dict(list(seen.items())[-20:]), f"{sha} long": 0})
         elif sha not in seen:
             self.save(unjudged={**dict(list(seen.items())[-20:]), sha: time.time()})
         elif seen[sha] and time.time() - seen[sha] > NO_RUN:
             self.tell_owner(f"GitHub has started no gate run for {what}, commit {sha[:12]}, so nothing goes on there. Look at the Actions page" + (
                 ", or run: gh workflow run gate.yml --ref main. The nightly run counts too" if what == "main" else ", or push to it again"))
             self.save(unjudged={**seen, sha: 0})
+
+    def wait_for_drafts(self, start: str) -> bool:
+        """The owner made a draft of it, so nobody else works on it."""
+        found = {n: b for n, b in self.drafts.items() if b.startswith(start)}
+        for number, branch in found.items():
+            self.leave_to_owner(number, branch, "draft", "it is a draft, so its work is not started again")
+        return bool(found)
 
     def merge_on_its_way(self) -> bool:
         """Whether a pull request was merged a moment ago and main does not have it yet. Its milestone would be started twice."""
