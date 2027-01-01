@@ -64,8 +64,8 @@ class Dockerfiles(unittest.TestCase):
 
     def test_everything_taken_from_elsewhere_has_a_digest(self):
         for text in ("FROM alpine", "from alpine:3.22", "FROM alpine@sha256:" + "a" * 64, f"FROM {PIN}0", "ARG B=x\nFROM $B", "FROM --platform=linux/amd64 alpine AS a",
-                     "FROM \\\n alpine", "F\\\nROM alpine", "  FROM alpine", "\tfrom\talpine",
-                     "# a comment does not go on \\\nFROM alpine", "FROM alpine AS b\nFROM b",
+                     f"FROM {PIN}\nFROM \\\n alpine", f"FROM {PIN}\nF\\\nROM alpine", "  FROM alpine", "\tfrom\talpine",
+                     f"FROM {PIN}\n# a comment does not go on \\\nFROM alpine", f"FROM {PIN}\nRUN --mount=type=bind,fr\"om\"=alpine true", "FROM alpine AS b\nFROM b",
                      f"FROM {PIN}\nCOPY --from=alpine:3 /a /b", f"FROM {PIN}\nCOPY --chown=1 --from=later /a /b\nFROM {PIN} AS later",
                      f"FROM {PIN}\nRUN --mount=type=bind,from=alpine,target=/x true", f"FROM {PIN}\nRUN --mount=type=bind,\"from=alpine\" true",
                      f"FROM {PIN}\nCOPY --from=$X /a /b", ""):
