@@ -20,7 +20,9 @@ if a[:2] == ["repo", "create"]:
 elif a[:2] == ["repo", "view"]: print("me/demo")
 elif a[0] == "api" and "POST" in a:
     if os.environ.get("GH_FREE"): sys.exit("gh: Upgrade to GitHub Pro or make this repository public to enable this feature.")
-    json.loads(pathlib.Path(a[a.index("--input") + 1]).read_text()); (state / "ruleset").touch()
+    text = pathlib.Path(a[a.index("--input") + 1]).read_text(); json.loads(text); (state / "ruleset").write_text(text)
+elif a[0] == "api" and a[1].endswith("/rules/branches/main"): print(json.dumps([{**r, "ruleset_id": 5} for r in json.loads((state / "ruleset").read_text())["rules"]]))
+elif a[0] == "api" and a[1].endswith("/rulesets/5"): print('{"current_user_can_bypass": "never"}')
 elif a[0] == "api" and "PATCH" in a: (state / "pr").write_text(json.load(sys.stdin)["body"])
 elif a[0] == "api": print("main: harness gate" if (state / "ruleset").exists() else "")
 elif a[:2] == ["pr", "view"]:

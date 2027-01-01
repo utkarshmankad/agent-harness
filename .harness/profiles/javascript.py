@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path
 
-from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran,
+from common import (HARNESS, Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran,
                     owned_files, read_junit, rewritten)
 
 TYPESCRIPT = (".ts", ".tsx", ".mts", ".cts")
@@ -144,7 +144,7 @@ def install(run: Run, label: str, folder: Path, typed: bool) -> list:
         errors = run.command(f"{label} install", ["npm", "ci", "--no-audit", "--no-fund"], folder)
         if errors:
             return errors
-        stamp.write_text(wanted, encoding="utf-8")
+        run.remember(stamp, wanted)
     needed = ["eslint", "vitest", "@vitest/coverage-v8", *(["typescript"] if typed else [])]
     missing = [p for p in needed if not (folder / "node_modules" / p / "package.json").is_file()]
     return [f"missing tools; run: npm install -D {' '.join(missing)}"] if missing else []
@@ -189,13 +189,13 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
 
     out = run.fresh_dir(f"{label} reports")
     junit, places, summary = out / "junit.xml", out / "tests.json", out / "coverage-summary.json"
-    before = fingerprint(run.root)
+    before = run.before
     errors = run.command(f"{label} tests", [
         str(tools / "vitest"), "run", "--reporter=default", "--reporter=junit", f"--outputFile.junit={junit}",
         "--reporter=json", f"--outputFile.json={places}", "--includeTaskLocation", "--retry=0",
         "--allowOnly=false", "--dangerouslyIgnoreUnhandledErrors=false", "--coverage.ignoreClassMethods=-", "--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json-summary",
         f"--coverage.reportsDirectory={out}", "--coverage.clean=false", "--coverage.reportOnFailure",
-        "--coverage.include=src/**"], folder)
+        "--coverage.include=src/**"], folder, out=out)
     errors += [f"{p}: onUnhandledError can hide an error" for p in files if SETTINGS.fullmatch(p)
                and "onUnhandledError" in (folder / p).read_text(encoding="utf-8")]
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}

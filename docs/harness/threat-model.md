@@ -86,8 +86,14 @@ With `isolation: none` on `main`, the agent runs in the owner's account instead,
 | E34 | The reviewer is a new session in a new container, without a tool that runs code, so that the change cannot write its verdict. Its verdict counts only together with a test that ended the way it needs; otherwise it sees the result and decides again. That test is out of reach of the change's files. It gets no pull request text, commit message or ticked box of the author. Comments and other files in the change it does see | `test_acceptance.Acceptance.test_criteria_come_from_main_and_the_author_is_not_heard`, `test_isolation.RealContainer.test_the_real_claude_reviews_without_running_anything`, `test_acceptance.Acceptance.test_the_verdict_comes_after_the_result_and_for_the_same_test`, `test_acceptance.Acceptance.test_the_change_cannot_rewrite_the_test_that_judges_it` |
 | E35 | A result counts only for its exact commit, `main` and criteria. A rejection also counts for every later commit with the same files, and the next reviewer is told of it | `test_acceptance.Acceptance.test_everything_it_was_judged_by_is_part_of_the_result`, `test_acceptance.Acceptance.test_a_rejection_stays_until_the_files_change`, `test_acceptance.Acceptance.test_the_next_reviewer_is_told_what_the_last_one_found`, `test_acceptance.Acceptance.test_a_new_commit_needs_a_new_review`, `test_acceptance.Acceptance.test_a_new_base_needs_a_new_review`, `test_acceptance.Acceptance.test_an_edited_criterion_needs_a_new_review` |
 | E36 | A review that failed, is missing, incomplete, unreadable or late merges nothing, and neither does a milestone's test that also passes without the change. With `acceptance: tests` the owner's tests take the place of the review, and without one for the milestone the owner decides. Only `acceptance: off` on `main` merges with neither, and the log says so each time | `test_acceptance.Acceptance.test_a_missing_or_unreadable_review_merges_nothing`, `test_acceptance.Acceptance.test_an_incomplete_review_merges_nothing`, `test_acceptance.Acceptance.test_a_failed_review_or_a_test_that_proves_nothing_merges_nothing`, `test_acceptance.Acceptance.test_a_late_review_merges_nothing`, `test_acceptance.Acceptance.test_a_late_test_merges_nothing`, `test_acceptance.Acceptance.test_without_a_container_there_is_no_review_and_no_merge`, `test_acceptance.Acceptance.test_off_is_the_owners_choice_and_is_said` |
+| E37 | The autopilot merges only on a run of `main`'s own `gate.yml` that names this commit and this `main`. GitHub writes both into the name of the run, and no job can change it. Commit, `main`, workflow, run and harness version go into the log. The `VERIFIED` line in a description is the author's word and decides nothing (was G10) | `test_protection.Merging.test_a_run_that_belongs_to_something_else`, `test_protection.Merging.test_an_older_gate_on_main`, `test_protection.Merging.test_a_merge_rests_on_a_run_that_is_written_down` |
+| E38 | Before each merge it reads the rules that are active on `main`. When one is missing, weaker than `.harness/ruleset.json`, open to a bypass by its login, or unreadable, nothing merges (was G13) | `test_protection.Merging.test_rules_that_are_weaker_or_unreadable_stop_every_merge`, `test_protection.Merging.test_main_without_a_rule`, `test_protection.Merging.test_a_login_that_may_bypass_the_rules`, `test_protection.Merging.test_a_private_repository_on_the_free_plan` |
+| E39 | `/new-project` calls `main` protected only after reading the active rules back (was G12) | `test_protection.NewProject.test_protection_is_not_believed_by_its_name`, `test_protection.NewProject.test_new_rules_are_read_back` |
+| E40 | In CI, code of the project cannot become administrator, see or stop the gate, or change anything outside the folder of its module: not the gate, its tools, its results or `.git`. It also cannot hide a vulnerable package from the scanner, or use a nested repository to start a program outside. When this protection cannot be set up, nothing runs and the gate is red. What the code says about itself is still its own word: decision 5 (was G14) | `test_sandbox.RealSandbox.test_it_cannot_become_administrator`, `test_sandbox.RealSandbox.test_it_sees_no_other_process`, `test_sandbox.RealSandbox.test_it_cannot_change_what_judges_it`, `test_sandbox.RealSandbox.test_it_cannot_undo_the_box`, `test_sandbox.RealSandbox.test_a_nested_repository_starts_nothing_outside`, `test_sandbox.Rules.test_the_scanner_reads_the_files_as_they_were`, `test_sandbox.Rules.test_the_scanner_takes_no_settings_from_code_of_the_project`, `test_sandbox.Rules.test_when_it_cannot_start_the_command_does_not_run`, `test_gate.RealPython.test_all_outcomes` |
+| E41 | In a public repository, GitHub signs which workflow, tag and commit the released files come from. The draft is created only when each file passes that check, and `release.py verify` repeats it for a download (was G15) | `test_release.ReleaseWorkflow.test_the_draft_script`, `test_release.Downloads.test_an_exchanged_file_is_detected` |
+| E42 | No cache is shared between runs of the gate or a release | `test_sandbox.Rules.test_no_run_leaves_a_cache_for_another` |
 
-E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere.
+E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere. Those in `RealSandbox` need `HARNESS_E2E=sandbox` and a Linux machine that may be thrown away.
 
 ### What is left with a container
 - **What the agent can read, it can send** to a listed registry or put into a model request. It can read the project, so keep secrets out of the project.
@@ -114,12 +120,7 @@ Each test passes **while the gap exists**. The milestone that closes it turns th
 
 | | Gap | Closed by | Shown by |
 |---|---|---|---|
-| G10 | The `VERIFIED` line in a pull request names a commit that nobody compares. CI's own run is what counts | M05 | `test_security_baseline.KnownGaps.test_evidence_in_a_pull_request_is_bound_to_nothing` |
 | G11 | A pull request that replaces `gate.yml` runs its own version. A job with the right name satisfies GitHub's merge button. The autopilot does not merge it (E2), but by then it has run: see G21 | M05, partly: GitHub's remedy needs an organization (decision 8) | `test_security_baseline.KnownGaps.test_the_required_check_is_only_a_name` |
-| G12 | `/new-project` believes a ruleset by its name, even when it is switched off | M05 | `test_security_baseline.KnownGaps.test_protection_is_believed_by_its_name` |
-| G13 | The autopilot merges without checking that `main` is protected | M05 | `test_security_baseline.KnownGaps.test_the_autopilot_merges_without_looking_at_the_protection` |
-| G14 | Code of the project runs on the same CI machine, as the same user, as the gate that judges it, and could print a false result | M05 | **no test**: read in `gate.yml`, job `stack` |
-| G15 | A release has checksums, but nothing that proves which workflow built it | M05 | **no test**: read in `release.yml` |
 | G16 | Only the newest 100 open pull requests are seen, so finished work can be started again | M06 | `test_security_baseline.KnownGaps.test_the_101st_open_pull_request_is_invisible` |
 | G17 | Also cut off: 50 gate runs for a commit, 200 merged pull requests, 30 pull requests for a branch | M06 | **no test**: read in `autopilot.py` |
 | G18 | Calls to `git` and `gh` have no time limit, and failures are repeated every two minutes without slowing down | M06 | **no test**: read in `autopilot.py`, `run` and `tick` |
@@ -127,7 +128,7 @@ Each test passes **while the gap exists**. The milestone that closes it turns th
 | G22 | Work continues on a `main` that no gate run has judged | M06 | `test_security_baseline.KnownGaps.test_a_main_that_was_never_judged_is_built_upon` |
 
 ## The six findings of the assignment
-As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, and M03 G6 and G7.
+As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, M03 G6 and G7, and M05 G10 and G12 to G15.
 
 | Finding | Result | Gaps |
 |---|---|---|
@@ -160,7 +161,11 @@ Mounted: one Docker volume for each task, with its clone and Claude's session, s
 
 **4. Login for the model (M02).** The proxy adds the login, so the container never holds it. Claude Code's documentation describes this way for gateways [6]. Requests that would make Anthropic open an address are refused, because that would be a way out.
 
-**5. Project code can lie about its own tests (G14).** On GitHub's machines it may become administrator, so nothing on the same machine is safe from it. M05 has to judge on a machine where that code never ran, or say openly that this is left.
+**5. Project code in CI (M05).** On GitHub's machines every process may become administrator. Each command that can run code of the project therefore runs in a closed box (`.harness/sandbox.py`): same user, but no administrator rights, no groups, a process list of its own, and everything read-only except its module, its reports, and a copy of the home and temporary folders that the gate never reads. The scanner for vulnerable packages runs outside, on a copy of the files from before any of that code ran. Secrets are searched on another machine. **Left over, and accepted with this version:**
+- **Tests report about themselves.** The code under test runs in the same process as pytest, Vitest, JUnit or Rust's test program, so code that sets out to deceive can still write a false report and end with success. The same goes for a build script and the linters and coverage that run after it in the same module. Judging on another machine would not help: the report would still come from that code. What helps is a test by somebody else (decision 7) and reading the change.
+- **In Java, packages can lie about packages.** The scanner needs the descriptions that Maven downloaded, so a build plugin or `mvnw` could change those. Only these descriptions are taken over, no settings. The tests cannot: they run later.
+- **It can use the network,** as it can on your machine. There is no login in that job to steal.
+- **Docker is out of reach,** because it is as good as administrator. A project whose tests start containers fails in CI.
 
 **6. No silent way back.** Without a working container the autopilot stops and says why. The old way needs `isolation: none` in `harness.yaml` on `main`, which only the owner can merge.
 
@@ -174,6 +179,16 @@ Mounted: one Docker volume for each task, with its clone and Claude's session, s
 
 **8. A required workflow that lives outside the repository** would close G11 on GitHub itself. GitHub offers it only at organization or enterprise level [5], so a personal account cannot use it. There, the autopilot is the one that checks.
 
+**9. What depends on GitHub's plan (M05).**
+
+| | Public repository, any plan | Private, Free | Private, Pro or Team | Organization with Enterprise |
+|---|---|---|---|---|
+| Rules on `main` | yes | **no**: the autopilot does not merge | yes | yes |
+| Signed releases | yes | **no**: the notes say so | **no**: the notes say so | with Enterprise Cloud, but `release.yml` skips it for private repositories |
+| A required workflow outside the repository | **no** | **no** | **no** | yes, not set up by the harness |
+
+**10. From pull request to release (M05).** The pull request's text and code are not trusted. `main`'s gate judges them, in jobs that may only read and hold no login. A job passes on nothing but success or failure. The autopilot then compares the run with the commit and `main`, reads the rules, asks for the independent review, and merges exactly that commit. A release starts from a tag on `main` whose gate passed, and runs the gate again. Build, smoke test and packing are separate machines, and only the list of checksums ties them together. The two jobs with more rights run nothing of the project. **Left over:** the smoke test's record comes from a machine where the product ran, so a product that sets out to deceive can also falsify that.
+
 ## Sources
 Read on 2026-12-30.
 1. https://code.claude.com/docs/en/sandbox-environments
@@ -183,4 +198,4 @@ Read on 2026-12-30.
 5. https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
 6. https://code.claude.com/docs/en/llm-gateway-protocol and https://code.claude.com/docs/en/agent-sdk/secure-deployment (read on 2026-12-31)
 
-**Not verified:** G21 on the real GitHub (the test uses a stand-in, the rest follows from GitHub's documentation), the live ruleset of any repository (reading it is blocked for the agent by `hook.py`), the container with the real model service (the tests use a stand-in for Anthropic), the autopilot's token on the real GitHub, and the tag rules. The first run with the owner's two logins will show the last three.
+**Not verified:** G21 on the real GitHub (the test uses a stand-in, the rest follows from GitHub's documentation), the live rules of any repository (reading them is blocked for the agent by `hook.py`; the owner can run `python3 .harness/protection.py OWNER/REPO`), whether GitHub tells the autopilot's token that it may not bypass them, the signing of a real release, whether GitHub names the newest `main` in a run right after "Update branch" (if not, the pull request waits for the owner), the container with the real model service (the tests use a stand-in for Anthropic), the autopilot's token on the real GitHub, and the tag rules. The first run with the owner's two logins will show the last three.

@@ -7,7 +7,8 @@ import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from common import (HARNESS, Run, blank, check_dependencies, closing, fingerprint, judge_coverage, judge_tests, line_at, never_ran,
+import sandbox
+from common import (HARNESS, Run, blank, check_dependencies, closing, judge_coverage, judge_tests, line_at, never_ran,
                     owned_files, read_junit, rewritten, scanner)
 
 EXTENSIONS = (".java",)
@@ -24,6 +25,24 @@ SPOTBUGS_SETTINGS = {"effort": {"max"}, "threshold": {"low", "medium", "default"
 TOKEN = re.compile(r'"""(?:\\.|.)*?"""|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\'|//[^\n]*|/\*.*?\*/', re.S)
 TESTS = {"Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate"}
 ANNOTATIONS = r"(?:@(?!interface\b)[\w.]+(?:\s*\((?:[^()]|\([^()]*\))*\))?\s*|public\s+)*"
+
+
+SCAN = ["fs", "--skip-dirs", "**/target"]
+# Builds, and hands out the descriptions of all packages that this needed.
+COLLECT = """"$0" "$@" || exit 1
+cd ~/.m2/repository || { echo "Maven must keep its packages in ~/.m2/repository, or they cannot be scanned"; exit 1; }
+find . -name '*.pom' -type f -exec cp --parents -t "$KEEP" {} +"""
+
+
+def descriptions(handed: Path, home: Path) -> None:
+    """Copy only plain package descriptions into a home folder that code of the project never could write to. The scanner takes
+    settings from its home folder, and some of them name programs that it starts."""
+    for folder, _, names in os.walk(handed):  # does not follow links
+        for path in (Path(folder) / n for n in names if n.endswith(".pom")):
+            if path.is_file() and not path.is_symlink():
+                target = home / ".m2" / "repository" / path.relative_to(handed)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
 
 
 def layout(path: str, shown: str) -> list:
@@ -171,7 +190,7 @@ def check_bug_settings(run: Run, label: str, folder: Path, maven: str, paths: li
             for word in re.findall(r"(?:spotbugs|jacoco)\.[\w.]+", path.read_text(encoding="utf-8")) if path.is_file() else []:
                 errors.append(f"{path.relative_to(run.root).as_posix()}: {word} may not be set")
     out = run.fresh_dir(f"{label} settings") / "pom.xml"
-    failed = run.command(f"{label} settings", [maven, "-B", "-ntp", f"{HELP}:effective-pom", f"-Doutput={out}"], folder)
+    failed = run.command(f"{label} settings", [maven, "-B", "-ntp", f"{HELP}:effective-pom", f"-Doutput={out}"], folder, out=out.parent)
     if failed or not out.exists():
         return errors + (failed or ["Maven did not show its settings"])
     root = ET.fromstring(re.sub(r"\sxmlns=\"[^\"]*\"", "", out.read_text(encoding="utf-8")))
@@ -204,7 +223,16 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     own_jacoco = "jacoco-maven-plugin" in (folder / "pom.xml").read_text(encoding="utf-8")
     goals = ["clean", "verify"] if own_jacoco else [
         "clean", f"{JACOCO}:prepare-agent", "verify", f"{JACOCO}:report"]
-    before = fingerprint(run.root)
+    before = run.before
+    if sandbox.wanted():
+        # Before the tests can run: what Maven downloads stays in the box, and the scanner needs the descriptions of the packages.
+        handed, home = run.fresh_dir(f"{label} handed out"), run.fresh_dir(f"{label} home")
+        errors = run.command(f"{label} packages", ["bash", "-c", COLLECT, maven, "-B", "-ntp", "package", "-DskipTests"], folder, {"KEEP": str(handed)}, handed)
+        if errors:
+            run.record(f"{label}: vulnerable dependencies", errors)
+        else:
+            descriptions(handed, home)
+            check_dependencies(run, label, SCAN + [str(folder)], False, home)
     errors = run.command(f"{label} build", [maven, "-B", "-ntp", *goals], folder)
 
     prefix = "" if name == "." else name + "/"
@@ -256,4 +284,5 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
             "-Dspotbugs.skip=false"],
             folder), "SpotBugs")
     # After the build, so Maven has already resolved every version. A project may have no runtime dependencies.
-    check_dependencies(run, label, ["fs", "--skip-dirs", "**/target", str(folder)], False)
+    if not sandbox.wanted():
+        check_dependencies(run, label, SCAN + [str(folder)], False)

@@ -18,9 +18,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        profile: [python, java, javascript, rust, isolation]
+        profile: [python, java, javascript, rust, isolation, sandbox]
     env:
       HARNESS_E2E: ${{ matrix.profile }}
+      HARNESS_SANDBOX: ${{ matrix.profile != 'isolation' && 'on' || '' }} # as in gate.yml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,7 +38,8 @@ jobs:
         if: ${{ matrix.profile == 'javascript' }}
         with:
           node-version: "24"
+          package-manager-cache: false
       - name: Install pinned tools
-        if: ${{ matrix.profile != 'isolation' }} # the container brings its own
+        if: ${{ matrix.profile != 'isolation' && matrix.profile != 'sandbox' }} # these need none
         run: .harness/install-tools.sh guards && .harness/install-tools.sh "$HARNESS_E2E"
       - run: python3 -m unittest discover -s .harness/tests -k Real -v

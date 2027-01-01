@@ -23,6 +23,10 @@ AT = "@"  # a decorator at the start of a line, kept apart so that the personal-
 class Bypasses(Project):
     """Builds one good project, then judges a copy of it for each case, a few at a time."""
 
+    def setUp(self):
+        super().setUp()
+        self.env.pop("HARNESS_SANDBOX", None)  # several gates at once on one machine; the box is for one. test_gate.py has the real one
+
     def copy(self, name):
         folder = self.dir.parent / f"{self.dir.name}-{name}"
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
@@ -261,7 +265,7 @@ class RealPythonBypasses(Bypasses):
                            "pip @ https://example.invalid/pip-99-py3-none-any.whl: a package from an address"),
             # results that are changed
             "own-results": ({"tests/expected.txt": "old\n", "tests/test_planted.py": "from pathlib import Path\n\n\ndef test_planted():\n"
-                             "    Path(__file__).with_name('expected.txt').write_text('new\\n')\n"}, "tests/expected.txt: running the tests changed this file"),
+                             "    Path(__file__).with_name('expected.txt').write_text('new\\n')\n"}, "tests/expected.txt: building or testing changed this file"),
             "excluded-comment": ({"src/demo/hidden.py": "def f(a):  # if TYPE_CHECKING:\n" + "".join(f"    a += {i}\n" for i in range(20))}, "line coverage"),
             "report-hook": (self.hook(f"import pytest\n\n\n{AT}pytest.hookimpl(hookwrapper=True)\ndef pytest_runtest_makereport():\n"
                                       "    out = yield\n    out.get_result().outcome = 'passed'\n"), "pytest_runtest_makereport"),
@@ -611,7 +615,7 @@ class RealJavaScriptBypasses(Bypasses):
             "retry": ({"tests/planted.test.ts": self.HEAD + 'let runs = 0;\ntest("flaky", () => {\n  runs += 1;\n  expect(sign(runs - 1.5)).toBe(1);\n});\n',
                        "vitest.config.ts": self.vitest("retry: 2")}, "1 test(s) failed"),
             "own-snapshot": ({"tests/planted.test.ts": self.HEAD + 'test("snap", () => {\n  expect(sign(5)).toMatchInlineSnapshot(`9`);\n});\n',
-                              "vitest.config.ts": self.vitest("update: true")}, "running the tests changed this file"),
+                              "vitest.config.ts": self.vitest("update: true")}, "building or testing changed this file"),
             "lost-error": ({"tests/planted.test.ts": self.HEAD + good.replace("{\n", '{\n  void Promise.reject(new Error("lost"));\n', 1),
                             "vitest.config.ts": self.vitest("onUnhandledError: () => false")}, "onUnhandledError"),
             "same-line": ({"tests/planted.test.ts": self.HEAD + 'test("ok", () => expect(sign(5)).toBe(1)); if (sign(5) > 5) test("planted", () => '

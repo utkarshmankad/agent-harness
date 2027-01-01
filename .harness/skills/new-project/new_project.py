@@ -23,10 +23,11 @@ HARNESS_REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(HARNESS_REPO / ".harness"))
 import agent_plugins  # noqa: E402
 import gate  # noqa: E402
+import protection  # noqa: E402
 
 # Belongs to the template itself, not to projects made from it.
 LEFT_OUT = (".harness/skills/", ".harness/tests/test_new_project.py", ".harness/tests/test_autopilot.py",
-            ".harness/tests/test_security_baseline.py", ".harness/tests/test_isolation.py", ".harness/tests/test_journal.py", ".harness/tests/test_acceptance.py", ".harness/ruleset-tags.json", "docs/harness/", ".github/workflows/harness-e2e.yml",
+            ".harness/tests/test_security_baseline.py", ".harness/tests/test_isolation.py", ".harness/tests/test_journal.py", ".harness/tests/test_acceptance.py", ".harness/tests/test_protection.py", ".harness/ruleset-tags.json", "docs/harness/", ".github/workflows/harness-e2e.yml",
             "README.md", "CHANGELOG.md", "smoke-test.sh")
 README = """# {name}
 
@@ -217,15 +218,19 @@ def publish(folder: Path, visibility: str) -> None:
 
 
 def protect(folder: Path, repo: str) -> str:
-    present = run(["gh", "api", f"repos/{repo}/rulesets", "--jq", ".[].name"], folder, check=False)
-    if present.returncode == 0 and "main: harness gate" in present.stdout.splitlines():
-        return "protected: a pull request and a green gate are required"
-    done = run(["gh", "api", "-X", "POST", f"repos/{repo}/rulesets", "--input", ".harness/ruleset.json"], folder, check=False)
-    if done.returncode == 0:
-        return "protected: a pull request and a green gate are required"
-    if "Upgrade to GitHub Pro" in done.stdout + done.stderr:
-        return "NOT protected: GitHub's free plan protects only public repositories"
-    return "NOT protected: " + ((done.stderr or done.stdout).strip().splitlines() or ["unknown error"])[-1]
+    """Make the rules of main, or find them. What counts is what GitHub says is active afterwards, not a name."""
+    names = run(["gh", "api", f"repos/{repo}/rulesets", "--jq", ".[].name"], folder, check=False)
+    if names.returncode or "main: harness gate" not in names.stdout.splitlines():
+        done = run(["gh", "api", "-X", "POST", f"repos/{repo}/rulesets", "--input", ".harness/ruleset.json"], folder, check=False)
+        if "Upgrade to GitHub Pro" in done.stdout + done.stderr:
+            return "NOT protected: GitHub's free plan protects only public repositories"
+        if done.returncode:
+            return "NOT protected: " + ((done.stderr or done.stdout).strip().splitlines() or ["unknown error"])[-1]
+    try:
+        missing = protection.weaknesses(repo)
+    except protection.Unreachable as exc:
+        missing = [str(exc)]
+    return "NOT protected: " + "; ".join(missing) if missing else "protected: a pull request and a green gate are required"
 
 
 def main(argv: list) -> int:

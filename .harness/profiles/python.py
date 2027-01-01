@@ -8,7 +8,7 @@ import re
 import sys
 from pathlib import Path
 
-from common import (HARNESS, Run, check_dependencies, fingerprint, git, judge_coverage, judge_tests, never_ran, owned_files, read_junit,
+from common import (HARNESS, Run, check_dependencies, git, judge_coverage, judge_tests, never_ran, owned_files, read_junit,
                     rewritten)
 
 EXTENSIONS = (".py",)
@@ -270,7 +270,7 @@ def prepare(run: Run, label: str, folder: Path, lock: Path) -> tuple:
     if not errors:
         own, errors = install(run, label, folder, python, locked, lock)
     if not errors:
-        stamp.write_text(json.dumps({"files": wanted, "own": sorted(own)}), encoding="utf-8")
+        run.remember(stamp, json.dumps({"files": wanted, "own": sorted(own)}))
     return python, locked, errors
 
 
@@ -285,7 +285,7 @@ def lint(run: Run, label: str, folder: Path, python: Path, files: list) -> list:
         report = out / f"{name}.json"
         failed = run.command(f"{label} lint {name}", [
             *ruff, *more, "--ignore-noqa", "--no-respect-gitignore", "--exit-zero", "--output-format", "json",
-            "--output-file", str(report), *files], folder)
+            "--output-file", str(report), *files], folder, out=out)
         if failed or not report.exists():
             errors += failed or [f"Ruff wrote no {name} report"]
             continue
@@ -328,11 +328,11 @@ def check(run: Run, name: str, folder: Path, cfg: dict) -> None:
     out = run.fresh_dir(f"{label} reports")
     junit, cover = out / "junit.xml", out / "coverage.json"
     plugins = os.pathsep.join(p for p in (str(HARNESS / "plugins"), os.environ.get("PYTHONPATH")) if p)
-    before = fingerprint(run.root)
+    before = run.before
     errors = run.command(f"{label} tests", [
         str(python), "-m", "pytest", "tests", "-q", "-p", "harness_pytest", f"--junitxml={junit}", "--cov=src", "--cov-branch",
         f"--cov-config={HARNESS / 'profiles' / 'python.coveragerc'}", f"--cov-report=json:{cover}", "--cov-fail-under=0"], folder,
-        {"PYTHONPATH": plugins, "HARNESS_PYTEST": str(out)})
+        {"PYTHONPATH": plugins, "HARNESS_PYTEST": str(out)}, out)
     totals = read_junit([junit]) if junit.exists() else {"run": 0, "failed": 0, "skipped": 0}
     missing = judge_ran(folder, files, sorted(out.glob("ran-*.json")))
     run.record(f"{label}: tests", judge_tests(totals, cfg["tier"]) + missing + rewritten(run.root, before) + errors, f"{totals['run']} ran")

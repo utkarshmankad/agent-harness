@@ -49,7 +49,9 @@ What is not supported is refused, not left out:
 
 The run refuses a tag that is not `v` and three numbers, is not on `main`, whose gate did not pass, that differs from the project's version, or that has no section in `CHANGELOG.md`. Then nothing is created. If the cause was temporary, run it again on GitHub. Otherwise fix it in a pull request and use the next version.
 
-To check a downloaded file, put it beside `SHA256SUMS` and run `shasum -a 256 --check --ignore-missing SHA256SUMS`.
+To check a whole downloaded release: `python3 .harness/release.py verify v1.2.3 FOLDER`. It refuses files that are missing, changed, or not made by `release.yml` from that tag. Your users can run `gh attestation verify FILE --repo OWNER/REPO`.
+
+GitHub signs only in public repositories, or with Enterprise Cloud. In a private one the notes say that nothing is signed, and `verify` refuses. Then only the checksums are left: put the file beside `SHA256SUMS` and run `shasum -a 256 --check --ignore-missing SHA256SUMS`. They show damage, not who made the file.
 
 ## Roll back
 

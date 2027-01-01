@@ -2,6 +2,21 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.3.0
+
+- **The autopilot merges only when `main` is really protected.** It reads the active rules before every merge. Missing, weaker or unreadable rules, or a login that may bypass them: the pull request waits for you. `python3 .harness/protection.py OWNER/REPO` shows you the same.
+- **A gate run counts only for its commit and its `main`.** GitHub writes both into the name of the run, and the log keeps them.
+- **In CI, code of the project is shut off from the gate.** It cannot become administrator, use Docker, stop the gate, or write outside its own module.
+- **Releases of public repositories are signed by GitHub,** and `release.py verify v1.2.3 FOLDER` detects an exchanged file.
+- **No caches between CI runs.** Java builds download their packages each time, and build once more for the package scan.
+- `/new-project` reads the rules back instead of believing their name.
+
+**Before you update:**
+- On GitHub's free plan, a private repository has no rules for `main`, so the autopilot no longer merges there. Make it public, upgrade the plan, or merge by hand.
+- To let the autopilot merge, the project's own `gate.yml` must have this version. Copy it together with `.harness/`.
+- Tests that start Docker containers, use `sudo` or write outside the folder of their module fail in CI.
+- Git submodules are refused, everywhere. Nothing in them was ever checked.
+
 ## 3.2.0
 
 - **A second session checks every change before the autopilot merges it.** It judges by the milestone, the constitution and the design on `main`, does not see what the author says about the work, and has to write a test. The autopilot runs that test itself: it must pass with the change and, for a milestone, fail without it.

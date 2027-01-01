@@ -7,10 +7,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
+sys.path.insert(0, str(HARNESS))
+import sandbox  # noqa: E402
 # Scripts for the harness and for agents. They are not part of the product, and only a harness/* branch may change them.
 NOT_PRODUCT = (".harness/", ".claude/", ".codex/", ".agents/")
 
@@ -117,6 +121,8 @@ class Run:
         self.checks: list = []
         self.logs = root / ".harness" / "results"
         self.logs.mkdir(parents=True, exist_ok=True)
+        self.before: dict = {}  # the project's files before any of its code ran
+        self.clean = root  # where the scanner reads them: in CI a copy, because code of the project could hide something from it
         self.output = ""  # of the last command, not redacted: for reading results, never for printing
 
     def record(self, name: str, errors: list, note: str = "", warnings: list | None = None) -> bool:
@@ -142,13 +148,34 @@ class Run:
         out.mkdir(parents=True)
         return out
 
-    def command(self, label: str, argv: list, cwd: Path, env: dict | None = None) -> list:
-        """Run a command, keep a redacted log, return errors."""
-        log = self.log_path(label)
+    def begin(self) -> None:
+        """Before any code of the project runs."""
+        self.before = fingerprint(self.root)
+        if sandbox.wanted():
+            # Outside the project: a test tool would run the tests in the copy as well.
+            self.clean = Path(tempfile.mkdtemp(prefix="harness-clean-", dir=os.environ["RUNNER_TEMP"])).resolve()
+            for path in self.before:
+                (self.clean / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(self.root / path, self.clean / path)
+
+    def remember(self, place: Path, text: str) -> None:
+        """A note in a folder of the project, so that the next ./verify is quicker. Not in CI: code of the project ran there before,
+        and a link in its place would make the gate write to wherever that points."""
+        if not sandbox.wanted():
+            place.write_text(text, encoding="utf-8")
+
+    def command(self, label: str, argv: list, cwd: Path, env: dict | None = None, out: Path | None = None, ours: bool = False) -> list:
+        """Run a command, keep a redacted log, return errors.
+
+        In CI it is shut off from the gate (sandbox.py), unless it is 'ours': a tool of the gate that runs nothing of the project.
+        'out' is the folder where it may leave reports for the gate."""
+        log, env, given = self.log_path(label), {**os.environ, **(env or {})}, {"stdin": subprocess.DEVNULL}
         try:
-            done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, env={**os.environ, **(env or {})},
-                                  text=True, errors="replace")
+            start = argv
+            if sandbox.wanted() and not ours:
+                start, order = sandbox.wrap(argv, cwd, env, self.root, cwd, out, HARNESS)
+                given = {"input": order}
+            done = subprocess.run(start, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, errors="replace", **given)
         except OSError as exc:
             self.output = ""
             return [f"could not run {argv[0]}: {exc.strerror}"]
@@ -172,22 +199,29 @@ def scanner(name: str) -> tuple:
     return None, [], f"{name} not installed here; CI runs it"
 
 
-def check_dependencies(run: Run, label: str, scan: list, must_find: bool) -> None:
-    """Fail on HIGH or CRITICAL vulnerabilities that have a fix. Show the others as warnings."""
+def check_dependencies(run: Run, label: str, scan: list, must_find: bool, home: Path | None = None) -> None:
+    """Fail on HIGH or CRITICAL vulnerabilities that have a fix. Show the others as warnings.
+
+    'scan' ends with the folder. 'home' is a home folder with what Maven downloaded, when it is not the real one."""
     tool, errors, note = scanner("trivy")
     name = f"{label}: vulnerable dependencies"
     if not tool:
         run.record(name, errors, note)
         return
+    place = Path(scan[-1])
+    if run.logs not in place.parents:
+        place = run.clean / place.relative_to(run.root)
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "trivy"
     out = run.logs / (re.sub(r"\W+", "-", label).strip("-") + "-trivy.json")
     out.unlink(missing_ok=True)
     # Name every settings file ourselves. Otherwise trivy also reads trivy.yaml and .trivyignore from the project,
     # which any pull request could add.
-    ignore = run.root / ".trivyignore.yaml"
+    ignore = run.clean / ".trivyignore.yaml"
     errors = run.command(f"{label} trivy", [
         tool, scan[0], "--config", str(HARNESS / "trivy.yaml"),
         "--ignorefile", str(ignore) if ignore.is_file() else "", "--scanners", "vuln", "--list-all-pkgs",
-        "--format", "json", "--output", str(out), *scan[1:]], run.root)
+        "--format", "json", "--output", str(out), *scan[1:-1], str(place)], run.root,
+        {"HOME": str(home), "TRIVY_CACHE_DIR": os.environ.get("TRIVY_CACHE_DIR") or str(cache)} if home else None, ours=True)
     if errors or not out.exists():
         run.record(name, errors or ["the scanner wrote no report"])
         return
@@ -230,7 +264,7 @@ def fingerprint(root: Path) -> dict:
 def rewritten(root: Path, before: dict) -> list:
     """Tests that update their own expected results always pass."""
     after = fingerprint(root)
-    return [f"{path}: running the tests changed this file; they may not update what they expect"
+    return [f"{path}: building or testing changed this file; tests may not update what they expect"
             for path in sorted(before) if after.get(path) != before[path]]
 
 

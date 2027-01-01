@@ -49,6 +49,7 @@ import common  # noqa: E402
 import gate  # noqa: E402
 import isolation  # noqa: E402
 import journal  # noqa: E402
+import protection  # noqa: E402
 
 HOME = Path(os.environ.get("HARNESS_AUTOPILOT_HOME", "~/.local/state/agent-harness")).expanduser()
 AGENTS = Path("~/Library/LaunchAgents").expanduser()
@@ -405,10 +406,26 @@ class Autopilot:
                 and (number is None or any(p["number"] == number and p["base"]["ref"] == "main" for p in r["pull_requests"]))]
         if not runs:
             return "pending", None
-        newest = max(runs, key=lambda r: r["run_number"])
+        newest = self.newest_run = max(runs, key=lambda r: r["run_number"])
         if newest["status"] != "completed":
             return "pending", newest["id"]
         return {"success": "passed", "cancelled": "cancelled"}.get(newest["conclusion"], "failed"), newest["id"]
+
+    def unproven(self, number: int, sha: str) -> str:
+        """Why the newest gate run does not prove that main's own gate judged exactly this commit on exactly this main.
+        Empty when it does. Everything it looks at comes from GitHub or from main, nothing from a job."""
+        base, found = self.git("rev-parse", "origin/main"), self.newest_run
+        if protection.RUN_NAME not in self.show(base, protection.GATE).splitlines():
+            return f"{protection.GATE} on main is older than this autopilot, so its runs do not say which main they judged. Update the harness of the project"
+        if self.git("rev-parse", f"{base}:.github") != self.git("rev-parse", f"{sha}:.github", check=False):
+            return "its workflows are not those of main"
+        for what, have, want in (("workflow", found.get("path"), protection.GATE), ("commits", found.get("display_title"), f"PR {number} {sha} into {base}"),
+                                 ("commit", found.get("head_sha"), sha), ("borrowed workflows", found.get("referenced_workflows"), [])):
+            if have != want:
+                return f"the gate run does not belong to this commit on this main: {what} {have!r}, not {want!r}. Push to it again, or merge it yourself"
+        self.log(f"PR #{number}: evidence: run {found['id']} of {protection.GATE}, try {found.get('run_attempt')}, commit {sha}, main {base}, "
+                 f"harness {self.show(base, '.harness/VERSION').strip() or 'unknown'}")
+        return ""
 
     def pull_requests(self, auto_merge: bool) -> bool | None:
         """Move open pull requests along. None when there is nothing left to wait for."""
@@ -458,6 +475,17 @@ class Autopilot:
                 if not auto_merge:
                     self.leave_to_owner(number, branch, sha, "the gate is green and auto_merge is off")
                     waiting = True  # the next milestone builds on this one
+                    continue
+                reason = self.unproven(number, sha)
+                if not reason:
+                    try:
+                        weak = protection.weaknesses(self.repo, LOGIN)
+                    except protection.Unreachable as exc:
+                        raise Stop(str(exc)) from exc
+                    reason = weak and "main is not protected as the harness asks, so nothing merges by itself: " + "; ".join(weak)
+                if reason:  # before the review, which costs something
+                    self.leave_to_owner(number, branch, sha, reason)
+                    waiting = True
                     continue
                 if self.config["acceptance"] == "off":
                     self.log(f"PR #{number}: WITHOUT ACCEPTANCE (harness.yaml says acceptance: off): nobody but the author checked what it does")

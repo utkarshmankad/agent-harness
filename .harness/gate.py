@@ -236,7 +236,7 @@ def check_actionlint(run: Run) -> tuple:
     if not tool or not list((run.root / ".github" / "workflows").glob("*.y*ml")):
         return errors, note
     paths = sorted((run.root / ".github" / "workflows").glob("*.y*ml"))
-    return run.command("actionlint", [tool, "-no-color", *map(str, paths)], run.root), ""
+    return run.command("actionlint", [tool, "-no-color", *map(str, paths)], run.root, ours=True), ""
 
 
 def check_secrets(run: Run) -> tuple:
@@ -252,7 +252,7 @@ def check_secrets(run: Run) -> tuple:
         return ["this Git cannot ignore .gitattributes, which can hide a secret; install Git 2.41 or newer"], ""
     return run.command("secrets", [tool, "git", "--redact", "--no-banner", "--ignore-gitleaks-allow",
                                    "--log-opts=--all --full-history --text -m", "."], run.root,
-                       {"GIT_ATTR_SOURCE": empty}), "whole history"
+                       {"GIT_ATTR_SOURCE": empty}, ours=True), "whole history"
 
 
 def check_exceptions(root: Path, today: date) -> list:
@@ -550,11 +550,16 @@ def cmd_verify(root: Path, only: str | None, only_guards: bool) -> int:
         run.record("harness.yaml", [str(exc)])
         return finish(run, {}, scope)
     run.record("harness.yaml", [], f"{cfg['project']}, {cfg['tier']}")
+    nested = [row.split("\t")[1] for row in git(root, "ls-files", "-s", "-z").split("\0") if row.startswith("160000 ")]
+    if nested:  # nothing in it would be checked, and Git obeys the settings inside, which could start a program here
+        run.record("no repository inside the repository", [f"{path}: submodules are not supported; use a package instead" for path in nested])
+        return finish(run, cfg, scope)
     files = repo_files(root)
     if not only:
         guards(run, cfg, files)
     ready = modules_with_code(cfg, files)
     if not only_guards:
+        run.begin()
         for name in [only] if only else cfg["modules"]:
             if name in ready:
                 PROFILES[cfg["modules"][name]].check(run, name, root / name, cfg)
@@ -592,7 +597,7 @@ def finish(run: Run, cfg: dict, scope: str = "") -> int:
         commit = git(run.root, "rev-parse", "HEAD").strip()
     except subprocess.CalledProcessError:
         commit = None
-    result = {"ok": ok, "commit": commit, "uncommitted_changes": bool(git(run.root, "status", "--porcelain").strip()),
+    result = {"ok": ok, "commit": commit, "uncommitted_changes": bool(git(run.root, "status", "--porcelain", "--ignore-submodules=all").strip()),
               "tier": cfg.get("tier"), "scope": scope or "everything", "gate_version": (HARNESS / "VERSION").read_text().strip(),
               "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": run.checks}
     (run.logs / "verify.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

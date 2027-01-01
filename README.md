@@ -171,6 +171,7 @@ Every two minutes it does the first of these that applies:
 - a pull request that could not be reviewed
 - pull requests whose branch was ever aimed at a branch other than `main`
 - a leaked secret, or a question only you can answer
+- every green pull request when `main` is not protected as `.harness/ruleset.json` asks, also on GitHub's free plan in a private repository, or when its gate run does not name this commit and this `main`
 - a task that is not solved after 4 attempts, or a pull request you closed
 
 To hold any other pull request, make it a draft.
@@ -179,14 +180,18 @@ The agent never merges. The autopilot does, and decides from a clone that the ag
 
 ## Releases
 
-Push a tag such as `v1.2.3`. `release.yml` checks it, runs the whole gate again, builds what ships for each module, starts exactly those files on another Linux machine, and creates a **draft** release with checksums and the notes from `CHANGELOG.md`. You publish it by hand; that is the approval. Started by hand, it is a dry run without the draft.
+Push a tag such as `v1.2.3`. `release.yml` checks it, runs the whole gate again, builds what ships for each module, starts exactly those files on another Linux machine, and creates a **draft** release with checksums and the notes from `CHANGELOG.md`. In a public repository, GitHub also signs where the files come from. You publish it by hand; that is the approval. Started by hand, it is a dry run without the draft.
 
 [docs/releasing.md](docs/releasing.md) explains how to cut a release, what each stack ships and how to roll back.
 
 ## Protecting `main`
 
 `/new-project` applies `.harness/ruleset.json`: pull request required, **Harness gate** green, squash only, no force push, no bypass.
-GitHub's free plan allows this only on public repositories. Without it, the rules about merging are only instructions and local hooks.
+GitHub's free plan allows this only on public repositories. Without it, the rules about merging are only instructions and local hooks, and the autopilot does not merge.
+
+`python3 .harness/protection.py OWNER/REPO` tells you what is really active. The autopilot reads the same before every merge.
+
+**In CI, code of the project is shut off from the gate:** it cannot become administrator, use Docker, or write outside its own module. A test that needs one of these fails in CI. It can still lie about its own result; the [threat model](docs/harness/threat-model.md) says what helps.
 
 ## Changing or updating the gate
 
