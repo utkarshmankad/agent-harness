@@ -70,7 +70,7 @@ class Dockerfiles(unittest.TestCase):
     def test_everything_taken_from_elsewhere_has_a_digest(self):
         for text in ("FROM alpine", "from alpine:3.22", "FROM alpine@sha256:" + "a" * 64, f"FROM {PIN}0", "ARG B=x\nFROM $B", "FROM --platform=linux/amd64 alpine AS a",
                      f"FROM {PIN}\nFROM \\\n alpine", f"FROM {PIN}\nF\\\nROM alpine", "  FROM alpine", "\tfrom\talpine",
-                     f"FROM {PIN}\n# a comment does not go on \\\nFROM alpine", f"FROM {PIN}\nRUN --mount=type=bind,fr\"om\"=alpine true", "FROM alpine AS b\nFROM b",
+                     f"FROM {PIN}\n# a comment does not go on \\\nFROM alpine", f"FROM {PIN}\nRUN --mount=type=bind,fr\"om\"=alpine true", f"FROM {PIN}\nRUN --mount=type=bind,from=0,target=/x true", "FROM alpine AS b\nFROM b",
                      f"FROM {PIN}\nCOPY --from=alpine:3 /a /b", f"FROM {PIN}\nCOPY --chown=1 --from=later /a /b\nFROM {PIN} AS later",
                      f"FROM {PIN}\nRUN --mount=type=bind,from=alpine,target=/x true", f"FROM {PIN}\nRUN --mount=type=bind,\"from=alpine\" true",
                      f"FROM {PIN}\nCOPY --from=$X /a /b", ""):
@@ -133,6 +133,22 @@ class Guard(Project):
             self.assertIn(f"services/api/{name}: may not be a link", self.says())
             path.unlink()
             (self.dir / "real").rename(path)
+
+    def test_links_that_lead_nowhere_are_not_overlooked(self):
+        """Here there is nothing to read, but Docker finds the target inside the folder."""
+        shutil.rmtree(self.dir / "services")
+        (self.dir / "services/api").mkdir(parents=True)
+        for path in ("services/api/Dockerfile", "services/api/image-test.sh", "web.dockerfile"):
+            (self.dir / path).symlink_to("/nowhere")
+            self.assertIn(f"{path}: may not be a link", self.says())
+            (self.dir / path).unlink()
+        for link, target in (("services/api", "real"), ("services", "../elsewhere")):
+            shutil.rmtree(self.dir / "services")
+            (self.dir / link).parent.mkdir(exist_ok=True)
+            (self.dir / link).symlink_to(target)
+            self.assertIn(f"{link}: may not be a link", self.says())
+            (self.dir / link).unlink()
+            (self.dir / "services").mkdir(exist_ok=True)
 
     def test_a_pull_request_cannot_switch_the_check_off(self):
         def commit():

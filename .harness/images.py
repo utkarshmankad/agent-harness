@@ -13,7 +13,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from common import HARNESS, NOT_PRODUCT, Run, judge_vulnerabilities, redact, run_script, scanner
+from common import HARNESS, NOT_PRODUCT, Run, git, judge_vulnerabilities, redact, run_script, scanner
 
 ECOSYSTEM = "docker"  # Dependabot's name
 MANIFESTS = r"Dockerfile"  # what Dependabot may change
@@ -77,7 +77,7 @@ def unpinned(raw: bytes) -> list:
             errors.append(f"'{word[:30]}': the gate does not know this instruction, or does not allow it")
             continue
         for image in taken:
-            known = image.lower() in stages or (image == "scratch" if word == "FROM" else image.isdigit())
+            known = image.lower() in stages or (image == "scratch" if word == "FROM" else word == "COPY" and image.isdigit())
             if not known and not PINNED.fullmatch(image):
                 errors.append(f"'{image}' needs its tag and digest, such as alpine:3.22@sha256:...; 'docker buildx imagetools inspect NAME:TAG' shows it")
         if word == "FROM" and len(rest) == 3 and rest[1].upper() == "AS":
@@ -92,13 +92,15 @@ def begun(folder: str, files: list) -> list:
 
 def listed(root: Path, images: dict, files: list, code: tuple) -> list:
     """What can be seen without Docker. 'code' are the endings of source files: dockerfile.py is a program."""
-    errors = []
+    # Docker looks for the target inside the folder, so it may read another file than the gate, or one where the gate sees none.
+    parts = {str(p) for folder in images.values() for need in ("Dockerfile", TEST) for p in [Path(folder, need), *Path(folder, need).parents]}
+    names = [p for p in git(root, "ls-files", "-z", "-c", "-o", "--exclude-standard").split("\0") if DOCKERFILE.search(p)]
+    errors = [f"{p}: may not be a link" for p in sorted({*parts, *names}) if (root / p).is_symlink()]
     for name, folder in images.items():
         place = "" if folder == "." else folder + "/"
         if not begun(folder, files):
             continue
         errors += [f"{place}{need}: missing, but harness.yaml lists the image '{name}'" for need in ("Dockerfile", TEST) if place + need not in files]
-        errors += [f"{place}{name}: may not be a link" for name in begun(folder, files) if (root / place / name).is_symlink()]
         if place + "Dockerfile" in files:
             errors += [f"{place}Dockerfile: {e}" for e in unpinned((root / place / "Dockerfile").read_bytes())]
     known = {os.path.normpath(f"{folder}/Dockerfile") for folder in images.values()}
