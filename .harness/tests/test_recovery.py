@@ -18,6 +18,7 @@ sys.path[:0] = [str(PILOT), str(ROOT / ".harness"), str(ROOT / ".harness/tests")
 import autopilot  # noqa: E402
 import gate  # noqa: E402
 import github  # noqa: E402
+import test_autopilot  # noqa: E402
 import test_isolation  # noqa: E402
 
 DONE = {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + test_isolation.BODY}
@@ -454,3 +455,161 @@ class LateChanges(Recovery):
         self.github(trouble=[{"on": self.LOOK, "times": 1}])
         self.tick()
         self.assertEqual((self.merged(), self.db()["trouble"][0]["times"]), ([1], 0))
+
+
+class Stuck(Recovery):
+    """Nothing may stop it for ever, or cost sessions again and again, without a word to the owner."""
+
+    def again_and_again(self, rounds=3):
+        return "".join(self.tick(again=True) for _ in range(rounds))
+
+    def test_a_lock_that_a_killed_git_left_is_removed(self):
+        self.finished(isDraft=True)
+        self.tick()
+        for name, age in (("refs/remotes/origin/main.lock", autopilot.MAX_CALL + 60), ("index.lock", 0)):
+            lock = self.home / "control/.git" / name
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text("")
+            os.utime(lock, (time.time() - age,) * 2)
+        self.push_main({"c.txt": "1"})
+        self.assertNotIn("will retry", self.tick(again=True))
+        self.assertTrue((self.home / "control/.git/index.lock").exists())  # a git that is still at work may hold it
+
+    def test_a_draft_waits_for_the_owner_without_a_session(self):
+        self.finished(isDraft=True)
+        self.assertEqual(self.again_and_again().count("PR #1 waits for you: it is a draft"), 1)
+        self.assertEqual((self.calls(), self.merged(), self.state["blocked"]), ([], [], None))
+
+    def test_a_pushed_commit_that_skips_runs_waits_for_the_owner_without_a_session(self):
+        """Nobody can take the words out without rewriting what is on GitHub."""
+        self.finished()
+        self.git("switch", "-q", "feat/m01-x")
+        self.git("commit", "-q", "--allow-empty", "-m", "more [skip ci]")
+        self.git("push", "-q", "origin", "feat/m01-x")
+        sha = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        for result in ("success", "failure", "none"):
+            self.github(pulls=[{**self.db()["pulls"][0], "headRefOid": sha}], gate=result)
+            self.set_state(told={})
+            self.assertIn("makes GitHub skip the gate", self.again_and_again())
+            self.assertEqual((self.calls(), self.merged(), self.state["blocked"]), ([], [], None))
+
+    def test_a_limit_without_a_time_gets_growing_pauses(self):
+        self.github(trouble=[{"on": Failures.LIST, "times": 1000, "status": 403, "says": "You have exceeded a secondary rate limit"}])
+        self.set_state(network_errors=5)
+        self.tick()
+        self.assertGreater(self.state["wait_until"] - time.time(), 40 * 60)
+
+    def test_a_missing_gate_is_told_at_once(self):
+        self.github(trouble=[{"on": "gate.yml/runs", "times": 1000, "status": 404, "says": "Not Found"}])
+        self.tick()
+        self.assertIn("GitHub does not know .github/workflows/gate.yml", self.state["blocked"])
+
+    def test_a_merge_that_github_refuses_is_told_at_once(self):
+        self.finished()
+        self.github(trouble=[{"on": "PUT .*/merge$", "times": 1000, "status": 405, "says": "At least 1 approving review is required"}])
+        self.assertEqual(self.again_and_again().count("PR #1 waits for you: GitHub refuses to merge it: "), 1)
+        self.assertEqual((self.calls(), self.state["blocked"]), ([], None))
+
+    def test_a_refusal_that_passes_is_not_told(self):
+        self.finished()
+        self.github(trouble=[{"on": "PUT .*/merge$", "times": 1, "status": 405, "says": "Base branch was modified. Review and try the merge again."}])
+        self.assertNotIn("waits for you", self.again_and_again(2))
+        self.assertEqual(self.merged(), [1])
+
+    def test_a_run_that_never_ends_is_told_once(self):
+        for where in ("main", "gate"):
+            with self.subTest(where):
+                self.fresh()
+                self.finished()
+                self.github(**{"main": "success", "gate": "failure" if where == "main" else "success", where: "pending"}, run_started="2020-01-01T00:00:00Z")
+                if where == "main":
+                    self.github(pulls=[])
+                self.assertEqual(self.again_and_again().count("has not finished for 6 hours"), 1)
+                self.assertEqual((self.calls(), self.merged()), ([], []))
+
+    def test_a_damaged_state_is_told(self):
+        for text in ("", "{", "{}"):
+            (self.home / "state.json").write_text(text)
+            (self.dir / "notified").unlink(missing_ok=True)
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(autopilot, "hourly", lambda: True):
+                self.assertEqual(autopilot.main(["tick", self.home.name]), 1)
+            self.assertIn("state.json cannot be read", (self.dir / "notified").read_text())
+
+    def test_a_run_of_a_deleted_fork_is_ignored(self):
+        self.finished()
+        self.github(run={"head_repository": None})
+        self.tick()
+        self.assertEqual((self.merged(), self.state.get("blocked")), ([], None))
+
+    def test_the_text_of_a_pull_request_does_not_reach_main(self):
+        self.finished(body="Never write [skip ci]." + test_isolation.BODY)
+        self.tick()
+        message = self.db()["pulls"][0]["message"]
+        self.assertEqual(gate.skips_runs(message, ""), [])
+        self.assertEqual(message.splitlines()[0], "feat(m01): x (#1)")
+
+    def test_a_merge_that_github_shows_nowhere_yet_starts_nothing_twice(self):
+        self.finished()
+        self.github(slow=True)
+        self.tick()
+        self.github(pulls=[])  # not even in the list of closed ones
+        self.tick()
+        self.assertEqual(self.calls(), [])
+
+    def test_old_pull_requests_are_not_read_again_every_round(self):
+        self.finished(state="MERGED")
+        mine = self.db()["pulls"][0]
+        self.github(pulls=[{**mine, "number": n, "headRefName": f"fix/other{n}", "headRefOid": "0" * 40} for n in range(1, 352)], main="pending")
+        self.git("push", "-q", "origin", "main:refs/heads/fix/not-merged")
+        asked = []
+        for _ in range(2):
+            before = len(self.asked("pulls?state=closed"))
+            self.tick()
+            asked.append(len(self.asked("pulls?state=closed")) - before)
+        self.assertEqual(asked, [4, 1])
+        self.git("push", "-q", "origin", "main:refs/heads/fix/new")  # it could belong to an old one
+        self.tick()
+        self.assertEqual(len(self.asked("pulls?state=closed")), 9)
+
+
+class Output(unittest.TestCase):
+    def read(self, code):
+        process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+        try:
+            return list(autopilot.lines(process))
+        finally:
+            process.kill()
+            process.wait()
+            process.stdout.close()
+
+    def test_lines_come_whole_and_in_order(self):
+        self.assertEqual(self.read("import sys; sys.stdout.write(''.join(f'{n} é\\n' for n in range(50000)) + 'end')"), [*(f"{n} é\n" for n in range(50000)), "end"])
+
+    def test_a_line_that_is_too_long_comes_in_pieces(self):
+        with mock.patch.object(autopilot, "MAX_LINE", 100_000):
+            found = self.read("print('é' * 120_000); print('next')")
+        self.assertEqual([len(x.encode()) >= 100_000 for x in found[:2]], [True, True])
+        self.assertEqual(found[-1], "next\n")
+        self.assertFalse(found[0].endswith("\n"))
+
+
+class WithoutContainer(test_autopilot.Pilot):
+    """The same for `isolation: none`, where the agent pushes by itself."""
+
+    def test_a_program_that_left_the_group_does_not_hold_up_the_autopilot(self):
+        self.script({"python": "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'], start_new_session=True)",
+                     "says": "BLOCKED: stop here"})
+        begin = time.monotonic()
+        self.tick()
+        self.assertLess(time.monotonic() - begin, 30)
+        self.assertIn("stop here", self.state["blocked"])
+
+    def test_an_old_merged_pull_request_does_not_make_the_work_endless(self):
+        """Main stays red, and each session commits to a branch whose name was merged long ago."""
+        self.pull("fix/deps", {"c.txt": "1"}, state="MERGED")
+        self.github(main="failure")
+        self.script(*[{"branch": "fix/deps", "files": {"d.txt": str(n)}} for n in range(9)])
+        self.tick()
+        self.assertIn("main is red is not solved after 4 attempts", self.state["blocked"])
+        self.assertEqual(len(self.claude), 4)

@@ -170,7 +170,7 @@ Every two minutes it does the first of these that applies:
 
 **Usage limits.** It commits unfinished work locally, remembers the session, and resumes that same session when the limit resets. The same happens after a crash or a restart. If you turned on paid usage credits, Claude may use them before it reaches a limit.
 
-**When GitHub or the network fails.** It asks again, with growing pauses of up to an hour, and waits as long as GitHub asks it to. After 30 failed rounds in a row, about a day, it stops and tells you; `autopilot resume FOLDER` goes on. It can be killed at any moment: the next round looks at what GitHub has and carries on from there.
+**When GitHub or the network fails.** It asks again, with growing pauses of up to an hour, and waits as long as GitHub asks it to. After 30 failed rounds in a row, about a day, it stops and tells you; `autopilot resume FOLDER` goes on. It can be killed at any moment: a later round looks at what GitHub has and carries on from there. If Git itself was killed, that can take ten minutes, because only then are its lock files removed.
 
 **Branches.** After a merge, by it or by you, it deletes the branch on GitHub and in your folder. A branch with commits that were not merged stays, and so does the one you have checked out.
 

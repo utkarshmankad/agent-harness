@@ -81,7 +81,7 @@ elif one and one[2] == "merge":
     new = git("commit-tree", pull["headRefOid"] + "^{tree}", "-p", tip("main"), "-m", "squash")
     if db.get("slow"): git("update-ref", "refs/later", new)
     else: git("update-ref", "refs/heads/main", new)
-    pull.update(state="MERGED", merge=new, merged_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())); save(); done(); answer({"merged": True, "sha": new})
+    pull.update(state="MERGED", merge=new, message=field("commit_title") + "\n" + field("commit_message"), merged_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())); save(); done(); answer({"merged": True, "sha": new})
 elif one and one[2] == "update-branch":
     if db.get("conflict"): refuse(422, "merge conflict between base and head" if db["conflict"] is True else db["conflict"])
     b = pull["headRefName"]
@@ -90,7 +90,7 @@ elif path == "actions/workflows/gate.yml/runs":
     sha = query["head_sha"]
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
-    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": db.get("attempt", 1), "referenced_workflows": [],
+    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": db.get("attempt", 1), "run_started_at": db.get("run_started", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())), "referenced_workflows": [],
         "display_title": next(("PR %d %s into %s" % (p["number"], sha, tip("main")) for p in db["pulls"] if p["headRefOid"] == sha), "push " + sha), **(db.get("run", {}) if event == "pull_request" else {})}]
     if db.get("older") and runs: runs.append({**runs[0], "id": 6, "run_number": 0, "conclusion": db["older"]})
     if db.get("others") and runs: runs = [{**runs[0], "id": 100 + n, "run_number": 100 + n, "head_branch": "other", "conclusion": "success"} for n in range(db["others"])] + runs
