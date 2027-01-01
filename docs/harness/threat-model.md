@@ -92,6 +92,8 @@ With `isolation: none` on `main`, the agent runs in the owner's account instead,
 | E40 | In CI, code of the project cannot become administrator, see or stop the gate, or change anything outside the folder of its module: not the gate, its tools, its results or `.git`. It also cannot hide a vulnerable package from the scanner, or use a nested repository to start a program outside. When this protection cannot be set up, nothing runs and the gate is red. What the code says about itself is still its own word: decision 5 (was G14) | `test_sandbox.RealSandbox.test_it_cannot_become_administrator`, `test_sandbox.RealSandbox.test_it_sees_no_other_process`, `test_sandbox.RealSandbox.test_it_cannot_change_what_judges_it`, `test_sandbox.RealSandbox.test_it_cannot_undo_the_box`, `test_sandbox.RealSandbox.test_a_nested_repository_starts_nothing_outside`, `test_sandbox.Rules.test_the_scanner_reads_the_files_as_they_were`, `test_sandbox.Rules.test_the_scanner_takes_no_settings_from_code_of_the_project`, `test_sandbox.Rules.test_when_it_cannot_start_the_command_does_not_run`, `test_gate.RealPython.test_all_outcomes` |
 | E41 | In a public repository, GitHub signs which workflow, tag and commit the released files come from. The draft is created only when each file passes that check, and `release.py verify` repeats it for a download (was G15) | `test_release.ReleaseWorkflow.test_the_draft_script`, `test_release.Downloads.test_an_exchanged_file_is_detected` |
 | E42 | No cache is shared between runs of the gate or a release | `test_sandbox.Rules.test_no_run_leaves_a_cache_for_another` |
+| E43 | A listed Docker image is scanned for vulnerabilities and secrets and does not run as administrator. Its own test runs after these checks, and only when they passed, so it cannot hide what they found | `test_images.Image.test_its_test_starts_only_after_everything_else_passed`, `test_images.RealImage.test_all_outcomes` |
+| E44 | Every image that a Dockerfile builds on is fixed by a digest, and a Dockerfile that nobody listed fails | `test_images.Dockerfiles.test_everything_taken_from_elsewhere_has_a_digest`, `test_images.Guard.test_a_dockerfile_that_is_not_listed` |
 
 E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere. Those in `RealSandbox` need `HARNESS_E2E=sandbox` and a Linux machine that may be thrown away.
 
@@ -165,7 +167,7 @@ Mounted: one Docker volume for each task, with its clone and Claude's session, s
 - **Tests report about themselves.** The code under test runs in the same process as pytest, Vitest, JUnit or Rust's test program, so code that sets out to deceive can still write a false report and end with success. The same goes for a build script and the linters and coverage that run after it in the same module. Judging on another machine would not help: the report would still come from that code. What helps is a test by somebody else (decision 7) and reading the change.
 - **In Java, packages can lie about packages.** The scanner needs the descriptions that Maven downloaded, so a build plugin or `mvnw` could change those. Only these descriptions are taken over, no settings. The tests cannot: they run later.
 - **It can use the network,** as it can on your machine. There is no login in that job to steal.
-- **Docker is out of reach,** because it is as good as administrator. A project whose tests start containers fails in CI.
+- **Docker is out of reach,** because it is as good as administrator. A project whose tests start containers fails in CI. The exception is the `image-test.sh` of a Docker image (decision 11).
 
 **6. No silent way back.** Without a working container the autopilot stops and says why. The old way needs `isolation: none` in `harness.yaml` on `main`, which only the owner can merge.
 
@@ -188,6 +190,12 @@ Mounted: one Docker volume for each task, with its clone and Claude's session, s
 | A required workflow outside the repository | **no** | **no** | **no** | yes, not set up by the harness |
 
 **10. From pull request to release (M05).** The pull request's text and code are not trusted. `main`'s gate judges them, in jobs that may only read and hold no login. A job passes on nothing but success or failure. The autopilot then compares the run with the commit and `main`, reads the rules, asks for the independent review, and merges exactly that commit. A release starts from a tag on `main` whose gate passed, and runs the gate again. Build, smoke test and packing are separate machines, and only the list of checksums ties them together. The two jobs with more rights run nothing of the project. **Left over:** the smoke test's record comes from a machine where the product ran, so a product that sets out to deceive can also falsify that.
+
+**11. Docker images (M09).** Each has a job, and so a virtual machine, of its own, because its test needs Docker. The machine holds no login and may only read the repository. The order matters: build, settings and scan come first, and the test starts only when they passed. Left over:
+- **The test can lie about itself,** as every test can (decision 5), and nothing that runs after it on that machine could be believed. So nothing does. A release must build the image again on another machine and must never take one from this job.
+- **What a build step downloads is not checked,** for example with `curl` or `apk add`. Only the images it builds on are fixed by a digest. The finished image is scanned.
+- **The scanner can be misled:** it reads the list of packages inside the image, and a build step can change that list. It knows common kinds of secrets, not every one, and leaves out some folders, such as documentation.
+- **The image on your machine is another one** than the image in CI, often also for another kind of processor.
 
 ## Sources
 Read on 2026-12-30.

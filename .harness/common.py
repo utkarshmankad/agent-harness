@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -225,7 +226,13 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool, home: 
     if errors or not out.exists():
         run.record(name, errors or ["the scanner wrote no report"])
         return
-    results = json.loads(out.read_text(encoding="utf-8")).get("Results") or []
+    errors, warnings, packages = judge_vulnerabilities(json.loads(out.read_text(encoding="utf-8")), must_find)
+    run.record(name, errors, f"{packages} packages" + (f", {len(warnings)} to know about" if warnings else ""), warnings)
+
+
+def judge_vulnerabilities(report: dict, must_find: bool) -> tuple:
+    """(errors, warnings, number of packages) in a report of trivy"""
+    results = report.get("Results") or []
     packages = sum(len(r.get("Packages") or []) for r in results)
     found = {(v["PkgName"], v["InstalledVersion"], v["VulnerabilityID"], v["Severity"], v.get("FixedVersion") or "")
              for r in results for v in r.get("Vulnerabilities") or []}
@@ -235,7 +242,25 @@ def check_dependencies(run: Run, label: str, scan: list, must_find: bool, home: 
             f"{package} {have}: {cve} ({how}), {'fixed in ' + fix if fix else 'no fix yet'}")
     if must_find and not packages:
         errors.append("the scanner saw no packages, so nothing was checked")
-    run.record(name, errors, f"{packages} packages" + (f", {len(warnings)} to know about" if warnings else ""), warnings)
+    return errors, warnings, packages
+
+
+def run_script(script: Path, args: list, cwd: Path, env: dict, limit: int) -> tuple:
+    """Run a test script of the project with Bash. (ok, what it said). Whatever it leaves running is stopped."""
+    with tempfile.TemporaryFile() as log:  # not a pipe: a server left running would keep it open
+        started = subprocess.Popen(["bash", "-eu", "-o", "pipefail", str(script), *map(str, args)], cwd=cwd, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            ok, late = started.wait(timeout=limit) == 0, ""
+        except subprocess.TimeoutExpired:
+            ok, late = False, f"\nit did not end within {limit // 60} minutes"
+        try:
+            os.killpg(started.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):  # nothing is left; macOS says it the second way
+            pass
+        started.wait()
+        log.seek(0)
+        return ok, log.read().decode(errors="replace") + late
 
 
 def blank(text: str, token: re.Pattern) -> str:

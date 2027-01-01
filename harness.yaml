@@ -36,3 +36,9 @@ reviewer: sonnet
 modules:
   # .: python
   # services/api: java
+
+# Docker images that you deploy. Each one is built, scanned and started on a CI machine of its own.
+# name: folder         (the folder has a Dockerfile and an image-test.sh, and is all that the build sees)
+# A Dockerfile that is not listed here FAILS the gate.
+images:
+  # api: services/api

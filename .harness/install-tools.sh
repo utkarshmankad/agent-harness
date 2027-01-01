@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install pinned tools on Linux (x86_64 or arm64), checking each download.
-#   install-tools.sh guards|python|java|javascript|rust    for a CI runner
+#   install-tools.sh guards|python|java|javascript|rust|image    for a CI runner
 #   install-tools.sh agent                                 for the autopilot's container
 # To update a tool, change its version and its SHA-256 together.
 set -euo pipefail
@@ -46,10 +46,10 @@ google_java_format() {
 }
 case "${1:-}" in
   guards) gitleaks; actionlint ;;
-  python | javascript) trivy ;;
+  python | javascript | image) trivy ;;
   java) trivy; google_java_format ;;
   rust) trivy; cargo_llvm_cov ;;
   agent) google_java_format; cargo_llvm_cov ;; # no trivy: its database is not on the proxy's list, and CI runs it
-  *) echo "usage: $0 guards|python|java|javascript|rust|agent" >&2; exit 2 ;;
+  *) echo "usage: $0 guards|python|java|javascript|rust|image|agent" >&2; exit 2 ;;
 esac
 if [[ -n "${GITHUB_PATH:-}" ]]; then echo "$dir" >>"$GITHUB_PATH"; fi

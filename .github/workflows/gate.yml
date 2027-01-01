@@ -1,7 +1,7 @@
 # The same checks as ./verify on your machine, plus the pull-request rules.
 #   Plan   -> reads harness.yaml and decides which stack jobs exist
 #   Guards -> checks every project shares
-#   Stack  -> one job for each module, with that stack's own tools (or "No code yet")
+#   Stack  -> one job for each module, with that stack's own tools, and one for each Docker image (or "No code yet")
 #   Harness gate -> the only required status check on main; its name never changes
 name: Gate
 # GitHub writes both commits here, and no job can change them. The autopilot reads them before it merges.
