@@ -94,6 +94,12 @@ With `isolation: none` on `main`, the agent runs in the owner's account instead,
 | E42 | No cache is shared between runs of the gate or a release | `test_sandbox.Rules.test_no_run_leaves_a_cache_for_another` |
 | E43 | A listed Docker image is scanned for vulnerabilities and secrets and does not run as administrator. Its own test runs after these checks, and only when they passed, so it cannot hide what they found | `test_images.Image.test_its_test_starts_only_after_everything_else_passed`, `test_images.RealImage.test_all_outcomes` |
 | E44 | Every image that a Dockerfile builds on is fixed by a digest, a file named like a Dockerfile that nobody listed fails, and a pull request cannot drop a listed one | `test_images.Dockerfiles.test_everything_taken_from_elsewhere_has_a_digest`, `test_images.Guard.test_a_dockerfile_that_is_not_listed`, `test_images.Guard.test_a_pull_request_cannot_switch_the_check_off` |
+| E45 | Lists are read to the end: open and merged pull requests, gate runs, events. A list that GitHub shows only in part decides nothing (was G16, G17) | `test_recovery.LongLists.test_an_old_pull_request_behind_150_others_is_found`, `test_recovery.LongLists.test_a_branch_merged_before_250_others_is_cleaned`, `test_recovery.LongLists.test_a_red_run_behind_120_others_is_found`, `test_recovery.LongLists.test_a_list_that_github_does_not_show_in_full_decides_nothing` |
+| E46 | Every call to another program has a time limit, and what it started ends with it. A question is asked up to three times, an order once. Pauses between failed rounds grow and are slightly random, GitHub's own waiting time is kept, and after 30 rounds the owner is asked (was G18) | `test_recovery.Failures.test_no_call_in_the_source_goes_without_a_limit`, `test_recovery.Failures.test_what_a_hanging_call_started_ends_too`, `test_recovery.Failures.test_a_failure_that_stays_is_given_up_and_pauses_grow`, `test_recovery.Failures.test_an_order_that_github_carried_out_unheard_is_not_given_twice`, `test_recovery.Failures.test_githubs_limit_is_waited_for` |
+| E47 | Killed right before or after any step that changes something, it continues after a restart: one pull request, one merge, one session for the milestone, and no branch lost that was not merged | `test_recovery.Crashes.test_first_quarter`, `test_recovery.Crashes.test_second_quarter`, `test_recovery.Crashes.test_third_quarter`, `test_recovery.Crashes.test_fourth_quarter` |
+| E48 | Nothing new starts on a `main` without a finished gate run, or while GitHub does not show a merge or a pull request everywhere yet (was G22) | `test_recovery.Main.test_nothing_starts_on_a_main_that_was_never_judged`, `test_recovery.Main.test_a_merge_that_main_does_not_show_yet_starts_nothing_twice`, `test_recovery.Main.test_a_pull_request_that_the_list_does_not_show_yet_starts_nothing_twice` |
+| E49 | Words that make GitHub skip a run are refused in titles and commit messages, before the push, in the gate and before the merge | `test_recovery.SkippedRuns.test_every_form_is_known`, `test_recovery.SkippedRuns.test_such_a_commit_is_not_published`, `test_recovery.SkippedRuns.test_such_a_pull_request_is_not_merged` |
+| E50 | A push, another target, title, text, state or gate run, or a newer `main` during the decision does not lead to a merge | `test_recovery.LateChanges.test_a_push`, `test_recovery.LateChanges.test_another_target_title_text_or_state`, `test_recovery.LateChanges.test_a_cancelled_repeated_or_other_run`, `test_recovery.LateChanges.test_a_newer_main` |
 
 E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere. Those in `RealSandbox` need `HARNESS_E2E=sandbox` and a Linux machine that may be thrown away.
 
@@ -117,20 +123,22 @@ Redaction is a net with holes. What keeps the logs clean first of all is that th
 - **What is outside these logs:** the agent's own session file in its container, the project's files, what the agent sends to the model, and GitHub's CI logs. The text of its pull requests is checked with the same patterns, its commits are not: there CI scans for secrets.
 - **Logs from before version 3.1.0.** The transcript in `agent.log` is deleted at the first new entry. `autopilot.log` stays until it is too old, and `status` cleans what it shows.
 
+### What is left of crashes and late changes
+- **Between the last look and the merge** there is a moment. GitHub itself refuses a newer commit, and with the rules of E37 also a branch behind `main`. A title or text changed in that moment goes unseen.
+- **An agent session that is cut off at its very end is continued,** which costs a little usage although the work was finished.
+- **`isolation: none`:** there the agent pushes by itself, so E47 and the check before the push do not cover it.
+- **The text of a pull request** is not searched for the words of E49. If the repository puts it into the commit on `main`, they can still make GitHub skip the run. Then nothing new starts, and the owner is told (E48).
+
 ## Gaps
 Each test passes **while the gap exists**. The milestone that closes it turns the test around.
 
 | | Gap | Closed by | Shown by |
 |---|---|---|---|
 | G11 | A pull request that replaces `gate.yml` runs its own version. A job with the right name satisfies GitHub's merge button. The autopilot does not merge it (E2), but by then it has run: see G21 | M05, partly: GitHub's remedy needs an organization (decision 8) | `test_security_baseline.KnownGaps.test_the_required_check_is_only_a_name` |
-| G16 | Only the newest 100 open pull requests are seen, so finished work can be started again | M06 | `test_security_baseline.KnownGaps.test_the_101st_open_pull_request_is_invisible` |
-| G17 | Also cut off: 50 gate runs for a commit, 200 merged pull requests, 30 pull requests for a branch | M06 | **no test**: read in `autopilot.py` |
-| G18 | Calls to `git` and `gh` have no time limit, and failures are repeated every two minutes without slowing down | M06 | **no test**: read in `autopilot.py`, `run` and `tick` |
 | G19 | How often it succeeds, what it costs and why it stops is not recorded | M07 | **no test**: there is nothing to run |
-| G22 | Work continues on a `main` that no gate run has judged | M06 | `test_security_baseline.KnownGaps.test_a_main_that_was_never_judged_is_built_upon` |
 
 ## The six findings of the assignment
-As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, M03 G6 and G7, and M05 G10 and G12 to G15.
+As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, M03 G6 and G7, M05 G10 and G12 to G15, and M06 G16 to G18 and G22.
 
 | Finding | Result | Gaps |
 |---|---|---|
@@ -138,7 +146,7 @@ As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since
 | Independent acceptance | Closed by M04 | E32 to E36 |
 | Logging | Confirmed, also for `autopilot.log` | G6, G7 |
 | CI evidence | Confirmed in part. Ordinary pull requests are judged by `main`'s gate, a verdict counts only for its commit, and releases ship what was tested (E1, E7, E14) | G10 to G15 |
-| Pagination and recovery | Confirmed in part. Interrupted sessions and cleaning up are sound (E11, E12) | G16 to G18, G22 |
+| Pagination and recovery | Confirmed in part. Interrupted sessions and cleaning up are sound (E11, E12) | Closed by M06: E45 to E50 |
 | Metrics | Confirmed: there are none | G19 |
 
 ## Decisions for the design

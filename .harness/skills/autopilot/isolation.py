@@ -174,7 +174,11 @@ class Box:
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.proxy.stdin.write(f"{login}\n{secret}\n".encode())
         self.proxy.stdin.flush()
-        if self.proxy.stdout.readline(100) != b"ready\n":
+        timer = threading.Timer(120, self.proxy.kill)
+        timer.start()
+        ready = self.proxy.stdout.readline(100)
+        timer.cancel()
+        if ready != b"ready\n":
             raise Unavailable("the proxy did not start")
         docker("network", "connect", "--alias", "proxy", self.name, f"{self.name}-proxy")
         settings = {

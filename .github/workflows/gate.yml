@@ -14,6 +14,7 @@ on:
     branches: [main]
   schedule:
     - cron: "17 4 * * *" # a new vulnerability can appear without any change to the code
+  workflow_dispatch: # for a commit on main that GitHub started no run for
   workflow_call: # release.yml runs the whole gate again
 permissions:
   contents: read
@@ -59,7 +60,7 @@ jobs:
   guards:
     name: Guards
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - *checkout
       - *choose

@@ -154,8 +154,14 @@ class Flow(test_autopilot.Pilot):
     def tick(self, again=False):
         if again:
             (self.home / "state.json").write_text(json.dumps({**self.state, "wait_until": 0}))
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out):
+        out, real, steps = io.StringIO(), autopilot.Autopilot.step, []
+
+        def step(pilot):
+            steps.append(1)
+            if len(steps) > 40:
+                raise AssertionError("one round goes on for ever")
+            return real(pilot)
+        with mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(out), mock.patch.object(autopilot.Autopilot, "step", step):
             autopilot.Autopilot(self.home.name).tick()
         return out.getvalue()
 

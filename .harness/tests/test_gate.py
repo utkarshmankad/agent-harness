@@ -445,6 +445,19 @@ class Dependabot(Project):
             self.assertEqual("may only change the version of an action" in done.stdout, not fine, done.stdout)
             self.sh("git", "reset", "-q", "--hard", "main")
 
+    def test_words_that_make_github_skip_the_next_run(self):
+        """In this command for everybody, because after a squash they are the message on main."""
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
+        self.env.update(who, PR_AUTHOR="dependabot[bot]", HEAD_REF="dependabot/x", BASE_SHA="main", HEAD_SHA="HEAD")
+        self.sh("git", "switch", "-qc", "bump")
+        for title, message, fine in (("x", "y", True), ("x [skip ci]", "y", False), ("x", "y\n\n[no ci]", False)):
+            self.sh("git", "commit", "-q", "--allow-empty", "-m", message)
+            self.env["PR_TITLE"] = title
+            done = self.sh(sys.executable, ".harness/gate.py", "pr")
+            self.assertEqual(done.returncode == 0, fine, done.stdout + done.stderr)
+            self.assertEqual("makes GitHub skip the gate" in done.stdout, not fine, done.stdout)
+            self.sh("git", "reset", "-q", "--hard", "main")
+
     def test_every_module_is_covered(self):
         modules = "  .: python\n  api/core: java\n  web: javascript\n  rust: rust\n"
         self.configure(modules)

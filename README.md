@@ -166,9 +166,11 @@ Every two minutes it does the first of these that applies:
 1. Continue work that was interrupted.
 2. With `auto_merge: on`, merge a pull request whose gate is green on its newest commit, that is up to date with `main`, and that the independent review accepted. If the gate is red, Claude repairs it.
 3. Repair `main` when its gate is red, for example because of a new vulnerability. The gate also runs on `main` every night.
-4. Start the next milestone in a new Claude session.
+4. Start the next milestone in a new Claude session, but only when the gate has passed on the newest `main`.
 
 **Usage limits.** It commits unfinished work locally, remembers the session, and resumes that same session when the limit resets. The same happens after a crash or a restart. If you turned on paid usage credits, Claude may use them before it reaches a limit.
+
+**When GitHub or the network fails.** It asks again, with growing pauses of up to an hour, and waits as long as GitHub asks it to. After 30 failed rounds in a row, about a day, it stops and tells you; `autopilot resume FOLDER` goes on. It can be killed at any moment: the next round looks at what GitHub has and carries on from there.
 
 **Branches.** After a merge, by it or by you, it deletes the branch on GitHub and in your folder. A branch with commits that were not merged stays, and so does the one you have checked out.
 

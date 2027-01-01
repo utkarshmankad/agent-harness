@@ -9,7 +9,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 | P1 Independent acceptance | M04 | DONE |
 | P1 Logging | M03 | DONE |
 | P2 CI evidence | M05 | DONE |
-| P2 Pagination and recovery | M06 | PENDING |
+| P2 Pagination and recovery | M06 | DONE |
 | P2 Metrics | M07 | PENDING |
 | Deployment: check of the Docker image | M09 | DONE |
 | Deployment: signed release image | M10 | PENDING |
@@ -99,16 +99,16 @@ A separate stage between a green gate and a merge.
 - [x] What needs a GitHub organization or a paid plan is documented
 
 ### M06 — Pagination, reconciliation and recovery
-- **Status:** PENDING
+- **Status:** DONE
 - **Depends on:** M05
-- **PR:** —
+- **PR:** PR #THIS
 
 **Done when:**
-- [ ] More than 100 open and 200 merged pull requests and 50 runs are handled (G16, G17)
-- [ ] Every outside call has a time limit. Failures are repeated a limited number of times, with growing, slightly random pauses, and GitHub's own waiting time is respected (G18)
-- [ ] A stop at any point between two steps, followed by a restart, repeats no merge and no milestone and deletes nothing that was not merged
-- [ ] Without a finished gate run on `main` nothing new starts, and titles and commits that make GitHub skip a run are refused (G22)
-- [ ] A push during the decision, a cancelled or repeated run and a changed target never lead to a merge
+- [x] More than 100 open and 200 merged pull requests and 50 runs are handled (G16, G17)
+- [x] Every outside call has a time limit. Failures are repeated a limited number of times, with growing, slightly random pauses, and GitHub's own waiting time is respected (G18)
+- [x] A stop at any point between two steps, followed by a restart, repeats no merge and no milestone and deletes nothing that was not merged
+- [x] Without a finished gate run on `main` nothing new starts, and titles and commits that make GitHub skip a run are refused (G22)
+- [x] A push during the decision, a cancelled or repeated run and a changed target never lead to a merge
 
 ### M07 — Metrics
 - **Status:** PENDING
