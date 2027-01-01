@@ -421,6 +421,19 @@ class PullRequests(unittest.TestCase):
             self.rejected(f"{path}: Dependabot may not", changed=[path], **args)
 
 
+class StartedByHand(unittest.TestCase):
+    def test_only_a_run_for_main_can_pass(self):
+        """Such a run knows no pull request and skips its rules, but its check would count for the same commit in one."""
+        text = (ROOT / ".github/workflows/gate.yml").read_text(encoding="utf-8")
+        first = text[text.index("    name: Harness gate\n"):].split("    steps:\n", 1)[1].split("      - *checkout", 1)[0]
+        self.assertNotIn("if:", first)  # a skipped step would pass
+        script = first.split("run: ", 1)[1].strip().strip("'")
+        for event, ref, code in (("workflow_dispatch", "refs/heads/fix/x", 1), ("workflow_dispatch", "refs/tags/main", 1), ("workflow_dispatch", "refs/heads/main", 0),
+                                 ("workflow_dispatch", "refs/heads/main2", 1), ("pull_request", "refs/pull/1/merge", 0), ("push", "refs/heads/main", 0), ("schedule", "refs/heads/main", 0)):
+            done = subprocess.run(["bash", "-e", "-c", script], env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref}, capture_output=True, text=True)
+            self.assertEqual(done.returncode, code, (event, ref, done.stderr))
+
+
 class Dependabot(Project):
     def test_workflows_get_only_new_versions(self):
         who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}

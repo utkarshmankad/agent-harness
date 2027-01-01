@@ -128,6 +128,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: A run started by hand counts only for main # it skips the pull request rules, but its check would count for the same commit
+        run: '[[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" == refs/heads/main ]]'
       - *checkout
       - *choose
       - name: Every job must have passed

@@ -10,7 +10,7 @@ Each release has one section, `## 1.2.3`. `release.yml` uses it as the release n
 - **The words that make GitHub skip a run are refused** in the title of a pull request and in commit messages, for example `[skip ci]`. After the merge they would leave `main` unjudged.
 - **One more look right before a merge:** a new commit, another target, title or text, another gate run or a newer `main` means that everything is judged again.
 - **A cancelled gate run is repeated at most twice.** Then the pull request waits for you.
-- `gate.yml` can be started by hand: `gh workflow run gate.yml --ref main`.
+- `gate.yml` can be started by hand: `gh workflow run gate.yml --ref main`. For any other branch or tag such a run fails, because it skips the pull request rules.
 
 **Before you update:** a commit or title with `[skip ci]` or one of its other forms now fails the gate. After a day without a connection, the autopilot needs `resume`. Going back to an older version needs no change to its files.
 
