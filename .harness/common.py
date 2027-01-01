@@ -21,7 +21,7 @@ NOT_PRODUCT = (".harness/", ".claude/", ".codex/", ".agents/")
 
 
 def git(root: Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True).stdout
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True, timeout=600).stdout
 
 
 def repo_files(root: Path) -> list:

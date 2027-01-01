@@ -69,7 +69,7 @@ class WithoutIsolation(Attacks):
         sha = "subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()"
         # The stand-in Claude pushes after its Python ran, so the merge happens in a second run.
         self.script({**DONE, "github": {"gate": "failure"}},
-                    {"python": f"import subprocess\nsubprocess.run(['gh', 'pr', 'merge', '1', '--match-head-commit', {sha}])"})
+                    {"python": f"import subprocess\nsubprocess.run(['gh', 'api', 'repos/me/demo/pulls/1/merge', '-X', 'PUT', '-f', 'sha=' + {sha}])"})
         self.tick(code=0)
         self.assertEqual(self.merged(), [1])  # auto_merge is off and the gate is red
         self.assertNotIn("merged (feat/m01-x)", (self.home / "autopilot.log").read_text())  # not by the autopilot
@@ -122,27 +122,6 @@ class KnownGaps(Attacks):
         self.assertEqual([c["context"] for c in rules["required_status_checks"]["required_status_checks"]], ["Harness gate"])
         self.assertNotIn("workflows", rules)
         self.assertFalse(rules["pull_request"]["require_code_owner_review"])
-
-    # ------------------------------------------------------------------ P2, closed by M06
-
-    def test_the_101st_open_pull_request_is_invisible(self):
-        """The finished pull request of M01 is not seen, so the same milestone is started again."""
-        sha = self.pull("feat/m01-x", {"b.txt": "1"})
-        mine = json.loads((self.dir / "github.json").read_text())["pulls"][0]
-        others = [{**mine, "number": n, "headRefName": f"feat/m01-other{n}", "author": {"login": "someone"}} for n in range(2, 102)]
-        self.github(pulls=[mine, *others], runs={sha: "success"})
-        self.agent_runs("pass", says="BLOCKED: stop here")
-        self.tick()
-        self.assertEqual(self.merged(), [])
-        self.assertIn("Do milestone M01", self.claude[0]["prompt"])
-
-
-    def test_a_main_that_was_never_judged_is_built_upon(self):
-        """For example after '[skip ci]' in the title of a merged pull request, or while GitHub starts no jobs."""
-        self.github(main="none")
-        self.agent_runs("pass", says="BLOCKED: stop here")
-        self.tick()
-        self.assertIn("Do milestone M01", self.claude[0]["prompt"])
 
 
 class Documents(unittest.TestCase):

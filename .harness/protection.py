@@ -24,7 +24,10 @@ class Unreachable(Exception):
 
 def ask(path: str, login: dict) -> tuple:
     """(answer, reason why there is none)"""
-    done = subprocess.run(["gh", "api", path], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, **login})
+    try:
+        done = subprocess.run(["gh", "api", path], capture_output=True, text=True, stdin=subprocess.DEVNULL, env={**os.environ, **login}, timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise Unreachable("GitHub gave no answer about the rules: timed out") from exc
     if done.returncode == 0:
         try:
             return json.loads(done.stdout), ""

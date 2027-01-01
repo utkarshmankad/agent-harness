@@ -14,6 +14,7 @@ on:
     branches: [main]
   schedule:
     - cron: "17 4 * * *" # a new vulnerability can appear without any change to the code
+  workflow_dispatch: # for a commit on main that GitHub started no run for
   workflow_call: # release.yml runs the whole gate again
 permissions:
   contents: read
@@ -59,7 +60,7 @@ jobs:
   guards:
     name: Guards
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - *checkout
       - *choose
@@ -127,6 +128,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: A run started by hand counts only for main # it skips the pull request rules, but its check would count for the same commit
+        run: '[[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$GITHUB_REF" == refs/heads/main ]]'
       - *checkout
       - *choose
       - name: Every job must have passed

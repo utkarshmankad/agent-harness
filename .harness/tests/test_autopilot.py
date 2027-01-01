@@ -27,48 +27,80 @@ with open(home / "gh-logins", "a") as fh: fh.write(os.environ.get("GH_TOKEN", "o
 if os.environ.get("OFFLINE"): sys.exit("network down " + os.environ["OFFLINE"])
 for p in db["pulls"]:
     if p["state"] == "OPEN" and tip(p["headRefName"]): p["headRefOid"] = tip(p["headRefName"])
+import re, time
+LINES = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567"}
+def rest(p):
+    p = {"baseRefName": "main", **LINES(p["headRefName"]), **p}
+    return {"id": 1000 + p["number"], "number": p["number"], "title": p["title"], "body": p["body"], "state": "open" if p["state"] == "OPEN" else "closed", "draft": p["isDraft"], "user": p["author"],
+            "merged_at": p.get("merged_at", "2020-01-01T00:00:00Z") if p["state"] == "MERGED" else None, "merge_commit_sha": p.get("merge"), "base": {"ref": p["baseRefName"]},
+            "head": {"ref": p["headRefName"], "sha": p["headRefOid"], "repo": None if p["isCrossRepository"] == "gone" else {"full_name": "fork/demo" if p["isCrossRepository"] else "me/demo"}}}
+def answer(data, key=None, **more):  # one page of it, as 'gh api -i' prints it
+    link = ""
+    if isinstance(data, list):
+        size, page = min(int(query.get("per_page", 30)), 100), int(query.get("page", 1)); rows = data[(page - 1) * size:page * size]
+        link = 'Link: <https://api.github.com/x?page=%d>; rel="next"\r\n' % (page + 1) if len(data) > page * size else ""
+        data = {"total_count": db.get("total", len(data)), key: rows} if key else rows
+    print(("HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 4999\r\n" + link + "\r\n" if "-i" in a else "") + json.dumps(data)); sys.exit()
+def refuse(status, message, *headers):
+    print("HTTP/2.0 %s\r\n%s\r\n" % (status, "".join(h + "\r\n" for h in headers)) + json.dumps({"message": message})); sys.exit("gh: %s (HTTP %s)" % (message, status))
+path, _, query = a[1].partition("?") if a[0] == "api" else ("", "", ""); query = dict(x.split("=", 1) for x in query.split("&") if x); path = path.replace("repos/me/demo/", "", 1)
+method = a[a.index("-X") + 1] if "-X" in a else "GET"; field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
+for trouble in db.get("trouble", []):  # what goes wrong, and how often
+    if trouble["times"] and re.search(trouble["on"], method + " " + a[1]):
+        trouble["times"] -= 1; save()
+        if "git" in trouble: git(*trouble["git"])
+        if "half" in trouble: pathlib.Path(a[3], ".git").mkdir(parents=True); sys.exit("killed")
+        if "status" in trouble: refuse(trouble["status"], trouble.get("says", "x"), *trouble.get("headers", []))
+        if "stderr" in trouble: sys.exit(trouble["stderr"])
+        if "sleep" in trouble: time.sleep(trouble["sleep"])
+        if "then" in trouble: db.update(trouble["then"]); save()
+def done():  # GitHub has done it, but nobody hears of it
+    if db.get("unheard") and re.search(db["unheard"], method + " " + a[1]): db["unheard"] = ""; save(); refuse(502, "Server Error")
+mine = lambda state: [p for p in sorted(db["pulls"], key=lambda p: -p["number"]) if state == "all" or (p["state"] == "OPEN") == (state == "open")]
+one = re.fullmatch(r"pulls/(\d+)(?:/(.*))?", path); one and (pull := next(p for p in db["pulls"] if p["number"] == int(one[1])))
 if a[:2] == ["repo", "clone"]: subprocess.run(["git", "clone", "-q", str(home / "remote"), a[3]], check=True)
 elif a[:2] == ["repo", "view"]: print("me/demo")
+elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
 elif a[:2] == ["api", "user"]: print("me")
-elif a[:2] == ["pr", "list"]:
-    want = opt("--state").upper()
-    rules = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567"}
-    print(json.dumps([{"baseRefName": "main", **rules(p["headRefName"]), **p} for p in sorted(db["pulls"], key=lambda p: -p.get("number", 0)) if want in ("ALL", p["state"]) and ("--base" not in a or p.get("baseRefName", "main") == opt("--base")) and ("--head" not in a or p["headRefName"] == opt("--head"))][:int(opt("--limit")) if "--limit" in a else 30]))
-elif a[:2] == ["pr", "merge"]:
-    p = next(p for p in db["pulls"] if str(p["number"]) == a[2]); assert opt("--match-head-commit") == p["headRefOid"]
-    tree = git("rev-parse", p["headRefOid"] + "^{tree}")
-    git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", tip("main"), "-m", "squash"))
-    p["state"] = "MERGED"; save()
-elif a[:3] == ["api", "-X", "PUT"]:
-    if db.get("conflict"): sys.exit("gh: merge conflict between base and head (HTTP 422)" if db["conflict"] is True else "gh: " + db["conflict"])
-    p = next(p for p in db["pulls"] if "/%d/" % p["number"] in a[3]); b = p["headRefName"]
-    git("update-ref", "refs/heads/" + b, git("commit-tree", git("merge-tree", "--write-tree", tip(b), tip("main")), "-p", tip(b), "-p", tip("main"), "-m", "update"))
-elif a[0] == "api" and "runs?head_sha=" in a[1]:
-    sha = a[1].split("head_sha=")[1].split("&")[0]
+elif db.get("odd"): answer([{"id": 1}])
+elif path == "pulls" and method == "GET":
+    found = mine(query["state"])
+    if "head" in query: owner, b = query["head"].split(":"); found = [p for p in found if owner == "me" and p["headRefName"] == b and not p["isCrossRepository"]]
+    answer([r for r in map(rest, found) if r["base"]["ref"] == query.get("base", r["base"]["ref"]) and not (db.get("hidden") and query["state"] == "open")])
+elif path == "pulls":
+    b = field("head")
+    if any(p["headRefName"] == b and p["state"] == "OPEN" and not p["isCrossRepository"] for p in db["pulls"]): refuse(422, "A pull request already exists for me:%s." % b)
+    number = len(db["pulls"]) + 1
+    db["pulls"].append({"number": number, "title": field("title"), "body": pathlib.Path(field("body")[1:]).read_text(), "headRefName": b, "headRefOid": tip(b), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save(); done()
+    answer({"number": number})
+elif one and not one[2] and method == "GET": answer(rest(pull))
+elif one and method == "PATCH": pull.update(title=field("title"), body=pathlib.Path(field("body")[1:]).read_text()); save(); done(); answer(rest(pull))
+elif one and one[2] == "merge":
+    if pull["state"] != "OPEN": refuse(405, "Pull Request is not mergeable")
+    if field("sha") != pull["headRefOid"]: refuse(409, "Head branch was modified. Review and try the merge again.")
+    new = git("commit-tree", pull["headRefOid"] + "^{tree}", "-p", tip("main"), "-m", "squash")
+    if db.get("slow"): git("update-ref", "refs/later", new)
+    else: git("update-ref", "refs/heads/main", new)
+    pull.update(state="MERGED", merge=new, message="\n".join(x.split("=", 1)[1] for x in a if x.startswith(("commit_title=", "commit_message="))), merged_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())); save(); done(); answer({"merged": True, "sha": new})
+elif one and one[2] == "update-branch":
+    if db.get("conflict"): refuse(422, "merge conflict between base and head" if db["conflict"] is True else db["conflict"])
+    b = pull["headRefName"]
+    git("update-ref", "refs/heads/" + b, git("commit-tree", git("merge-tree", "--write-tree", tip(b), tip("main")), "-p", tip(b), "-p", tip("main"), "-m", "update")); done(); answer({})
+elif path == "actions/workflows/gate.yml/runs":
+    sha = query["head_sha"]
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
-    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": 1, "referenced_workflows": [],
+    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": db.get("attempt", 1), "run_started_at": db.get("run_started", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())), "referenced_workflows": [],
         "display_title": next(("PR %d %s into %s" % (p["number"], sha, tip("main")) for p in db["pulls"] if p["headRefOid"] == sha), "push " + sha), **(db.get("run", {}) if event == "pull_request" else {})}]
     if db.get("older") and runs: runs.append({**runs[0], "id": 6, "run_number": 0, "conclusion": db["older"]})
-    print(json.dumps({"workflow_runs": runs}))
-elif a[1] == "repos/me/demo/rules/branches/main":
+    if db.get("others") and runs: runs = [{**runs[0], "id": 100 + n, "run_number": 100 + n, "head_branch": "other", "conclusion": "success"} for n in range(db["others"])] + runs
+    answer(runs, "workflow_runs")
+elif path.startswith("actions/runs/") and method == "POST": print("HTTP/2.0 201 Created\r\n\r\n{}")
+elif path == "rules/branches/main":
     if db.get("rules_error"): sys.exit("gh: " + db["rules_error"])
     print(json.dumps(db.get("rules", [{**r, "ruleset_id": 5} for r in RULES])))
-elif a[1] == "repos/me/demo/rulesets/5": print(json.dumps({"id": 5, "enforcement": "active", **db.get("ruleset", {"current_user_can_bypass": "never"})}))
-elif a[:2] == ["api", "--paginate"]: print("\n".join(db.get("events", ["labeled"])))
-elif a[:2] == ["run", "rerun"]: pass
-elif a[:2] == ["run", "view"]: print(db.get("log", "the test failed"))
-elif a[0] == "api" and a[1].startswith("repos/me/demo/pulls?"):
-    q = dict(x.split("=") for x in a[1].split("?")[1].split("&")); assert q["state"] == "all"; owner, b = q["head"].split(":")
-    print(json.dumps([{"number": p["number"], "state": "open" if p["state"] == "OPEN" else "closed", "merged_at": "x" if p["state"] == "MERGED" else None, "user": p["author"], "draft": p["isDraft"], "head": {"ref": p["headRefName"], "repo": {"full_name": "me/demo"}}}
-                      for p in sorted(db["pulls"], key=lambda p: -p["number"]) if owner == "me" and p["headRefName"] == b and not p["isCrossRepository"]][:int(q["per_page"])]))
-elif a[1] == "repos/me/demo/pulls":
-    number = len(db["pulls"]) + 1; field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
-    db["pulls"].append({"number": number, "title": field("title"), "body": pathlib.Path(field("body")[1:]).read_text(), "headRefName": field("head"), "headRefOid": tip(field("head")), "author": {"login": "me"}, "isDraft": False, "isCrossRepository": False, "state": "OPEN"}); save()
-    print(json.dumps({"number": number}))
-elif a[:3] == ["api", "-X", "PATCH"]:
-    field = lambda n: next(x for x in a if x.startswith(n + "=")).split("=", 1)[1]
-    next(p for p in db["pulls"] if str(p["number"]) == a[3].split("/")[-1]).update(title=field("title"), body=pathlib.Path(field("body")[1:]).read_text()); save()
+elif path == "rulesets/5": print(json.dumps({"id": 5, "enforcement": "active", **db.get("ruleset", {"current_user_can_bypass": "never"})}))
+elif re.fullmatch(r"issues/\d+/events", path): answer([{"id": n, "event": e} for n, e in enumerate(db.get("events", ["labeled"]))])
 else: sys.exit("unexpected gh call: %s" % a)
 """
 GH = GH.replace("RULES]", json.dumps(json.loads((ROOT / ".harness/ruleset.json").read_text())["rules"]).replace("true", "True").replace("false", "False") + "]")
@@ -168,7 +200,7 @@ class Pilot(unittest.TestCase):
         return sha
 
     def round(self, code=0, **env):
-        done = subprocess.run([sys.executable, str(TOOL), "tick", "me--demo"], env={**self.env, **env}, capture_output=True, text=True)
+        done = subprocess.run([sys.executable, str(TOOL), "tick", "me--demo"], env={**self.env, **env}, capture_output=True, text=True, timeout=300)
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return done
 
@@ -496,7 +528,7 @@ class AutopilotTest(Pilot):
         self.assertEqual(self.claude, [])
 
     def test_its_own_failure_stops_it(self):
-        (self.dir / "github.json").write_text(json.dumps({"pulls": [{"state": "OPEN", "headRefName": "x"}], "runs": {}, "main": "success"}))
+        self.github(odd=True)  # an answer that nobody has thought of
         self.tick(code=1)
         self.assertIn("the autopilot itself failed", self.state["blocked"])
 

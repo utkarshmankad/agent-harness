@@ -659,6 +659,15 @@ def other_workflow_edits(root: Path, base: str, head: str, changed: list) -> lis
             and (without_versions(base, path) is None or without_versions(base, path) != without_versions(head, path))]
 
 
+SKIPS = re.compile(r"\[(skip ci|ci skip|no ci|skip actions|actions skip)\]|^\W*skip-checks:\s*true", re.I | re.M)
+
+
+def skips_runs(title: str, messages: str) -> list:
+    """After a squash, the title and often every commit message are the message on main. GitHub obeys these words, so main would not be judged."""
+    found = SKIPS.search(f"{title}\n{messages}")
+    return [f"the title or a commit message holds {found.group().strip()!r}, which makes GitHub skip the gate"] if found else []
+
+
 def images_dropped(root: Path, base: str, head: str) -> list:
     """Without its files an image counts as planned. Only the owner may bring one back to that, by changing harness.yaml."""
     try:
@@ -683,6 +692,7 @@ def cmd_pr(root: Path) -> int:
                       git(root, *names, "--diff-filter=D", base, env["HEAD_SHA"]).split("\0"))
     if bot:
         errors += other_workflow_edits(root, base, env["HEAD_SHA"], changed)
+    errors += skips_runs(env.get("PR_TITLE", ""), git(root, "log", "--format=%B", f"{base}..{env['HEAD_SHA']}"))
     errors += images_dropped(root, base, env["HEAD_SHA"])
     print("PASS  pull request rules" if not errors else "FAIL  pull request rules")
     for error in errors:

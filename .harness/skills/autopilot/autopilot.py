@@ -25,11 +25,13 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import itertools
 import json
 import os
 import plistlib
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -47,6 +49,7 @@ import acceptance  # noqa: E402
 import agent_plugins  # noqa: E402
 import common  # noqa: E402
 import gate  # noqa: E402
+import github  # noqa: E402
 import isolation  # noqa: E402
 import journal  # noqa: E402
 import protection  # noqa: E402
@@ -67,6 +70,14 @@ MAX_LIMITS = 5              # reviews of one change that a usage limit cut off
 MAX_TRIES = 3               # reviews without a usable answer, for one change
 MAX_WAIT = 8 * 24 * 60 * 60  # no usage limit lasts longer, whatever the agent's output says
 MAX_LINE = 10_000_000
+MAX_CALL = 10 * 60          # one call of git or gh
+MAX_ASK = 60                # one question to GitHub
+MAX_ROUNDS = 30             # that fail in a row, about a day
+MAX_RERUNS = 3              # of a gate run that was cancelled
+NO_RUN = 30 * 60            # GitHub usually starts a run within seconds
+LONG_RUN = 6 * 60 * 60      # GitHub ends a job after this time, so a run that takes longer is waiting for something
+LEFT_OPEN = 5               # seconds to read on when a program has ended, but something it started keeps its output open
+LAG = 10 * 60               # how long GitHub may show a merge in one place and not yet in another
 THIS = "PR #THIS"           # what the agent writes in plan.md, because it cannot know the number
 
 # What follows a word such as 'token' in ordinary text: a sentence after a colon, a variable, or a stand-in for a value.
@@ -101,6 +112,20 @@ BUSY = "the autopilot is working right now. Try again later, or stop it first."
 
 class Stop(Exception):
     """A message for the person at the command line."""
+
+
+class GitHubSays(Stop):
+    """GitHub did not do what was asked. `said` is its whole answer."""
+
+    def __init__(self, path: str, text: str, said: str):
+        super().__init__(f"GitHub refused {path}: {text}")
+        self.text, self.said = text, said
+
+
+class Limited(Stop):
+    def __init__(self, until: float):
+        super().__init__(f"GitHub's limit is reached until {time.strftime('%H:%M', time.localtime(until))}")
+        self.until = until
 
 
 class Refused(Exception):
@@ -142,9 +167,24 @@ def github_login(key: str) -> dict:
             "GIT_SSH_COMMAND": "false"}  # never the owner's SSH key
 
 
-def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | None = None) -> subprocess.CompletedProcess:
-    done = subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                          env={**os.environ, **LOGIN, **(env or {})})
+def run(argv: list, cwd: Path | None = None, check: bool = True, env: dict | None = None, limit: int | None = None) -> subprocess.CompletedProcess:
+    """Without an answer in time it is always a Stop, also with check=False: silence is not a 'no'."""
+    argv, limit = [str(a) for a in argv], limit or MAX_CALL
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # not pipes: what it leaves running would keep them open
+        process = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, env={**os.environ, **LOGIN, **(env or {})})
+        try:
+            process.wait(limit)
+        except subprocess.TimeoutExpired:
+            end_tree(process, False)
+            raise Stop(f"'{journal.clean(' '.join(argv[:3]))}' timed out after {limit} seconds") from None
+        except BaseException:
+            end_tree(process, False)
+            raise
+        said = []
+        for file in (out, err):
+            file.seek(0)
+            said.append(file.read().decode("utf-8", "replace").replace("\r\n", "\n"))
+    done = subprocess.CompletedProcess(argv, process.returncode, *said)
     if check and done.returncode:
         raise Stop(f"'{journal.clean(' '.join(map(str, argv[:5])))}' failed: {journal.ending(done.stderr or done.stdout).strip()[-500:]}")
     return done
@@ -197,18 +237,18 @@ def hourly() -> bool:
     return time.time() % 3600 < EVERY
 
 
-def end_tree(process: subprocess.Popen) -> None:
-    """End a program and everything it started, also when it does not want to."""
-    listing = run(["ps", "-A", "-o", "pid=,ppid=,pgid="], check=False).stdout
+def end_tree(process: subprocess.Popen, group: bool = True) -> None:
+    """End a program and everything it started, also when it does not want to. `group`: also what was left in the background."""
+    listing = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60).stdout
     children, found = {}, [process.pid]
-    for pid, parent, group in (map(int, line.split()) for line in listing.splitlines()):
+    for pid, parent, leader in (map(int, line.split()) for line in listing.splitlines()):
         children.setdefault(parent, []).append(pid)
-        if OWN_GROUP and group == os.getpgrp() and pid not in (os.getpid(), process.pid):
+        if group and OWN_GROUP and leader == os.getpgrp() and pid not in (os.getpid(), process.pid):
             found.append(pid)  # left in the background: its parent is gone, but the group is still this program's
     for pid in found:
         found += [p for p in children.get(pid, []) if p not in found]
     for how in (signal.SIGTERM, signal.SIGKILL):
-        for pid in found:
+        for pid in found[process.poll() is not None:]:  # its number may belong to another program by now
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, how)
         with contextlib.suppress(subprocess.TimeoutExpired):
@@ -222,7 +262,37 @@ def private(path: Path, text: str) -> None:
     new.unlink(missing_ok=True)
     with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
         file.write(text)
+        file.flush()
+        os.fsync(file.fileno())  # otherwise a power cut can leave an empty file under the new name
     os.replace(new, path)
+
+
+def lines(process: subprocess.Popen):
+    """What a program prints, line by line, in pieces of at most MAX_LINE. It ends with the program, also when something
+    the program started keeps the output open."""
+    rest, ended, output = b"", None, process.stdout.fileno()
+    while True:
+        if ended is None and process.poll() is not None:
+            ended = time.monotonic()
+        if ended is not None and time.monotonic() - ended > LEFT_OPEN:
+            break
+        if not select.select([output], [], [], 0.5)[0]:
+            continue
+        part = os.read(output, 65536)
+        if not part:
+            break
+        rest += part
+        while b"\n" in part and b"\n" in rest[:MAX_LINE] or len(rest) >= MAX_LINE:
+            size = rest.find(b"\n", 0, MAX_LINE) + 1 or MAX_LINE
+            yield rest[:size].decode("utf-8", "replace")
+            rest = rest[size:]
+    if rest:
+        yield rest.decode("utf-8", "replace")
+
+
+def hashes(names: set) -> set:
+    """To know names again without storing them: the agent chooses some, and they could hold a secret."""
+    return {hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:16] for name in names}
 
 
 class Autopilot:
@@ -233,7 +303,8 @@ class Autopilot:
             raise Stop(f"the autopilot was never started for {key}")
         self.state = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
         self.repo = self.state["repo"]
-        self.boxed, self.modules, self.told, self.config = True, {}, False, {}
+        self.boxed, self.modules, self.told, self.config, self.open = True, {}, False, {}, []
+        self.drafts: dict = {}
         for folder in (HOME, self.dir):
             folder.chmod(0o700)
         try:
@@ -271,17 +342,70 @@ class Autopilot:
     def notify(self, text: str) -> None:
         notice(f"Autopilot: {self.repo}", text)
 
+    def clone(self, folder: Path) -> None:
+        """Under another name first: a clone that was cut off halfway must not look like a whole one."""
+        if (folder / ".git").exists():
+            return
+        new = folder.with_name(folder.name + ".new")
+        shutil.rmtree(new, ignore_errors=True)
+        run(["gh", "repo", "clone", self.repo, new], limit=3 * MAX_CALL)
+        new.rename(folder)
+
+    def unlock(self) -> None:
+        """A git that was killed leaves lock files, and every later one refuses to work. None of ours runs as long as this."""
+        for folder in (self.control, self.repo_dir):
+            for place, inner, files in os.walk(folder / ".git"):  # it takes no notice when a folder disappears meanwhile
+                if "objects" in inner:
+                    inner.remove("objects")  # only Git's own housekeeping locks something there, and it may take longer
+                for lock in (Path(place, name) for name in files if name.endswith(".lock")):
+                    with contextlib.suppress(FileNotFoundError):
+                        if time.time() - lock.lstat().st_mtime > MAX_CALL:
+                            lock.unlink()
+
     def git(self, *args, check: bool = True, cwd: Path | None = None, env: dict | None = None) -> str:
         """Runs in the control clone unless told otherwise, and never runs hooks a project or an agent put there."""
         safe = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
-        return run(["git", *safe, *args], cwd or self.control, check, env).stdout.strip()
+        ask = lambda: run(["git", *safe, *args], cwd or self.control, check, env).stdout.strip()  # noqa: E731
+        return self.patiently(ask) if "fetch" in args or args[0] == "ls-remote" else ask()
+
+    @staticmethod
+    def patiently(ask):
+        """Ask again after a failure that usually passes. Only for what changes nothing when it is done twice."""
+        for tries in itertools.count(1):
+            try:
+                return ask()
+            except Stop as exc:
+                if tries == github.TRIES or not github.TRANSIENT.search(f"{exc} {getattr(exc, 'said', '')}"):
+                    raise
+            time.sleep(github.pause(tries))
 
     def is_ancestor(self, older: str, newer: str, folder: Path | None = None) -> bool:
         return run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", older, newer], folder or self.control,
                    check=False).returncode == 0
 
-    def api(self, path: str):
-        return json.loads(run(["gh", "api", f"repos/{self.repo}/{path}"]).stdout)
+    def api(self, path: str, method: str = "GET", *fields: str) -> tuple:
+        """(headers, answer). A question is repeated after a short failure, an order never: the next round looks what became of it."""
+        def ask() -> tuple:
+            done = run(["gh", "api", f"repos/{self.repo}/{path}", "-i", *([] if method == "GET" else ["-X", method]), *fields], check=False, limit=MAX_ASK)
+            status, headers, body = github.parse(done.stdout)
+            if done.returncode:
+                said = f"{body}\n{done.stderr}"
+                until = github.wait_until(status, headers, said, time.time())
+                if until:
+                    raise Limited(until)
+                raise GitHubSays(f"{method} {path.split('?')[0]}", journal.ending(done.stderr or body).strip()[-300:], said)
+            try:
+                return headers, json.loads(body) if body.strip() else None
+            except ValueError as exc:
+                raise Stop("GitHub's answer is no JSON: unexpected EOF") from exc
+        return self.patiently(ask) if method == "GET" else ask()
+
+    def every(self, path: str, key: str | None = None) -> list:
+        """A whole list, however long. A part of one is never used: what is missing could be what matters."""
+        try:
+            return github.collect(lambda page: self.api(f"{path}{'&' if '?' in path else '?'}per_page={github.PAGE}&page={page}"), key)
+        except github.Incomplete as exc:
+            raise Stop(f"{exc} ({path.split('?')[0]})") from exc
 
     def show(self, revision: str, path: str) -> str:
         return run(["git", "--no-replace-objects", "show", f"{revision}:{path}"], self.control, check=False).stdout
@@ -299,8 +423,8 @@ class Autopilot:
                 if idle:
                     return
                 self.choose_login()
-                if not (self.control / ".git").exists():
-                    run(["gh", "repo", "clone", self.repo, self.control])
+                self.clone(self.control)
+                self.unlock()
                 if self.boxed and re.match(r"(ssh://)?git@github\.com[:/]", self.git("remote", "get-url", "origin")):
                     self.git("remote", "set-url", "origin", f"https://github.com/{self.repo}.git")  # where the token counts
                 while self.step():
@@ -313,12 +437,14 @@ class Autopilot:
                     self.stopped(str(exc))
             except isolation.Unavailable as exc:  # nothing ran, and nothing may run on this computer instead
                 self.stopped(f"no container for the agent: {exc}")
-            except Stop as exc:  # usually the network; the next round tries again
-                self.save(network_errors=self.state.get("network_errors", 0) + 1)
+            except Stop as exc:  # usually the network; a later round tries again
+                failures = self.state.get("network_errors", 0) + 1
+                until = max(exc.until if isinstance(exc, Limited) else 0, time.time() + github.round_pause(failures, EVERY))
+                self.save(network_errors=failures, wait_until=max(until, self.state.get("wait_until", 0)))
                 try:
                     self.log(f"will retry: {exc}")
-                    if self.state["network_errors"] == 30:
-                        self.tell_owner(f"30 rounds in a row failed: {exc}")
+                    if failures >= MAX_ROUNDS:
+                        self.stopped(f"{failures} rounds in a row failed: {exc}")
                 except journal.Unwritable as problem:
                     self.stopped(str(problem))
             except Exception as exc:  # a bug here must not start Claude every two minutes
@@ -353,7 +479,7 @@ class Autopilot:
         self.clean()
 
         task = self.state.get("task")
-        if task and not task["interrupted"] and self.newest_pull(task).get("state") == "MERGED":
+        if task and not task["interrupted"] and self.is_merged(task):
             self.save(task=None)  # the owner merged it
             task = None
         if task and task["interrupted"]:
@@ -370,15 +496,28 @@ class Autopilot:
 
         head = self.git("rev-parse", "origin/main")
         verdict, run_id = self.gate_run(head)
-        if verdict == "pending" and run_id:
+        if verdict == "pending":  # nothing is built on a main that nobody has judged
+            self.no_run("main", head, run_id)
+            return False
+        if verdict == "cancelled":
+            if self.newest_run.get("run_attempt", 1) >= MAX_RERUNS:
+                raise Blocked(f"the gate on main was cancelled {MAX_RERUNS} times, run {run_id}. Run it again on GitHub")
+            self.api(f"actions/runs/{run_id}/rerun", "POST")
             return False
         if verdict == "failed":
+            if task and self.wait_for_drafts(task["branch"] or " "):
+                return False
             return self.work(self.task_for("main is red"), (
                 f"The gate fails on main: run {run_id}, see {self.log_of(run_id)}. A new vulnerability in a "
                 "dependency is the usual cause. Fix it on a fix/ branch from origin/main and open a pull request."))
 
         name, finished = next_milestone(self.show("origin/main", "plan.md"))
         if name:
+            mine = self.newest_pull(task) if task else {}
+            if mine.get("state") == "OPEN" and mine["base"] != "main":
+                self.leave_to_owner(mine["number"], task["branch"], "aimed elsewhere", f"it is aimed at {mine['base']}, not at main")
+            if self.wait_for_drafts(f"feat/{name.lower()}-") or mine.get("state") == "OPEN" or any(b.startswith(f"feat/{name.lower()}-") for b in self.open) or self.merge_on_its_way():
+                return False  # done already, and GitHub does not show it everywhere yet, or it waits for the owner
             self.save(finished=False)
             return self.work(self.task_for(name), (
                 f"Do milestone {name} from plan.md. If a branch for it exists already, continue there."))
@@ -400,16 +539,51 @@ class Autopilot:
 
         For a pull request, only its own runs into main count: the same commit can also be in a pull request with
         another branch or target, which is judged by other rules."""
-        runs = [r for r in self.api(f"actions/workflows/gate.yml/runs?head_sha={sha}&per_page=50")["workflow_runs"]
+        try:
+            found = self.every(f"actions/workflows/gate.yml/runs?head_sha={sha}", "workflow_runs")
+        except GitHubSays as exc:
+            if "HTTP 404" in exc.said and self.state.get("network_errors"):  # not in the first round: a new project's can take a moment
+                raise Blocked(f"GitHub does not know {protection.GATE} in this repository, or the autopilot's login may not read its runs") from exc
+            raise
+        runs = [r for r in found
                 if r["head_branch"] == branch and (r["event"] == "pull_request") == (branch != "main")
-                and r["head_repository"]["full_name"] == self.repo
+                and (r["head_repository"] or {}).get("full_name") == self.repo
                 and (number is None or any(p["number"] == number and p["base"]["ref"] == "main" for p in r["pull_requests"]))]
         if not runs:
             return "pending", None
-        newest = self.newest_run = max(runs, key=lambda r: r["run_number"])
+        newest = self.newest_run = max(runs, key=lambda r: (r["run_number"], r.get("run_attempt", 1)))
         if newest["status"] != "completed":
             return "pending", newest["id"]
         return {"success": "passed", "cancelled": "cancelled"}.get(newest["conclusion"], "failed"), newest["id"]
+
+    def no_run(self, what: str, sha: str, run_id: int | None) -> None:
+        """Say it once when GitHub does not start a run or never ends it, for example because the account has no machines."""
+        seen = self.state.get("unjudged", {})
+        if run_id:
+            if github.age(self.newest_run.get("run_started_at")) > LONG_RUN and f"{sha} long" not in seen:
+                self.tell_owner(f"the gate run {run_id} for {what}, commit {sha[:12]}, has not finished for 6 hours, so nothing goes on there. Look at the Actions page")
+                self.save(unjudged={**dict(list(seen.items())[-20:]), f"{sha} long": 0})
+        elif sha not in seen:
+            self.save(unjudged={**dict(list(seen.items())[-20:]), sha: time.time()})
+        elif seen[sha] and time.time() - seen[sha] > NO_RUN:
+            self.tell_owner(f"GitHub has started no gate run for {what}, commit {sha[:12]}, so nothing goes on there. Look at the Actions page" + (
+                ", or run: gh workflow run gate.yml --ref main. The nightly run counts too" if what == "main" else ", or push to it again"))
+            self.save(unjudged={**seen, sha: 0})
+
+    def wait_for_drafts(self, start: str) -> bool:
+        """The owner made a draft of it, so nobody else works on it."""
+        found = {n: b for n, b in self.drafts.items() if b.startswith(start)}
+        for number, branch in found.items():
+            self.leave_to_owner(number, branch, "draft", "it is a draft, so its work is not started again")
+        return bool(found)
+
+    def merge_on_its_way(self) -> bool:
+        """Whether a pull request was merged a moment ago and main does not have it yet. Its milestone would be started twice."""
+        mine = self.state.get("merged", {})
+        if mine and time.time() - mine["at"] < LAG and not self.is_ancestor(mine["sha"], "origin/main"):
+            return True  # GitHub said so itself, whatever its lists say
+        _, pulls = self.api("pulls?state=closed&base=main&sort=updated&direction=desc&per_page=50")
+        return any(github.age(p["merged_at"]) < LAG and not self.is_ancestor(p["merge_commit_sha"], "origin/main") for p in pulls if p["merged_at"])
 
     def unproven(self, number: int, sha: str) -> str:
         """Why the newest gate run does not prove that main's own gate judged exactly this commit on exactly this main.
@@ -430,14 +604,14 @@ class Autopilot:
     def pull_requests(self, auto_merge: bool) -> bool | None:
         """Move open pull requests along. None when there is nothing left to wait for."""
         me = self.state["login"]
-        fields = "number,title,body,headRefName,headRefOid,author,isDraft,isCrossRepository"
-        pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "open", "--base", "main",
-                                "--limit", "100", "--json", fields]).stdout)
+        found = [p for p in self.every("pulls?state=open&base=main") if (p["head"]["repo"] or {}).get("full_name") == self.repo and p["user"]["login"] == me]
+        pulls = [{"number": p["number"], "title": p["title"], "body": p["body"] or "", "headRefName": p["head"]["ref"], "headRefOid": p["head"]["sha"]}
+                 for p in found if not p["draft"]]
+        self.drafts = {p["number"]: p["head"]["ref"] for p in found if p["draft"]}
+        self.open = [p["headRefName"] for p in pulls]
         waiting = False
         for pull in sorted(pulls, key=lambda p: p["number"]):
             number, branch, sha = pull["number"], pull["headRefName"], pull["headRefOid"]
-            if pull["isCrossRepository"] or pull["isDraft"] or pull["author"]["login"] != me:
-                continue
             if self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False) != sha:
                 return False  # pushed a moment ago; look again next round
             changed = [p for p in self.git("diff", "--name-only", "--no-renames", "-z", f"origin/main...{sha}").split("\0") if p]
@@ -445,22 +619,28 @@ class Autopilot:
             if reason:
                 waiting |= self.leave_to_owner(number, branch, sha, reason)
                 continue
+            skips = gate.skips_runs("", self.messages(sha))
+            if skips:  # no session can take them out of commits that are on GitHub
+                waiting |= self.leave_to_owner(number, branch, sha, f"{skips[0]}. Put the work into new commits, or merge it yourself with another message")
+                continue
             if not self.is_ancestor("origin/main", sha):
-                done = run(["gh", "api", "-X", "PUT", f"repos/{self.repo}/pulls/{number}/update-branch",
-                            "-f", f"expected_head_sha={sha}"], check=False)
-                if done.returncode == 0:
+                try:
+                    self.api(f"pulls/{number}/update-branch", "PUT", "-f", f"expected_head_sha={sha}")
                     self.log(f"PR #{number}: brought up to date with main")
                     waiting = True
                     continue
-                if "workflow" in done.stderr.lower():  # its token may not write workflows, not even those of main
+                except GitHubSays as exc:
+                    problem = exc
+                if "workflow" in problem.said.lower():  # its token may not write workflows, not even those of main
                     waiting |= self.leave_to_owner(number, branch, sha, "main changed a workflow; press 'Update branch' on GitHub")
                     continue
-                if "conflict" not in (done.stdout + done.stderr).lower():
-                    raise Stop(f"could not update PR #{number}: {done.stderr.strip()}")
+                if "conflict" not in problem.said.lower():
+                    raise problem
                 return self.work(self.task_for(f"PR #{number}", branch), (
                     f"PR #{number} (branch {branch}) conflicts with main. Merge origin/main into it, resolve the conflicts "
                     "without losing either side, run ./verify and commit."))
             verdict, run_id = self.gate_run(sha, branch, number)
+            judged = self.newest_run if run_id else {}
             if verdict == "passed" and self.aimed_elsewhere(number, branch):
                 waiting |= self.leave_to_owner(number, branch, sha, "its branch was also aimed at a branch other than main")
                 continue
@@ -469,6 +649,7 @@ class Autopilot:
                 errors = gate.judge_pr(
                     pull["title"], pull["body"], branch, str(number), changed, self.show("origin/main", "plan.md"),
                     self.show(sha, "plan.md"), inline_tests=gate.has_inline_tests(self.control, "origin/main", sha, changed))
+                errors += gate.skips_runs(pull["title"], "")
                 if errors:
                     return self.work(self.task_for(f"PR #{number}", branch), (
                         f"Your PR #{number} (branch {branch}) breaks the pull request rules. Fix them:\n- " + "\n- ".join(errors)))
@@ -508,8 +689,18 @@ class Autopilot:
                         return self.work(self.task_for(f"PR #{number}", branch), (
                             f"The independent review did not accept your PR #{number} (branch {branch}). /work/task/review.txt says why. "
                             "Repair what is wrong, with a test of your own for it, run ./verify and commit to the same branch."))
-                self.merge(number, sha)
-                self.save(task=None)
+                if self.changed_meanwhile(pull, judged):
+                    self.log(f"PR #{number}: it, its gate run or main changed while it was judged, so it is judged again")
+                    return False
+                try:
+                    merged = self.merge(pull)
+                except GitHubSays as exc:
+                    if "HTTP 405" not in exc.said or "try the merge again" in exc.said:
+                        raise
+                    self.leave_to_owner(number, branch, sha, f"GitHub refuses to merge it: {exc.text}")
+                    waiting = True
+                    continue
+                self.save(task=None, merged={"sha": merged, "at": time.time()})
                 self.log(f"PR #{number}: merged ({branch})")
                 return True
             if verdict == "failed":
@@ -517,13 +708,36 @@ class Autopilot:
                     f"The gate failed on your PR #{number} (branch {branch}), run {run_id}. See {self.log_of(run_id)}. "
                     "Fix the cause, run ./verify and commit to the same branch."))
             if verdict == "cancelled":
-                run(["gh", "run", "rerun", run_id, "-R", self.repo])
+                if self.newest_run.get("run_attempt", 1) >= MAX_RERUNS:
+                    waiting |= self.leave_to_owner(number, branch, sha, f"its gate run was cancelled {MAX_RERUNS} times")
+                    continue
+                self.api(f"actions/runs/{run_id}/rerun", "POST")
+            if verdict == "pending":
+                self.no_run(f"PR #{number}", sha, run_id)
             waiting = True
         return False if waiting else None
 
-    def merge(self, number: int, sha: str) -> None:
+    def messages(self, sha: str) -> str:
+        return self.git("log", "--reverse", "--format=* %B", f"origin/main..{sha}")
+
+    def merge(self, pull: dict) -> str:
+        """The new commit on main. Its message is given, because otherwise settings of the repository decide whether the text
+        of the pull request gets into it, where its words could make GitHub skip the run on main."""
+        number, sha = pull["number"], pull["headRefOid"]
         self.log(f"PR #{number}: gate green, merging")  # first: no merge that is not written down
-        run(["gh", "pr", "merge", number, "-R", self.repo, "--squash", "--match-head-commit", sha])
+        _, answer = self.api(f"pulls/{number}/merge", "PUT", "-f", f"sha={sha}", "-f", "merge_method=squash",  # GitHub refuses when there is a newer commit
+                             "-f", f"commit_title={pull['title']} (#{number})", "-f", f"commit_message={self.messages(sha)[:60_000]}")
+        return (answer or {}).get("sha") or ""
+
+    def changed_meanwhile(self, pull: dict, judged: dict) -> bool:
+        """A last look at everything that the decision rests on and that somebody else can change."""
+        number, branch, sha = pull["number"], pull["headRefName"], pull["headRefOid"]
+        _, now = self.api(f"pulls/{number}")
+        have = (now["state"], now["draft"], now["base"]["ref"], now["head"]["sha"], now["title"], now["body"] or "")
+        main = self.git("ls-remote", "origin", "refs/heads/main").split("\t")[0]
+        return have != ("open", False, "main", sha, pull["title"], pull["body"]) or main != self.git("rev-parse", "origin/main") \
+            or self.gate_run(sha, branch, number) != ("passed", judged["id"]) or self.newest_run.get("run_attempt") != judged.get("run_attempt") \
+            or self.aimed_elsewhere(number, branch)
 
     # ------------------------------------------------------------------ independent acceptance
 
@@ -679,7 +893,7 @@ class Autopilot:
     def diff(self, old: str, new: str) -> str:
         """All of a change, also of files that look binary, because anything left out could hide code."""
         plain = ["git", "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", old, new]
-        parts = [subprocess.run([*plain, how], cwd=self.control, capture_output=True, check=True, stdin=subprocess.DEVNULL).stdout for how in ("--name-status", "--text")]
+        parts = [subprocess.run([*plain, how], cwd=self.control, capture_output=True, check=True, stdin=subprocess.DEVNULL, timeout=MAX_CALL).stdout for how in ("--name-status", "--text")]
         text = b"\n\n".join(parts).decode(errors="replace").replace("\r", "\\r")  # not as a new line, which could look like Git's own
         if len(text) > MAX_DIFF:
             raise Blocked(f"the change from {old[:12]} to {new[:12]} is too large to review: more than {MAX_DIFF} characters. Merge its pull request yourself, "
@@ -729,11 +943,7 @@ class Autopilot:
         """GitHub lists a run under a pull request's current target, not the one it ran against. The target's gate.yml
         decides what ran, so a branch that ever had another target cannot be trusted to have passed main's gate.
         GitHub has several events for a changed target, some automatic, so any event about a base counts."""
-        pulls = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "all", "--head", branch, "--limit", "100",
-                                "--json", "number,baseRefName"]).stdout)
-        events = run(["gh", "api", "--paginate", f"repos/{self.repo}/issues/{number}/events?per_page=100", "--jq",
-                      ".[].event"]).stdout.split()
-        return any(p["baseRefName"] != "main" for p in pulls) or any("base" in e for e in events)
+        return any(p["base"] != "main" for p in self.pulls_of(branch)) or any("base" in e["event"] for e in self.every(f"issues/{number}/events"))
 
     def leave_to_owner(self, number: int, branch: str, sha: str, reason: str) -> bool:
         """Say it once for each commit. True when the current task cannot continue without this pull request."""
@@ -819,8 +1029,8 @@ class Autopilot:
     def pulls_of(self, branch: str) -> list:
         """Every pull request from this branch of this repository, ours or not. GitHub itself leaves out forks here:
         anybody can open many pull requests from a fork whose branch has the same name."""
-        found = self.api(f"pulls?state=all&head={self.repo.split('/')[0]}:{branch}&per_page=100")
-        return [{"number": p["number"], "state": "MERGED" if p["merged_at"] else p["state"].upper(), "draft": p["draft"],
+        found = self.every(f"pulls?state=all&head={self.repo.split('/')[0]}:{branch}")
+        return [{"number": p["number"], "base": p["base"]["ref"], "state": "MERGED" if p["merged_at"] else p["state"].upper(), "draft": p["draft"],
                  "ours": p["user"]["login"] == self.state["login"]}
                 for p in found if (p["head"]["repo"] or {}).get("full_name") == self.repo]
 
@@ -828,11 +1038,15 @@ class Autopilot:
         pulls = [p for p in self.pulls_of(task["branch"]) if p["ours"]] if task.get("branch") else []
         return max(pulls, key=lambda p: p["number"], default={})
 
+    def is_merged(self, task: dict) -> bool:
+        """Not by a pull request that was merged before the task took a branch of the same name."""
+        pull = self.newest_pull(task)
+        return pull.get("state") == "MERGED" and pull["number"] > task.get("old", 0)
+
     def prepare(self, task: dict) -> None:
         """Only with isolation: none. Put the agent's clone on the task's branch, or on the newest main for new work."""
         repo = self.repo_dir
-        if not (repo / ".git").exists():
-            run(["gh", "repo", "clone", self.repo, repo])
+        self.clone(repo)
         self.git("fetch", "-q", "--prune", "origin", cwd=repo)
         if not task["branch"]:
             self.git("switch", "-q", "--detach", "origin/main", cwd=repo)
@@ -852,7 +1066,11 @@ class Autopilot:
             self.git("add", "-A", cwd=repo)
             self.git("commit", "-q", "-m", f"wip: unfinished work on {task['name']}", cwd=repo)
         if branch and branch not in ("main", "master"):
-            task["branch"] = self.allowed(branch)
+            if self.allowed(branch) != task["branch"]:
+                task["branch"] = branch
+                with contextlib.suppress(Stop):  # the work is safe here
+                    old = self.newest_pull(task)
+                    task["old"] = old["number"] if old.get("state") == "MERGED" else 0
 
     def allowed(self, branch: str) -> str:
         """Its name goes into the log, the state and to GitHub as it is."""
@@ -918,8 +1136,11 @@ class Autopilot:
                 file = Path(folder, "work")
                 file.write_bytes(bundle)
                 self.git("-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", file, f"+refs/heads/{branch}:refs/agent/{branch}")
-        if not self.not_ours(task, branch):
-            task["branch"] = branch
+        try:
+            if not self.not_ours(task, branch):
+                task["branch"] = branch
+        except Stop as exc:  # the work is safe here; 'publish' asks again
+            self.log(f"{task['name']}: could not ask GitHub about branch {branch}: {exc}")
         sha = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False) or \
             self.git("rev-parse", "-q", "--verify", f"origin/{branch}", check=False)
         return (branch, sha, *self.presentable(said["pull"])) if sha else None
@@ -970,6 +1191,10 @@ class Autopilot:
         foreign = self.not_ours(task, branch)
         if foreign:
             return foreign
+        task["branch"] = branch
+        skips = gate.skips_runs(text.strip().partition("\n")[0], self.git("log", "--format=%B", f"origin/main..{sha}"))
+        if skips:
+            return f"{skips[0]}. Make a new branch from origin/main with the same work and other words."
         if not self.git("merge-base", "origin/main", sha, check=False):
             return f"branch {branch} has nothing in common with main. Make a new branch from origin/main with the same work."
         # Every commit, and for a merge every file that differs from all its parents. Then the result as a whole.
@@ -998,11 +1223,10 @@ class Autopilot:
             description = Path(folder, "body.md")
             description.write_text(body, encoding="utf-8")
             if pull.get("state") != "OPEN":
-                pull = json.loads(run(["gh", "api", f"repos/{self.repo}/pulls", "-f", "base=main", "-f", f"head={branch}", "-f", f"title={title}",
-                                       "-F", f"body=@{description}"]).stdout)
+                _, pull = self.api("pulls", "POST", "-f", "base=main", "-f", f"head={branch}", "-f", f"title={title}", "-F", f"body=@{description}")
                 self.log(f"PR #{pull['number']}: opened for {branch}")
             elif title and body:
-                run(["gh", "api", "-X", "PATCH", f"repos/{self.repo}/pulls/{pull['number']}", "-f", f"title={title}", "-F", f"body=@{description}"])
+                self.api(f"pulls/{pull['number']}", "PATCH", "-f", f"title={title}", "-F", f"body=@{description}")
         if not done:
             self.fill_in_number(branch, sha, pull["number"])
         self.git("update-ref", "-d", f"refs/agent/{branch}")
@@ -1062,8 +1286,7 @@ class Autopilot:
         result, resets, limited, loose, long = None, None, False, "", False
         self.journal.write("agent.log", f"--- {name}")
         late = threading.Event()
-        process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
         def stop() -> None:
             late.set()
@@ -1074,11 +1297,11 @@ class Autopilot:
         timer = threading.Timer(longest, stop)
         timer.start()
         try:
-            for line in iter(lambda: process.stdout.readline(MAX_LINE), ""):
+            for line in lines(process):
                 try:
                     event = json.loads(line)
                 except (ValueError, RecursionError):  # an error message, perhaps with half a secret in each line
-                    if not long and len(line) < MAX_LINE:  # otherwise a piece of an event
+                    if not long and len(line.encode()) < MAX_LINE:  # otherwise a piece of an event
                         loose = (loose + line)[-30_000:]
                     long = not line.endswith("\n")
                     self.journal.write("agent.log", f"prints {len(line)} characters")
@@ -1123,25 +1346,37 @@ class Autopilot:
 
     def clean(self) -> None:
         """Delete branches whose pull request was merged, but only when they hold nothing beyond what was merged."""
-        merged = json.loads(run(["gh", "pr", "list", "-R", self.repo, "--state", "merged", "--base", "main", "--limit", "200",
-                                 "--json", "number,headRefName,headRefOid,isCrossRepository"]).stdout)
         remote = {}
         for line in self.git("ls-remote", "--heads", "origin").splitlines():
             sha, ref = line.split("\t")
             remote[ref.replace("refs/heads/", "", 1)] = sha
-        for pull in merged:
-            branch, sha = pull["headRefName"], pull["headRefOid"]
-            if pull["isCrossRepository"] or branch in ("main", "master"):
-                continue
-            if remote.get(branch) == sha:
-                # the lease makes GitHub refuse if someone pushed in the meantime
-                self.git("push", "-q", f"--force-with-lease=refs/heads/{branch}:{sha}", "origin", f":refs/heads/{branch}")
-                self.log(f"deleted branch {branch} on GitHub (PR #{pull['number']} is merged)")
-            for folder in ([] if self.boxed else [self.repo_dir]) + [Path(self.state["folder"])]:
-                self.clean_local(folder, branch, sha)
-            kept = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False)
-            if kept and self.is_ancestor(kept, sha):
-                self.git("update-ref", "-d", f"refs/agent/{branch}")
+        folders = [f for f in ([] if self.boxed else [self.repo_dir]) + [Path(self.state["folder"])] if (f / ".git").exists()]
+        known = self.state.get("cleaned", [])
+        for page in range(1, github.MAX_PAGES + 1):  # the newest first, until no branch is left that could belong to one
+            left = {*remote, *self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/agent").split()}
+            for folder in folders:
+                left |= set(self.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads", cwd=folder).split())
+            if not left - {"main", "master"} or page > 1 and hashes(left) <= set(known):
+                return  # all pages were read for these before, and a new merge is on the first one
+            headers, pulls = self.api(f"pulls?state=closed&base=main&sort=updated&direction=desc&per_page={github.PAGE}&page={page}")
+            for pull in pulls:
+                number, branch, sha = pull["number"], pull["head"]["ref"], pull["head"]["sha"]
+                if not pull["merged_at"] or (pull["head"]["repo"] or {}).get("full_name") != self.repo or branch in ("main", "master"):
+                    continue
+                if remote.get(branch) == sha:
+                    # the lease makes GitHub refuse if someone pushed in the meantime
+                    self.git("push", "-q", f"--force-with-lease=refs/heads/{branch}:{sha}", "origin", f":refs/heads/{branch}")
+                    del remote[branch]
+                    self.log(f"deleted branch {branch} on GitHub (PR #{number} is merged)")
+                for folder in folders:
+                    self.clean_local(folder, branch, sha)
+                kept = self.git("rev-parse", "-q", "--verify", f"refs/agent/{branch}", check=False)
+                if kept and self.is_ancestor(kept, sha):
+                    self.git("update-ref", "-d", f"refs/agent/{branch}")
+            if 'rel="next"' not in headers.get("link", ""):
+                break
+        if sorted(hashes(left)) != known:
+            self.save(cleaned=sorted(hashes(left)))
 
     def clean_local(self, folder: Path, branch: str, sha: str) -> None:
         if not (folder / ".git").exists():
@@ -1224,7 +1459,7 @@ def register(folder: Path) -> str:
         isolated = gate.parse_config(text)["isolation"]
     except gate.ConfigError:
         isolated = "container"  # the first round says what is wrong with the file
-    private(path, json.dumps({**old, "repo": repo, "login": login, "folder": str(folder), "isolation": isolated, "blocked": None}, indent=2) + "\n")
+    private(path, json.dumps({**old, "repo": repo, "login": login, "folder": str(folder), "isolation": isolated, "blocked": None, "network_errors": 0, "wait_until": 0}, indent=2) + "\n")
     return key
 
 
@@ -1275,7 +1510,12 @@ def main(argv: list) -> int:
         if args.command == "tick":
             pilot = None
             try:
-                pilot = Autopilot(args.key)
+                try:
+                    pilot = Autopilot(args.key)
+                except (ValueError, KeyError, AttributeError, Stop) as exc:
+                    if hourly():
+                        notice(f"Autopilot: {args.key}", "it does nothing, because its state.json cannot be read. Delete the file and run start again")
+                    raise Stop(f"{HOME / args.key / 'state.json'} cannot be read: {type(exc).__name__}") from exc
                 pilot.tick()
             except OSError as exc:
                 if hourly() and not (pilot and pilot.told):
@@ -1296,12 +1536,13 @@ def main(argv: list) -> int:
                 if not lock:
                     raise Stop(BUSY)
                 pilot.choose_login()
+                pilot.state.pop("cleaned", None)  # look at everything
                 pilot.clean()
         elif args.command == "resume":
             task = pilot.state.get("task")
             if task:
                 task.update(attempts=0, errors=0)
-            pilot.save(blocked=None, wait_until=0, task=task, reviews={
+            pilot.save(blocked=None, wait_until=0, network_errors=0, task=task, reviews={
                 n: r if r.get("accepted") else {"earlier": acceptance.so_far(r)} for n, r in pilot.state.get("reviews", {}).items()})
             print("It continues within two minutes.")
         else:

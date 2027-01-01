@@ -2,6 +2,20 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.5.0
+
+- **The autopilot reads GitHub's lists to the end.** Before, finished work behind 100 other pull requests was started again, and old merged branches were never cleaned up. A list that GitHub shows only in part decides nothing.
+- **Every call to Git and GitHub has a time limit.** A question is asked up to three times, an order only once: the next round looks what became of it. When rounds keep failing, the pauses grow to an hour, and after 30 in a row the autopilot stops and asks you. When GitHub names a time to wait, it waits that long.
+- **Nothing new starts on a `main` that no gate run has judged.** After half an hour without a run it tells you.
+- **The words that make GitHub skip a run are refused** in the title of a pull request and in commit messages, for example `[skip ci]`. After the merge they would leave `main` unjudged.
+- **One more look right before a merge:** a new commit, another target, title or text, another gate run or a newer `main` means that everything is judged again.
+- **A cancelled gate run is repeated at most twice.** Then the pull request waits for you.
+- **What needs you is told at once,** and costs no session: a milestone whose pull request is a draft, a merge that GitHub refuses, a repository without `gate.yml`, a gate run that has not finished for 6 hours.
+- The message of a merge holds the title and the commits, no longer the text of the pull request.
+- `gate.yml` can be started by hand: `gh workflow run gate.yml --ref main`. For any other branch or tag such a run fails, because it skips the pull request rules.
+
+**Before you update:** a commit or title with `[skip ci]` or one of its other forms now fails the gate. After a day without a connection, the autopilot needs `resume`. Going back to an older version needs no change to its files.
+
 ## 3.4.0
 
 - **Docker images are part of the gate.** List them under `images` in `harness.yaml`. Each one is built on a CI machine of its own, scanned for known vulnerabilities and secrets, and refused when it runs as administrator. Then your `image-test.sh` starts it and checks a real answer.

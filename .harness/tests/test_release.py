@@ -46,6 +46,8 @@ class Tags(unittest.TestCase):
                              ([gate_run(conclusion="cancelled")], "'cancelled'"), ([gate_run(), gate_run(run_number=6, conclusion="failure")], "'failure'")):
             self.assertIn(reason, "\n".join(release.judge_runs(runs, SHA)), runs)
         self.assertEqual(release.judge_runs([gate_run(conclusion="failure"), gate_run(run_number=6, event="schedule")], SHA), [])
+        self.assertEqual(release.judge_runs([gate_run(run_number=6, event="workflow_dispatch")], SHA), [])
+        self.assertTrue(release.judge_runs([gate_run(), gate_run(run_number=6, event="workflow_dispatch", conclusion="failure")], SHA))
 
 
 class Check(test_gate.Project):

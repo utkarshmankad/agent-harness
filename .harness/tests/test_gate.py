@@ -421,6 +421,19 @@ class PullRequests(unittest.TestCase):
             self.rejected(f"{path}: Dependabot may not", changed=[path], **args)
 
 
+class StartedByHand(unittest.TestCase):
+    def test_only_a_run_for_main_can_pass(self):
+        """Such a run knows no pull request and skips its rules, but its check would count for the same commit in one."""
+        text = (ROOT / ".github/workflows/gate.yml").read_text(encoding="utf-8")
+        first = text[text.index("    name: Harness gate\n"):].split("    steps:\n", 1)[1].split("      - *checkout", 1)[0]
+        self.assertNotIn("if:", first)  # a skipped step would pass
+        script = first.split("run: ", 1)[1].strip().strip("'")
+        for event, ref, code in (("workflow_dispatch", "refs/heads/fix/x", 1), ("workflow_dispatch", "refs/tags/main", 1), ("workflow_dispatch", "refs/heads/main", 0),
+                                 ("workflow_dispatch", "refs/heads/main2", 1), ("pull_request", "refs/pull/1/merge", 0), ("push", "refs/heads/main", 0), ("schedule", "refs/heads/main", 0)):
+            done = subprocess.run(["bash", "-e", "-c", script], env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF": ref}, capture_output=True, text=True)
+            self.assertEqual(done.returncode, code, (event, ref, done.stderr))
+
+
 class Dependabot(Project):
     def test_workflows_get_only_new_versions(self):
         who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
@@ -443,6 +456,21 @@ class Dependabot(Project):
             done = self.sh(sys.executable, ".harness/gate.py", "pr")
             self.assertEqual(done.returncode == 0, fine, (text, done.stdout + done.stderr))
             self.assertEqual("may only change the version of an action" in done.stdout, not fine, done.stdout)
+            self.sh("git", "reset", "-q", "--hard", "main")
+
+    def test_words_that_make_github_skip_the_next_run(self):
+        """In this command for everybody, because after a squash they are the message on main."""
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
+        self.env.update(who, PR_AUTHOR="dependabot[bot]", HEAD_REF="dependabot/x", BASE_SHA="main", HEAD_SHA="HEAD")
+        self.sh("git", "add", "-A")
+        self.sh("git", "commit", "-qm", "x")
+        self.sh("git", "switch", "-qc", "bump")
+        for title, message, fine in (("x", "y", True), ("x [skip ci]", "y", False), ("x", "y\n\n[no ci]", False)):
+            self.sh("git", "commit", "-q", "--allow-empty", "-m", message)
+            self.env["PR_TITLE"] = title
+            done = self.sh(sys.executable, ".harness/gate.py", "pr")
+            self.assertEqual(done.returncode == 0, fine, done.stdout + done.stderr)
+            self.assertEqual("makes GitHub skip the gate" in done.stdout, not fine, done.stdout)
             self.sh("git", "reset", "-q", "--hard", "main")
 
     def test_every_module_is_covered(self):

@@ -443,7 +443,7 @@ class WholeAutopilot(test_autopilot.Pilot):
         done = self.round(OFFLINE=f"push to https://x:{GH}@" + "github.com failed")
         self.assertIn("will retry", (self.home / "autopilot.log").read_text())
         self.assertNoSecret(done.stdout, done.stderr)
-        (self.dir / "github.json").write_text(json.dumps({"pulls": [{"state": "OPEN", "headRefName": "x"}], "runs": {}, "main": "success"}))
+        self.github(odd=True)  # an answer that nobody has thought of
         done = self.round(code=1)
         self.assertIn("the autopilot itself failed", self.state["blocked"])
         self.assertIn("in step", (self.home / "autopilot.log").read_text())  # enough to find the mistake
