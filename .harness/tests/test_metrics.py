@@ -285,27 +285,88 @@ class WholeWay(test_recovery.Recovery):
                 self.tick(again=True)
                 self.assertEqual((self.value("merges_by_the_owner"), self.value("merges_by_the_autopilot")), want)
 
+    def judged(self):
+        """Pull request 1 was judged here, and no task is about it. Nothing else can start, because main waits for its run."""
+        self.fresh()
+        self.finished()
+        self.github(gate="cancelled", attempt=9, main="pending")
+        self.tick()
+
+    def becomes(self, **changes):
+        self.github(pulls=[{**self.db()["pulls"][0], **changes}])
+
+    def questions(self):
+        return len([c for c in self.asked("/pulls/1 ") if "PUT" not in c])
+
     def test_a_merge_counts_without_a_task(self):
         for lost in (True, False):
             with self.subTest(lost):
-                self.fresh()
-                self.finished(**({} if lost else {"isDraft": False}))
-                self.github(**({"unheard": "PUT .*/merge$"} if lost else {"gate": "cancelled", "attempt": 9}))
-                self.tick()
-                if not lost:
-                    self.github(pulls=[{**self.db()["pulls"][0], "state": "MERGED", "merge": self.main()}])
-                self.tick()
-                self.tick()
+                self.judged()
+                if lost:
+                    self.github(gate="success", unheard="PUT .*/merge$")
+                    self.tick(again=True)
+                else:
+                    self.becomes(state="MERGED", merge=self.main())
+                self.tick(again=True)
                 self.assertEqual((self.value("merges_by_the_owner"), self.value("merges_by_the_autopilot")), (0, 1) if lost else (1, 0))
 
-    def test_a_closed_pull_request_is_asked_for_once(self):
-        self.finished()
-        self.github(gate="cancelled", attempt=9)
-        self.tick()
-        self.github(pulls=[{**self.db()["pulls"][0], "state": "CLOSED"}])
-        for _ in range(3):
-            self.tick()
-        self.assertEqual(len([c for c in self.asked("/pulls/1 ") if "PUT" not in c]), 1)
+    def test_an_order_that_never_left_or_was_for_another_commit_is_not_ours(self):
+        for name, trouble, head in (("no network", {"stderr": "error connecting to api.github.com"}, {}), ("newer commit", {"status": 502, "says": "Server Error"}, {"headRefOid": "b" * 40})):
+            with self.subTest(name):
+                self.judged()
+                self.github(gate="success", trouble=[{"on": "PUT .*/merge$", "times": 1, **trouble}])
+                self.tick(again=True)
+                self.becomes(state="MERGED", merge=self.main(), **head)
+                self.tick(again=True)
+                self.assertEqual((self.value("merges_by_the_owner"), self.value("merges_by_the_autopilot")), (1, 0))
+
+    def test_a_pull_request_that_is_gone_is_asked_for_once(self):
+        for name, change in (("closed", {"state": "CLOSED"}), ("elsewhere", {"baseRefName": "other"}), ("404", None)):
+            with self.subTest(name):
+                self.judged()
+                self.becomes(**(change or {"state": "CLOSED"}))
+                if not change:
+                    self.github(trouble=[{"on": r"GET .*/pulls/1$", "times": 9, "status": 404, "says": "Not Found"}])
+                for _ in range(3):
+                    self.tick(again=True)
+                self.assertEqual(self.questions(), 1)
+
+    def test_a_question_for_the_metrics_is_never_in_the_way(self):
+        """It is asked after the work, once in a round, and no answer to it stops anything."""
+        real = autopilot.Autopilot.api
+        for name, answer in (("nothing", None), ("a list", []), ("no head", {"merged_at": "2026-01-01T00:00:00Z", "created_at": None, "head": None}), ("a number", {"merged_at": 5, "created_at": 5, "head": {"ref": 5, "sha": 5}}),
+                             ("trouble", 502), ("a limit", 429)):
+            with self.subTest(name):
+                self.judged()
+                self.becomes(state="CLOSED")
+                if isinstance(answer, int):
+                    self.github(trouble=[{"on": r"GET .*/pulls/1$", "times": 9, "status": answer, "says": "x"}])
+                with mock.patch.object(autopilot.Autopilot, "api", lambda pilot, path, *more, **how: ({}, answer) if path == "pulls/1" and not isinstance(answer, int) else real(pilot, path, *more, **how)):
+                    self.tick(again=True)
+                self.assertFalse(self.state.get("blocked"))
+                self.assertEqual(self.state["network_errors"], 0)
+                self.assertEqual(self.questions(), 1 if isinstance(answer, int) else 0)
+
+    def test_a_pull_request_that_was_opened_again(self):
+        self.judged()
+        self.becomes(state="CLOSED")
+        self.tick(again=True)
+        self.becomes(state="OPEN")
+        self.github(attempt=10)  # its new gate run
+        self.tick(again=True)
+        self.becomes(state="MERGED", merge=self.main())
+        self.tick(again=True)
+        self.assertEqual(self.value("merges_by_the_owner"), 1)
+
+    def test_written_again_is_said_only_after_writing(self):
+        self.judged()
+        self.set_state(metrics_broken="x")
+        self.tick(again=True)
+        log = self.home / "autopilot.log"
+        self.assertNotIn("can be written again", log.read_text())
+        self.github(attempt=10)
+        self.tick(again=True)
+        self.assertIn("can be written again", log.read_text())
 
     def test_github_answers_once_about_a_merge(self):
         """A second answer could be another one, and it could fail."""
@@ -413,6 +474,14 @@ class Reviews(test_isolation.Flow):
         self.assertGreater(found["reviewer_seconds"]["value"] + 1, 0)
         roles = [e.get("role") for e in metrics.Metrics(self.home, "me/demo").read() if e["event"] == "session_ended"]
         self.assertEqual((roles[:2], roles.count("author")), (["author", "reviewer"], 2))
+
+    def test_a_rejection_by_a_test_of_the_owner_is_not_the_reviewers(self):
+        self.push_main({"docs/acceptance/m01.sh": "exit 1\n"})
+        self.agent_does(["did not accept your PR", {"says": "BLOCKED: stop here"}],
+                        ["Do milestone M01", {"branch": "feat/m01-x", "files": {"b.txt": "1"}, "done": "M01", "pull": "feat(m01): x" + test_isolation.BODY}])
+        self.tick()
+        found = metrics.report(metrics.Metrics(self.home, "me/demo").read(), "me/demo")["values"]
+        self.assertEqual((found["your_tests_rejected"]["value"], found["reviews_rejected"]["value"]), (1, None), (self.home / "autopilot.log").read_text())
 
     def test_a_review_after_a_usage_limit_counts(self):
         """A limit without an end gives the try back, so the next review has the same number."""

@@ -95,6 +95,7 @@ class Metrics:
     def __init__(self, folder: Path, project: str):
         self.dir, self.project, self.broken = folder, project, ""
         self.seen: dict | None = None
+        self.wrote = False
 
     def read(self) -> list:
         """Every event once, in the order of time. A line that was cut off by a crash, or of a newer version, is passed over."""
@@ -124,15 +125,15 @@ class Metrics:
                 self.broken = exc.strerror or type(exc).__name__
         return self.seen or {}
 
-    def ordered(self, number: int) -> bool:
-        """Whether the last order to merge this pull request got no clear no. Then a merge is ours, though its answer was lost."""
-        orders = [e.get("order") for e in self.known().values() if e["event"] == "merge_ordered" and e.get("pr") == number]
-        return bool(orders) and f"merge_refused:{orders[-1]}" not in self.known()
+    def ordered(self, number: int, commit) -> bool:
+        """Whether the last order to merge this pull request was for this commit and got no clear no. Then a merge is ours, though its answer was lost."""
+        orders = [e for e in self.known().values() if e["event"] == "merge_ordered" and e.get("pr") == number]
+        return bool(orders) and orders[-1].get("commit") == commit and f"merge_refused:{orders[-1].get('order')}" not in self.known()
 
     def unsettled(self) -> set:
         """Pull requests that were judged here and of which no end is known."""
-        found = self.known().values()
-        return {e["pr"] for e in found if e["event"] in ("gate_ended", "merge_ordered") and e.get("pr")} - {e.get("pr") for e in found if e["event"] in ("merged", "closed")}
+        last = {e["pr"]: e["event"] for e in self.known().values() if e.get("pr") and e["event"] in ("gate_ended", "merge_ordered", "merged", "closed")}
+        return {number for number, event in last.items() if event not in ("merged", "closed")}
 
     def record(self, kind: str, key: str, **fields) -> None:
         """Never stops the autopilot: a missing number is no reason to leave work undone. `broken` says that one is missing."""
@@ -149,7 +150,7 @@ class Metrics:
                     raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
             finally:
                 os.close(file)
-            self.seen[row["id"]] = row
+            self.seen[row["id"]], self.wrote = row, True
         except OSError as exc:
             self.broken = exc.strerror or type(exc).__name__
 

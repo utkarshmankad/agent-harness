@@ -313,6 +313,7 @@ class Autopilot:
         self.boxed, self.modules, self.told, self.config, self.open = True, {}, False, {}, []
         self.drafts: dict = {}
         self.newest_run: dict = {}
+        self.listed: set | None = None
         self.metrics, self.calls, self.usage = metrics.Metrics(self.dir, self.repo), {"failed": 0, "repeated": 0, "limited": 0}, {}
         for folder in (HOME, self.dir):
             folder.chmod(0o700)
@@ -394,7 +395,7 @@ class Autopilot:
         return run(["git", "--no-replace-objects", "merge-base", "--is-ancestor", older, newer], folder or self.control,
                    check=False).returncode == 0
 
-    def api(self, path: str, method: str = "GET", *fields: str) -> tuple:
+    def api(self, path: str, method: str = "GET", *fields: str, patient: bool = True) -> tuple:
         """(headers, answer). A question is repeated after a short failure, an order never: the next round looks what became of it."""
         def ask() -> tuple:
             done = run(["gh", "api", f"repos/{self.repo}/{path}", "-i", *([] if method == "GET" else ["-X", method]), *fields], check=False, limit=MAX_ASK)
@@ -409,7 +410,7 @@ class Autopilot:
                 return headers, json.loads(body) if body.strip() else None
             except ValueError as exc:
                 raise Stop("GitHub's answer is no JSON: unexpected EOF") from exc
-        if method == "GET":
+        if method == "GET" and patient:
             return self.patiently(ask)
         try:
             return ask()
@@ -450,6 +451,7 @@ class Autopilot:
                 if self.state.get("network_errors"):
                     self.metrics.record("recovered", self.state.get("outage") or uuid.uuid4().hex, rounds=self.state["network_errors"])
                 self.save(network_errors=0)
+                self.settle()
             except Blocked as exc:
                 self.stopped(str(exc))
             except journal.Unwritable as exc:
@@ -474,7 +476,7 @@ class Autopilot:
             finally:
                 if any(self.calls.values()):
                     self.metrics.record("github_trouble", uuid.uuid4().hex, **self.calls)
-                if self.metrics.broken != self.state.get("metrics_broken", ""):  # once, not in every round
+                if self.metrics.broken != self.state.get("metrics_broken", "") and (self.metrics.broken or self.metrics.wrote):  # once, not in every round
                     with contextlib.suppress(journal.Unwritable, OSError):
                         self.log(f"the metrics miss something: {self.metrics.broken}" if self.metrics.broken else "the metrics can be written again")
                         self.save(metrics_broken=self.metrics.broken)
@@ -645,7 +647,7 @@ class Autopilot:
         pulls = [{"number": p["number"], "title": p["title"], "body": p["body"] or "", "headRefName": p["head"]["ref"], "headRefOid": p["head"]["sha"], "created": p.get("created_at")}
                  for p in found if not p["draft"]]
         self.drafts = {p["number"]: p["head"]["ref"] for p in found if p["draft"]}
-        self.settle({p["number"] for p in found})
+        self.listed = {p["number"] for p in found}
         self.open = [p["headRefName"] for p in pulls]
         waiting = False
         for pull in sorted(pulls, key=lambda p: p["number"]):
@@ -760,19 +762,23 @@ class Autopilot:
         """A pull request is on main. Found out later, it can also be our own merge whose answer was lost."""
         number, ago = pull["number"], 0 if ours else github.age(pull.get("merged"))
         self.metrics.record("merged", f"{number}", pr=number, milestone=milestone_of(branch), merged_at=time.time() - ago, seconds=github.age(pull.get("created")) - ago,
-                            by="autopilot" if ours or self.metrics.ordered(number) else "owner")
+                            by="autopilot" if ours or self.metrics.ordered(number, pull.get("head")) else "owner")
 
-    def settle(self, still_open: set) -> None:
-        """Only for the metrics: what became of pull requests that were judged here and are not open any more. Each is asked for once."""
-        for number in sorted(self.metrics.unsettled() - still_open):
+    def settle(self) -> None:
+        """Only for the metrics, so after the work and never in its way: what became of pull requests that were judged here and are not open any more."""
+        for number in sorted(self.metrics.unsettled() - self.listed) if self.listed is not None else []:
             try:
-                _, pull = self.api(f"pulls/{number}")
-            except Stop:
-                continue  # a later round asks again
-            if pull.get("merged_at"):
-                self.landed({"number": number, "created": pull.get("created_at"), "merged": pull["merged_at"]}, pull["head"]["ref"])
-            elif pull.get("state") == "closed":
-                self.metrics.record("closed", f"{number}", pr=number)
+                _, pull = self.api(f"pulls/{number}", patient=False)
+                if pull["merged_at"]:
+                    self.landed({"number": number, "created": pull["created_at"], "merged": pull["merged_at"], "head": pull["head"]["sha"]}, pull["head"]["ref"])
+                else:  # closed, or aimed at another branch. A new gate run makes it count again
+                    self.metrics.record("closed", uuid.uuid4().hex, pr=number)
+            except GitHubSays as exc:
+                if "HTTP 404" not in exc.said:
+                    return
+                self.metrics.record("closed", uuid.uuid4().hex, pr=number)
+            except (Stop, AttributeError, KeyError, TypeError):
+                return  # a later round asks again
 
     def messages(self, sha: str) -> str:
         return self.git("log", "--reverse", "--format=* %B", f"origin/main..{sha}")
@@ -788,7 +794,7 @@ class Autopilot:
             _, answer = self.api(f"pulls/{number}/merge", "PUT", "-f", f"sha={sha}", "-f", "merge_method=squash",  # GitHub refuses when there is a newer commit
                                  "-f", f"commit_title={pull['title']} (#{number})", "-f", f"commit_message={message}")
         except (GitHubSays, Limited) as exc:
-            if isinstance(exc, Limited) or re.search(r"HTTP 4(?!08)\d\d", exc.said):  # a clear no; after anything else it can be merged all the same
+            if isinstance(exc, Limited) or re.search(r"HTTP 4(?!08)\d\d|resolve host|no such host|connection refused|error connecting", exc.said, re.I):  # a clear no, or never sent
                 self.metrics.record("merge_refused", order, order=order, pr=number, commit=sha)
             raise
         return (answer or {}).get("sha") or ""
@@ -857,6 +863,7 @@ class Autopilot:
         self.log(f"PR #{number}: the independent {'check' if script == 'no model' else 'review'} starts, for {sha[:12]} on main {base[:12]}")
         try:
             why = self.own_tests(number, sha, own, mine if only_tests and not documents else "")
+            how = "tests" if why else how
             if not why and script != "no model":
                 why = self.review(number, sha, {"review.md": ask, "reviewer.sh": script, **({"earlier.md": kept["earlier"]} if kept["earlier"] else {})}, len(acceptance.criteria(milestone)), need_test, bool(milestone))
         except acceptance.Unclear as exc:
@@ -1108,7 +1115,7 @@ class Autopilot:
         anybody can open many pull requests from a fork whose branch has the same name."""
         found = self.every(f"pulls?state=all&head={self.repo.split('/')[0]}:{branch}")
         return [{"number": p["number"], "base": p["base"]["ref"], "state": "MERGED" if p["merged_at"] else p["state"].upper(), "draft": p["draft"],
-                 "ours": p["user"]["login"] == self.state["login"], "created": p.get("created_at"), "merged": p["merged_at"]}
+                 "ours": p["user"]["login"] == self.state["login"], "created": p.get("created_at"), "merged": p["merged_at"], "head": p["head"]["sha"]}
                 for p in found if (p["head"]["repo"] or {}).get("full_name") == self.repo]
 
     def newest_pull(self, task: dict) -> dict:
