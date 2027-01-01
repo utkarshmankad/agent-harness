@@ -101,7 +101,7 @@ A separate stage between a green gate and a merge.
 ### M06 — Pagination, reconciliation and recovery
 - **Status:** DONE
 - **Depends on:** M05
-- **PR:** PR #THIS
+- **PR:** PR #22
 
 **Done when:**
 - [x] More than 100 open and 200 merged pull requests and 50 runs are handled (G16, G17)
