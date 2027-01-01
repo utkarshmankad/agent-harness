@@ -2,6 +2,14 @@
 
 Each release has one section, `## 1.2.3`. `release.yml` uses it as the release notes.
 
+## 3.6.0
+
+- **`autopilot metrics FOLDER` shows how well the autopilot works:** milestones finished with and without you, sessions and why they stopped, failed checks, rejected reviews, time, tokens, and an estimate of the cost. `--json` gives the same for programs.
+- **Each value says how it is known:** measured, estimated or unavailable. A missing number is never shown as 0.
+- **It stays on your computer.** The file holds only numbers, ids and words from fixed lists. Events older than a year are dropped.
+
+Counting starts with this version. Going back to an older one needs no change; it leaves the file `metrics.jsonl` alone.
+
 ## 3.5.0
 
 - **The autopilot reads GitHub's lists to the end.** Before, finished work behind 100 other pull requests was started again, and old merged branches were never cleaned up. A list that GitHub shows only in part decides nothing.

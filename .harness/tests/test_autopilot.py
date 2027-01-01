@@ -31,7 +31,7 @@ import re, time
 LINES = lambda b: {"title": "%s(%s): x" % ("feat", b[5:8]) if b.startswith("feat/m") else b.split("/")[0] + ": x", "body": "## Verification\n./verify\nVERIFIED: 9/9 checks passed at 1234567"}
 def rest(p):
     p = {"baseRefName": "main", **LINES(p["headRefName"]), **p}
-    return {"id": 1000 + p["number"], "number": p["number"], "title": p["title"], "body": p["body"], "state": "open" if p["state"] == "OPEN" else "closed", "draft": p["isDraft"], "user": p["author"],
+    return {"id": 1000 + p["number"], "number": p["number"], "title": p["title"], "body": p["body"], "state": "open" if p["state"] == "OPEN" else "closed", "draft": p["isDraft"], "user": p["author"], "created_at": p.get("created_at", "2020-01-01T00:00:00Z"),
             "merged_at": p.get("merged_at", "2020-01-01T00:00:00Z") if p["state"] == "MERGED" else None, "merge_commit_sha": p.get("merge"), "base": {"ref": p["baseRefName"]},
             "head": {"ref": p["headRefName"], "sha": p["headRefOid"], "repo": None if p["isCrossRepository"] == "gone" else {"full_name": "fork/demo" if p["isCrossRepository"] else "me/demo"}}}
 def answer(data, key=None, **more):  # one page of it, as 'gh api -i' prints it
@@ -90,7 +90,7 @@ elif path == "actions/workflows/gate.yml/runs":
     sha = query["head_sha"]
     event = "push" if sha == tip("main") else "pull_request"
     result = db["runs"].get(sha, db["main"] if event == "push" else db["gate"])
-    runs = [] if result == "none" else [{"id": 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": db.get("attempt", 1), "run_started_at": db.get("run_started", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())), "referenced_workflows": [],
+    runs = [] if result == "none" else [{"id": int(sha[:10], 16) if db.get("ids") else 7, "run_number": 1, "event": event, "head_branch": db.get("run_branch") or ("main" if event == "push" else next(p["headRefName"] for p in db["pulls"] if p["headRefOid"] == sha)), "head_repository": {"full_name": db.get("run_repo", "me/demo")}, "pull_requests": [{"number": p["number"], "base": {"ref": db.get("run_base", "main")}} for p in db["pulls"] if p["headRefOid"] == sha], "status": "in_progress" if result == "pending" else "completed", "conclusion": result, "path": ".github/workflows/gate.yml", "head_sha": sha, "run_attempt": db.get("attempt", 1), "run_started_at": db.get("run_started", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())), "referenced_workflows": [],
         "display_title": next(("PR %d %s into %s" % (p["number"], sha, tip("main")) for p in db["pulls"] if p["headRefOid"] == sha), "push " + sha), **(db.get("run", {}) if event == "pull_request" else {})}]
     if db.get("older") and runs: runs.append({**runs[0], "id": 6, "run_number": 0, "conclusion": db["older"]})
     if db.get("others") and runs: runs = [{**runs[0], "id": 100 + n, "run_number": 100 + n, "head_branch": "other", "conclusion": "success"} for n in range(db["others"])] + runs

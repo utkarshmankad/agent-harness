@@ -126,7 +126,7 @@ Works through the plan without you. macOS only, on a Mac that is switched on and
 brew install colima docker        # once: the agent works in a container
 alias autopilot="$PWD/.harness/skills/autopilot/autopilot.py"
 autopilot login ../my-project     # once: explains and stores the two logins it needs
-autopilot start ../my-project     # also: status, resume, stop, clean, log
+autopilot start ../my-project     # also: status, resume, stop, clean, log, metrics
 ```
 
 The first session builds the container, which takes a few minutes and about 5 GB.
@@ -134,6 +134,8 @@ The first session builds the container, which takes a few minutes and about 5 GB
 **Isolation.** The agent runs in a container, in a virtual machine called `agent-harness` that shares no folder with your Mac. It has the project, the model and the package registries of the project's stacks. It has no files of yours, no logins, no web and no way to push. It hands over its commits, and the autopilot checks them, pushes them and opens the pull request. If the container does not work, the autopilot stops and tells you why. Only the line `isolation: none` in `harness.yaml` on `main` lets the agent work on your Mac itself, with all your rights.
 
 **Logs.** They are in `~/.local/state/agent-harness/`, and only you can read them. `autopilot.log` holds what the autopilot decided, `agent.log` one short line for each thing the agent did. Known kinds of secrets are taken out, but no filter finds every secret, so look at a log before you share it. Each log takes at most 5 MB in a file, 3 older files and 30 days. Change that with `autopilot log ../my-project --mb 5 --files 3 --days 30`, or add `--transcript` to keep everything the agent says. When a log cannot be written, the autopilot stops and merges nothing.
+
+**Metrics.** `autopilot metrics ../my-project` shows how many milestones it finished with and without you, why sessions stopped, which checks failed, how long it took, and how many tokens it used. Each value says whether it is measured, estimated or unavailable. The cost is always an estimate: what the tokens would cost at the prices of the API, not what your subscription costs. `--json` gives the same for programs. Everything stays in `metrics.jsonl` beside the logs, without texts, names of files or branches, and for at most a year. Nothing is sent anywhere. Delete the file to start again.
 
 **Independent acceptance.** A green gate shows that a change passes its author's tests, not that it does what you asked. So before the autopilot merges, a second Claude session reviews the change in a container of its own:
 
