@@ -26,6 +26,7 @@ if not PILOT.exists():
 sys.path[:0] = [str(PILOT), str(PILOT / "container"), str(ROOT / ".harness"), str(ROOT / ".harness/tests")]
 import autopilot  # noqa: E402
 import isolation  # noqa: E402
+import metrics  # noqa: E402
 import proxy  # noqa: E402
 import test_autopilot  # noqa: E402
 
@@ -55,9 +56,9 @@ if "done" in do: m = do["done"]; p = pathlib.Path("plan.md"); p.write_text(p.rea
 if do.get("commit", True) and "branch" in do: git("add", "-A"); git("commit", "-q", "--allow-empty", "-m", "work")
 if "pull" in do: pathlib.Path("../task/pull-request.md").write_text(do["pull"])
 time.sleep(do.get("sleep", 0))
-if "limit" in do: say(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": do["limit"]}); say(type="result", is_error=True, result="You've hit your session limit"); sys.exit(1)
+if "limit" in do: say(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": do["limit"]}); say(type="result", is_error=True, result="You've hit your session limit", **do.get("report", {})); sys.exit(1)
 if "error" in do: say(type="result", is_error=True, result=do["error"]); sys.exit(1)
-say(type="result", is_error=False, result=do.get("says", "ok"))
+say(type="result", is_error=False, result=do.get("says", "ok"), **do.get("report", {}))
 """
 REAL_BOX, REAL_READY = isolation.Box, isolation.ready
 # Plays Anthropic for the real Claude Code: remembers nothing itself, so what it is asked shows what the session kept.
@@ -843,7 +844,7 @@ class RealContainer(Boxed):
             self.collect()
 
     def test_the_real_claude_continues_its_session_in_a_new_container(self):
-        session = str(uuid.uuid4())
+        session, spent = str(uuid.uuid4()), []
         for how, prompt, answer in (("--session-id", "The word is BLUEBIRD.", "BLUEBIRD"), ("--resume", "Which word was it?", "BLUEBIRD"),
                                     ("--resume", "And again?", "BLUEBIRD")):
             self.prepare(interrupted=how == "--resume", files={"model.py": MODEL})
@@ -853,7 +854,12 @@ class RealContainer(Boxed):
             start = next(e for e in events if e.get("subtype") == "init")
             self.assertTrue(any("superpowers:" in skill for skill in start["skills"]), start["skills"])
             self.assertEqual(start["session_id"], session)
-            self.assertIn(answer, next(e for e in events if e["type"] == "result")["result"])
+            result = next(e for e in events if e["type"] == "result")
+            self.assertIn(answer, result["result"])
+            spent.append(metrics.usage(result))
+        for name in ("tokens_input", "tokens_output", "usd"):  # the sum of the session so far, as metrics.py expects
+            first, second, third = (u[name] for u in spent)
+            self.assertTrue(0 < first < second < third, (name, spent))
 
     def test_the_real_claude_reviews_without_running_anything(self):
         """The change's code never runs beside the reviewer, so it cannot write the verdict."""

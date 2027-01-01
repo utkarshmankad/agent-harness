@@ -10,7 +10,7 @@ Makes the autopilot safe to leave alone. Same format and rules as `plan.md`: one
 | P1 Logging | M03 | DONE |
 | P2 CI evidence | M05 | DONE |
 | P2 Pagination and recovery | M06 | DONE |
-| P2 Metrics | M07 | PENDING |
+| P2 Metrics | M07 | DONE |
 | Deployment: check of the Docker image | M09 | DONE |
 | Deployment: signed release image | M10 | PENDING |
 | Deployment: Kubernetes | M11 | PENDING |
@@ -111,14 +111,14 @@ A separate stage between a green gate and a merge.
 - [x] A push during the decision, a cancelled or repeated run and a changed target never lead to a merge
 
 ### M07 — Metrics
-- **Status:** PENDING
+- **Status:** DONE
 - **Depends on:** M06
-- **PR:** —
+- **PR:** PR #23
 
 **Done when:**
-- [ ] `autopilot.py metrics FOLDER` and `--json` report the values asked for, each marked measured, estimated or unavailable (G19)
-- [ ] The same event processed twice counts once, also after a crash
-- [ ] No secrets, nothing is sent anywhere, and old events are removed
+- [x] `autopilot.py metrics FOLDER` and `--json` report the values asked for, each marked measured, estimated or unavailable (G19)
+- [x] The same event processed twice counts once, also after a crash
+- [x] No secrets, nothing is sent anywhere, and old events are removed
 
 ### M08 — Everything together
 - **Status:** PENDING

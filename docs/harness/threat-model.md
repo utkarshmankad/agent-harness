@@ -102,6 +102,9 @@ With `isolation: none` on `main`, the agent runs in the owner's account instead,
 | E50 | A push, another target, title, text, state or gate run, or a newer `main` during the decision does not lead to a merge | `test_recovery.LateChanges.test_a_push`, `test_recovery.LateChanges.test_another_target_title_text_or_state`, `test_recovery.LateChanges.test_a_cancelled_repeated_or_other_run`, `test_recovery.LateChanges.test_a_newer_main` |
 | E51 | A gate run started by hand passes only for `main`, so it cannot give a pull request a green check without the pull request rules | `test_gate.StartedByHand.test_only_a_run_for_main_can_pass` |
 | E52 | What only the owner can solve is told once and costs no session: a draft, a pushed commit with the words of E49, a merge that GitHub refuses, a missing `gate.yml`, a run that never ends, a damaged `state.json`. A lock file of a killed Git is removed | `test_recovery.Stuck.test_a_draft_waits_for_the_owner_without_a_session`, `test_recovery.Stuck.test_a_pushed_commit_that_skips_runs_waits_for_the_owner_without_a_session`, `test_recovery.Stuck.test_a_merge_that_github_refuses_is_told_at_once`, `test_recovery.Stuck.test_a_missing_gate_is_told_in_the_second_round`, `test_recovery.Stuck.test_a_run_that_never_ends_is_told_once`, `test_recovery.Stuck.test_a_damaged_state_is_told`, `test_recovery.Stuck.test_a_lock_that_a_killed_git_left_is_removed` |
+| E53 | Metrics count each event once, also when it is written twice, when the autopilot is killed while it stores its state or changes something, or when a session is continued (was G19) | `test_metrics.Events.test_the_same_event_counts_once`, `test_metrics.WholeWay.test_a_recovery_that_was_cut_off_counts_once`, `test_metrics.Reviews.test_a_review_after_a_usage_limit_counts`, `test_metrics.Report.test_a_continued_session_is_not_paid_twice`, `test_recovery.Crashes.test_first_quarter`, `test_recovery.Crashes.test_second_quarter`, `test_recovery.Crashes.test_third_quarter`, `test_recovery.Crashes.test_fourth_quarter`, `test_isolation.RealContainer.test_the_real_claude_continues_its_session_in_a_new_container` |
+| E54 | Each value says whether it is measured, estimated or unavailable, and what it leaves out | `test_metrics.Report.test_without_events_everything_is_unavailable`, `test_metrics.Report.test_what_is_missing_is_said`, `test_metrics.Report.test_what_cannot_be_known_is_not_zero` |
+| E55 | Metrics hold only numbers, ids and words from fixed lists, in a private file. They reach no network, are dropped after a year while the autopilot runs (not the start of an open milestone), and neither a file that cannot be read or written nor an odd answer to a question asked only for them stops the autopilot | `test_metrics.Events.test_only_values_that_fit_are_kept`, `test_metrics.Report.test_checks_come_from_a_fixed_list`, `test_metrics.WholeWay.test_nothing_goes_out`, `test_metrics.Events.test_old_events_and_too_many_are_dropped`, `test_metrics.WholeWay.test_metrics_that_cannot_be_written_stop_nothing`, `test_metrics.WholeWay.test_nor_does_a_file_that_cannot_be_read`, `test_metrics.WholeWay.test_a_question_for_the_metrics_is_never_in_the_way`, `test_journal.WholeAutopilot.test_no_secret_in_any_file_output_or_notification` |
 
 E7 and E13 are checked by reading the workflow file, not by running it. The tests in `RealContainer` run in CI on Linux, and need `HARNESS_E2E=isolation` elsewhere. Those in `RealSandbox` need `HARNESS_E2E=sandbox` and a Linux machine that may be thrown away.
 
@@ -131,16 +134,22 @@ Redaction is a net with holes. What keeps the logs clean first of all is that th
 - **`isolation: none`:** there the agent pushes by itself, so E47 and the check before the push do not cover it. A program that the agent starts in a session of its own no longer holds up the autopilot, but it keeps running.
 - **A merge with GitHub's button** can use the text of the pull request as its message, which E49 does not search. If it makes GitHub skip the run, nothing new starts, and the owner is told (E48).
 
+### What the metrics cannot tell
+- **Tokens and cost are what Claude Code says.** In the container the agent's own programs could falsify its output, so they are no basis for a bill. The cost is its guess at the prices of the API; a subscription is billed differently.
+- **Blocked network requests of the agent are not counted:** the proxy beside it does not report them.
+- **With `isolation: none`** the agent publishes by itself, so broken rules are not counted. The log of a failed gate run is not read either, so the failed checks have no names. Claude Code before 2.1.277 starts again at zero when a session is continued, so tokens and cost come out too low there.
+- **A merge by the owner** counts for pull requests that the autopilot worked on or judged. Other work of the owner is not recorded.
+- **A session that is cut off** has no end, so its time is missing. Its cost is included when it was continued.
+
 ## Gaps
 Each test passes **while the gap exists**. The milestone that closes it turns the test around.
 
 | | Gap | Closed by | Shown by |
 |---|---|---|---|
 | G11 | A pull request that replaces `gate.yml` runs its own version. A job with the right name satisfies GitHub's merge button. The autopilot does not merge it (E2), but by then it has run: see G21 | M05, partly: GitHub's remedy needs an organization (decision 8) | `test_security_baseline.KnownGaps.test_the_required_check_is_only_a_name` |
-| G19 | How often it succeeds, what it costs and why it stops is not recorded | M07 | **no test**: there is nothing to run |
 
 ## The six findings of the assignment
-As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, M03 G6 and G7, M05 G10 and G12 to G15, and M06 G16 to G18 and G22.
+As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since, M03 G6 and G7, M05 G10 and G12 to G15, M06 G16 to G18 and G22, and M07 G19.
 
 | Finding | Result | Gaps |
 |---|---|---|
@@ -149,7 +158,7 @@ As they were on 2026-12-30. M02 has closed G1 to G5, G20, G21, G23 and G24 since
 | Logging | Confirmed, also for `autopilot.log` | G6, G7 |
 | CI evidence | Confirmed in part. Ordinary pull requests are judged by `main`'s gate, a verdict counts only for its commit, and releases ship what was tested (E1, E7, E14) | G10 to G15 |
 | Pagination and recovery | Confirmed in part. Interrupted sessions and cleaning up are sound (E11, E12) | Closed by M06: E45 to E50 |
-| Metrics | Confirmed: there are none | G19 |
+| Metrics | Closed by M07 | E53 to E55 |
 
 ## Decisions for the design
 **1. The agent works in a container (M02, done).**

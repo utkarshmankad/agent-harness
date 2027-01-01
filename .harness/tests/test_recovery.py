@@ -20,6 +20,7 @@ sys.path[:0] = [str(PILOT), str(ROOT / ".harness"), str(ROOT / ".harness/tests")
 import autopilot  # noqa: E402
 import gate  # noqa: E402
 import github  # noqa: E402
+import metrics  # noqa: E402
 import test_autopilot  # noqa: E402
 import test_isolation  # noqa: E402
 
@@ -277,6 +278,7 @@ class Crashes(Recovery):
         plan = (self.mine / "plan.md").read_text()
         self.push_main({"plan.md": plan[:plan.index("### M02")]})
         self.git("push", "-q", "origin", "main:refs/heads/fix/not-merged")
+        self.github(ids=True)
         self.agent_does(["You were interrupted", DONE], ["Do milestone M01", DONE])
 
     def part(self, which, parts=4):
@@ -301,6 +303,12 @@ class Crashes(Recovery):
                     self.assertIn(how, (["--session-id"], ["--session-id", "--resume"], ["--resume"]))  # one session, continued at most once
                     self.assertEqual(self.remote_branches(), ["fix/not-merged", "main"])
                     self.assertEqual(self.git("show", "main:b.txt", cwd=self.dir / "remote"), "1")
+                    counted = metrics.report(metrics.Metrics(self.home, "me/demo").read(), "me/demo")["values"]
+                    for name, want in (("milestones_started", 1), ("milestones_merged", 1), ("merges_by_the_autopilot", 1), ("merges_by_the_owner", 0), ("gate_runs", 3), ("gate_failures", 0),
+                                       ("sessions", len(how)), ("work_not_published", 0)):
+                        self.assertEqual(counted[name]["value"], want, name)
+                    self.assertEqual(sum(e["event"] == "milestone_started" for e in metrics.Metrics(self.home, "me/demo").read()), 1)
+                    self.assertLessEqual(counted["sessions_cut_off"]["value"], len(how) - 1)
 
     def test_first_quarter(self):
         self.part(0)
