@@ -307,6 +307,7 @@ class Crashes(Recovery):
                     for name, want in (("milestones_started", 1), ("milestones_merged", 1), ("merges_by_the_autopilot", 1), ("merges_by_the_owner", 0), ("gate_runs", 3), ("gate_failures", 0),
                                        ("sessions", len(how)), ("work_not_published", 0)):
                         self.assertEqual(counted[name]["value"], want, name)
+                    self.assertEqual(sum(e["event"] == "milestone_started" for e in metrics.Metrics(self.home, "me/demo").read()), 1)
                     self.assertLessEqual(counted["sessions_cut_off"]["value"], len(how) - 1)
 
     def test_first_quarter(self):

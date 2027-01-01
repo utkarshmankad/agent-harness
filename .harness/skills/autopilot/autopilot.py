@@ -448,7 +448,7 @@ class Autopilot:
                 while self.step():
                     pass
                 if self.state.get("network_errors"):
-                    self.metrics.record("recovered", uuid.uuid4().hex, rounds=self.state["network_errors"])
+                    self.metrics.record("recovered", self.state.get("outage") or uuid.uuid4().hex, rounds=self.state["network_errors"])
                 self.save(network_errors=0)
             except Blocked as exc:
                 self.stopped(str(exc))
@@ -460,7 +460,7 @@ class Autopilot:
             except Stop as exc:  # usually the network; a later round tries again
                 failures = self.state.get("network_errors", 0) + 1
                 until = max(exc.until if isinstance(exc, Limited) else 0, time.time() + github.round_pause(failures, EVERY))
-                self.save(network_errors=failures, wait_until=max(until, self.state.get("wait_until", 0)))
+                self.save(network_errors=failures, outage=uuid.uuid4().hex if failures == 1 else self.state.get("outage"), wait_until=max(until, self.state.get("wait_until", 0)))
                 try:
                     self.log(f"will retry: {exc}")
                     if failures >= MAX_ROUNDS:
@@ -474,9 +474,10 @@ class Autopilot:
             finally:
                 if any(self.calls.values()):
                     self.metrics.record("github_trouble", uuid.uuid4().hex, **self.calls)
-                if self.metrics.broken:
-                    with contextlib.suppress(journal.Unwritable):
-                        self.log(f"the metrics miss something: {self.metrics.broken}")
+                if self.metrics.broken != self.state.get("metrics_broken", ""):  # once, not in every round
+                    with contextlib.suppress(journal.Unwritable, OSError):
+                        self.log(f"the metrics miss something: {self.metrics.broken}" if self.metrics.broken else "the metrics can be written again")
+                        self.save(metrics_broken=self.metrics.broken)
 
     @contextlib.contextmanager
     def lock(self):
@@ -505,8 +506,9 @@ class Autopilot:
         self.clean()
 
         task = self.state.get("task")
-        if task and not task["interrupted"] and self.is_merged(task):
-            self.landed(self.newest_pull(task), task["branch"])
+        merged = self.is_merged(task) if task and not task["interrupted"] else {}
+        if merged:
+            self.landed(merged, task["branch"])
             self.save(task=None)
             task = None
         if task and task["interrupted"]:
@@ -594,11 +596,13 @@ class Autopilot:
         seen = self.state.get("unjudged", {})
         if run_id:
             if github.age(self.newest_run.get("run_started_at")) > LONG_RUN and f"{sha} long" not in seen:
+                self.metrics.record("owner_asked", f"{sha}:long", commit=sha, state="waits")
                 self.tell_owner(f"the gate run {run_id} for {what}, commit {sha[:12]}, has not finished for 6 hours, so nothing goes on there. Look at the Actions page")
                 self.save(unjudged={**dict(list(seen.items())[-20:]), f"{sha} long": 0})
         elif sha not in seen:
             self.save(unjudged={**dict(list(seen.items())[-20:]), sha: time.time()})
         elif seen[sha] and time.time() - seen[sha] > NO_RUN:
+            self.metrics.record("owner_asked", f"{sha}:no run", commit=sha, state="waits")
             self.tell_owner(f"GitHub has started no gate run for {what}, commit {sha[:12]}, so nothing goes on there. Look at the Actions page" + (
                 ", or run: gh workflow run gate.yml --ref main. The nightly run counts too" if what == "main" else ", or push to it again"))
             self.save(unjudged={**seen, sha: 0})
@@ -641,6 +645,7 @@ class Autopilot:
         pulls = [{"number": p["number"], "title": p["title"], "body": p["body"] or "", "headRefName": p["head"]["ref"], "headRefOid": p["head"]["sha"], "created": p.get("created_at")}
                  for p in found if not p["draft"]]
         self.drafts = {p["number"]: p["head"]["ref"] for p in found if p["draft"]}
+        self.settle({p["number"] for p in found})
         self.open = [p["headRefName"] for p in pulls]
         waiting = False
         for pull in sorted(pulls, key=lambda p: p["number"]):
@@ -725,12 +730,9 @@ class Autopilot:
                 if self.changed_meanwhile(pull, judged):
                     self.log(f"PR #{number}: it, its gate run or main changed while it was judged, so it is judged again")
                     return False
-                self.metrics.record("merge_ordered", f"{number}", pr=number, commit=sha, milestone=milestone_of(branch))
                 try:
                     merged = self.merge(pull)
                 except GitHubSays as exc:
-                    if "HTTP 405" in exc.said:
-                        self.metrics.record("merge_refused", f"{number}", pr=number, commit=sha)
                     if "HTTP 405" not in exc.said or "try the merge again" in exc.said:
                         raise
                     self.leave_to_owner(number, branch, sha, f"GitHub refuses to merge it: {exc.text}")
@@ -756,9 +758,21 @@ class Autopilot:
 
     def landed(self, pull: dict, branch: str, ours: bool = False) -> None:
         """A pull request is on main. Found out later, it can also be our own merge whose answer was lost."""
-        number, opened, merged = pull["number"], github.age(pull["created"]), github.age(pull["merged"]) if pull.get("merged") else 0
-        self.metrics.record("merged", f"{number}", pr=number, milestone=milestone_of(branch), seconds=opened - merged,
-                            by="autopilot" if ours or self.metrics.has("merge_ordered", f"{number}") and not self.metrics.has("merge_refused", f"{number}") else "owner")
+        number, ago = pull["number"], 0 if ours else github.age(pull.get("merged"))
+        self.metrics.record("merged", f"{number}", pr=number, milestone=milestone_of(branch), merged_at=time.time() - ago, seconds=github.age(pull.get("created")) - ago,
+                            by="autopilot" if ours or self.metrics.ordered(number) else "owner")
+
+    def settle(self, still_open: set) -> None:
+        """Only for the metrics: what became of pull requests that were judged here and are not open any more. Each is asked for once."""
+        for number in sorted(self.metrics.unsettled() - still_open):
+            try:
+                _, pull = self.api(f"pulls/{number}")
+            except Stop:
+                continue  # a later round asks again
+            if pull.get("merged_at"):
+                self.landed({"number": number, "created": pull.get("created_at"), "merged": pull["merged_at"]}, pull["head"]["ref"])
+            elif pull.get("state") == "closed":
+                self.metrics.record("closed", f"{number}", pr=number)
 
     def messages(self, sha: str) -> str:
         return self.git("log", "--reverse", "--format=* %B", f"origin/main..{sha}")
@@ -768,8 +782,15 @@ class Autopilot:
         of the pull request gets into it, where its words could make GitHub skip the run on main."""
         number, sha = pull["number"], pull["headRefOid"]
         self.log(f"PR #{number}: gate green, merging")  # first: no merge that is not written down
-        _, answer = self.api(f"pulls/{number}/merge", "PUT", "-f", f"sha={sha}", "-f", "merge_method=squash",  # GitHub refuses when there is a newer commit
-                             "-f", f"commit_title={pull['title']} (#{number})", "-f", f"commit_message={self.messages(sha)[:60_000]}")
+        message, order = self.messages(sha)[:60_000], uuid.uuid4().hex
+        self.metrics.record("merge_ordered", order, order=order, pr=number, commit=sha, milestone=milestone_of(pull["headRefName"]))
+        try:
+            _, answer = self.api(f"pulls/{number}/merge", "PUT", "-f", f"sha={sha}", "-f", "merge_method=squash",  # GitHub refuses when there is a newer commit
+                                 "-f", f"commit_title={pull['title']} (#{number})", "-f", f"commit_message={message}")
+        except (GitHubSays, Limited) as exc:
+            if isinstance(exc, Limited) or re.search(r"HTTP 4(?!08)\d\d", exc.said):  # a clear no; after anything else it can be merged all the same
+                self.metrics.record("merge_refused", order, order=order, pr=number, commit=sha)
+            raise
         return (answer or {}).get("sha") or ""
 
     def changed_meanwhile(self, pull: dict, judged: dict) -> bool:
@@ -829,8 +850,8 @@ class Autopilot:
             raise Blocked(f"a usage limit cut off the review of PR #{number} {MAX_LIMITS} times. Merge it yourself, or run resume to try again")
         self.diff(base, sha)  # stops when it is too large to show
         kept["tries"] += 1  # before it starts, so that a crash counts too
-        judged = (lambda result, tried=f"{number}:{spec}:{kept['tries']}:{kept['limits']}": self.metrics.record(
-            "review_ended", tried, pr=number, commit=sha, milestone=milestone_of(branch), result=result))
+        how = "review" if script != "no model" else "tests" if own else ""  # a document without a test is judged by nobody
+        judged = (lambda result: how and self.metrics.record("review_ended", uuid.uuid4().hex, pr=number, commit=sha, milestone=milestone_of(branch), how=how, result=result))
         self.save(reviews={**dict(list(reviews.items())[-20:]), str(number): kept})
         need_test = bool(milestone) or not all(p.endswith(".md") for p in changed)
         self.log(f"PR #{number}: the independent {'check' if script == 'no model' else 'review'} starts, for {sha[:12]} on main {base[:12]}")
@@ -1094,10 +1115,10 @@ class Autopilot:
         pulls = [p for p in self.pulls_of(task["branch"]) if p["ours"]] if task.get("branch") else []
         return max(pulls, key=lambda p: p["number"], default={})
 
-    def is_merged(self, task: dict) -> bool:
-        """Not by a pull request that was merged before the task took a branch of the same name."""
+    def is_merged(self, task: dict) -> dict:
+        """The pull request that finished the task, if any. Not one that was merged before the task took a branch of the same name."""
         pull = self.newest_pull(task)
-        return pull.get("state") == "MERGED" and pull["number"] > task.get("old", 0)
+        return pull if pull.get("state") == "MERGED" and pull["number"] > task.get("old", 0) else {}
 
     def prepare(self, task: dict) -> None:
         """Only with isolation: none. Put the agent's clone on the task's branch, or on the newest main for new work."""
@@ -1338,7 +1359,7 @@ class Autopilot:
     @contextlib.contextmanager
     def measured(self, role: str, session: str, turn: int, **about):
         """One session, from its start to its end. Without an end it was cut off."""
-        about = {"role": role, "session": session, "turn": turn, **about}
+        about = {"isolation": "container" if self.boxed else "none", "role": role, "session": session, "turn": turn, **about}
         self.metrics.record("session_started", f"{session}:{turn}", **about)
         begin, self.usage, ended = time.monotonic(), {}, {}
         yield ended
@@ -1601,7 +1622,10 @@ def main(argv: list) -> int:
         elif args.command == "log":
             print(limits(pilot, args))
         elif args.command == "metrics":
-            data = metrics.report(pilot.metrics.read(), pilot.repo)
+            try:
+                data = metrics.report(pilot.metrics.read(), pilot.repo)
+            except OSError as exc:
+                raise Stop(f"cannot read {pilot.dir / metrics.NAME}: {exc.strerror}") from exc
             print(json.dumps(data, indent=2) if args.json else metrics.shown(data))
         elif args.command == "clean":
             with pilot.lock() as lock:
